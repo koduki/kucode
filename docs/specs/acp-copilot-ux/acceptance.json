@@ -14,7 +14,8 @@
         "android/app/src/test/java/dev/koduki/kucode/PosixRuntimeConfigTest.kt",
         "android/app/src/test/java/dev/koduki/kucode/RuntimeInstallerTest.kt"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/acp-copilot-ux.oracle.test.cjs ([AC-1]); Kotlin unit tests verified on GitHub Actions CI.",
+      "passed": true
     },
     {
       "id": "AC-2",
@@ -24,7 +25,8 @@
       "oracleFiles": [
         "tests/oracle/acp-copilot-ux.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/acp-copilot-ux.oracle.test.cjs ([AC-2]) + regression tests in tests/kucode-acp.test.cjs.",
+      "passed": true
     },
     {
       "id": "AC-3",
@@ -34,7 +36,8 @@
       "oracleFiles": [
         "tests/oracle/acp-copilot-ux.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/acp-copilot-ux.oracle.test.cjs ([AC-3]) + regression tests in tests/kucode-acp.test.cjs.",
+      "passed": true
     },
     {
       "id": "AC-4",
@@ -44,7 +47,8 @@
       "oracleFiles": [
         "tests/oracle/acp-copilot-ux.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/acp-copilot-ux.oracle.test.cjs ([AC-4]) + tests/oracle/otel-flight-recorder.oracle.test.cjs.",
+      "passed": true
     },
     {
       "id": "AC-5",
@@ -54,7 +58,8 @@
       "oracleFiles": [
         "tests/oracle/acp-copilot-ux.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/acp-copilot-ux.oracle.test.cjs ([AC-5]) + tests/kucode-acp.test.cjs.",
+      "passed": true
     },
     {
       "id": "AC-6",
@@ -64,7 +69,8 @@
       "oracleFiles": [
         "tests/oracle/acp-copilot-ux.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/acp-copilot-ux.oracle.test.cjs ([AC-6]) + tests/kucode-acp.test.cjs.",
+      "passed": true
     },
     {
       "id": "AC-7",
@@ -76,7 +82,8 @@
         "tests/oracle/agy-installer-fix.oracle.test.cjs",
         "tests/oracle/otel-flight-recorder.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in all 4 Node oracle suites via node scripts/guards/run-oracle-tests.mjs.",
+      "passed": true
     },
     {
       "id": "AC-8",

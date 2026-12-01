@@ -4,7 +4,14 @@ const http = require('http');
 const { AcpChatViewProvider } = require('./acp-webview');
 const { parseTraceParent } = require('./acp-client');
 
+const DOCKED_STATE_KEY = 'kucode.acpChatView.dockedInSecondarySideBar';
+
 let acpProviderInstance = null;
+let activeExtensionContext = null;
+let snapshotProviderInstance = null;
+let dockingPromise = null;
+let startupDockTimer = null;
+let activationGen = 0;
 
 const OST_COLORS = {
   'editor.background': '#000000',
@@ -483,7 +490,199 @@ async function requestStorageCommand() {
   }
 }
 
-async function openAcpChatCommand() {
+function createSnapshotContentProvider() {
+  const snapshots = new Map();
+  const emitter = typeof vscode.EventEmitter === 'function' ? new vscode.EventEmitter() : null;
+
+  function normalizeKey(uriOrString) {
+    if (!uriOrString) return '';
+    if (typeof uriOrString === 'string') return uriOrString;
+    if (typeof uriOrString.toString === 'function') return uriOrString.toString();
+    return String(uriOrString);
+  }
+
+  return {
+    onDidChange: emitter ? emitter.event : undefined,
+    setSnapshot(uriString, content) {
+      const key = normalizeKey(uriString);
+      if (!key) return;
+      snapshots.set(key, content === undefined || content === null ? '' : String(content));
+      if (emitter && vscode.Uri && typeof vscode.Uri.parse === 'function') {
+        try {
+          emitter.fire(typeof uriString === 'string' ? vscode.Uri.parse(key) : uriString);
+        } catch (_) {
+          // Ignore change event errors in minimal mocks
+        }
+      }
+    },
+    clearSnapshots() {
+      snapshots.clear();
+    },
+    provideTextDocumentContent(uri) {
+      const key = normalizeKey(uri);
+      if (snapshots.has(key)) {
+        return snapshots.get(key);
+      }
+      if (uri && typeof uri === 'object' && typeof uri.path === 'string' && snapshots.has(uri.path)) {
+        return snapshots.get(uri.path);
+      }
+      return '';
+    },
+    dispose() {
+      snapshots.clear();
+      if (emitter && typeof emitter.dispose === 'function') {
+        emitter.dispose();
+      }
+    },
+  };
+}
+
+function createCodeActionProvider() {
+  function buildAction(title, kind, command) {
+    if (typeof vscode.CodeAction === 'function') {
+      const action = new vscode.CodeAction(title, kind);
+      action.command = command;
+      return action;
+    }
+    return { title, kind, command };
+  }
+
+  return {
+    provideCodeActions(document, range, actionContext) {
+      const actions = [];
+      const quickFixKind =
+        vscode.CodeActionKind && vscode.CodeActionKind.QuickFix !== undefined
+          ? vscode.CodeActionKind.QuickFix
+          : 'quickfix';
+      const refactorKind =
+        vscode.CodeActionKind && vscode.CodeActionKind.Refactor !== undefined
+          ? vscode.CodeActionKind.Refactor
+          : 'refactor';
+
+      if (actionContext && Array.isArray(actionContext.diagnostics) && actionContext.diagnostics.length > 0) {
+        const diagTitle = 'KuCode AI: エラーを修正相談';
+        const diagAction = buildAction(diagTitle, quickFixKind, {
+          command: 'kucode.askAcpFixDiagnostics',
+          title: diagTitle,
+          arguments: [document && document.uri, range, actionContext.diagnostics],
+        });
+        diagAction.diagnostics = actionContext.diagnostics;
+        actions.push(diagAction);
+      }
+
+      if (range && !range.isEmpty) {
+        const explainTitle = 'KuCode AI: 選択範囲を説明 / 相談';
+        actions.push(
+          buildAction(explainTitle, refactorKind, {
+            command: 'kucode.sendSelectionToAcp',
+            title: explainTitle,
+          })
+        );
+      }
+
+      return actions;
+    },
+  };
+}
+
+async function ensureDockedInSecondarySideBar(context) {
+  if (!context || !context.globalState || typeof context.globalState.get !== 'function') {
+    return false;
+  }
+  if (context.globalState.get(DOCKED_STATE_KEY) === true) {
+    return true;
+  }
+  if (dockingPromise) {
+    return await dockingPromise;
+  }
+  const myGen = activationGen;
+  const run = (async () => {
+    let focused = false;
+    try {
+      await vscode.commands.executeCommand('kucode.acpChatView.focus');
+      focused = true;
+    } catch (_) {
+      focused = false;
+    }
+    if (!focused || activationGen !== myGen) {
+      return false;
+    }
+
+    let moved = false;
+    try {
+      await vscode.commands.executeCommand('workbench.action.moveViewToSecondarySideBar');
+      moved = true;
+    } catch (_) {
+      moved = false;
+    }
+    if (!moved || activationGen !== myGen) {
+      return false;
+    }
+
+    try {
+      await vscode.commands.executeCommand('workbench.view.explorer');
+    } catch (_) {
+      // Best-effort: keep Explorer on the primary side bar
+    }
+    try {
+      await vscode.commands.executeCommand('kucode.acpChatView.focus');
+    } catch (_) {
+      // Best-effort: keep ACP Chat focused in the Secondary Side Bar
+    }
+
+    if (activationGen !== myGen) {
+      return false;
+    }
+    if (typeof context.globalState.update === 'function') {
+      try {
+        await context.globalState.update(DOCKED_STATE_KEY, true);
+      } catch (_) {
+        // Ignore persistence errors in mock environments
+      }
+    }
+    return true;
+  })();
+
+  dockingPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (dockingPromise === run) {
+      dockingPromise = null;
+    }
+  }
+}
+
+async function openAcpChatCommand(contextRef) {
+  const ctx =
+    contextRef && contextRef.globalState && typeof contextRef.globalState.get === 'function'
+      ? contextRef
+      : activeExtensionContext;
+
+  if (ctx && ctx.globalState && typeof ctx.globalState.get === 'function') {
+    const docked = await ensureDockedInSecondarySideBar(ctx);
+    let focused = false;
+    try {
+      await vscode.commands.executeCommand('kucode.acpChatView.focus');
+      focused = true;
+    } catch (_) {
+      // Ignore when webview view focus command is unavailable
+    }
+    if (!focused && !docked) {
+      try {
+        await vscode.commands.executeCommand('workbench.view.extension.kucode');
+      } catch (_) {
+        // Ignore when workbench view container command is unavailable
+      }
+      try {
+        await vscode.commands.executeCommand('kucode.acpChatView.focus');
+      } catch (_) {
+        // Ignore when webview view focus command is unavailable
+      }
+    }
+    return;
+  }
+
   try {
     await vscode.commands.executeCommand('workbench.view.extension.kucode');
   } catch (_) {
@@ -496,11 +695,58 @@ async function openAcpChatCommand() {
   }
 }
 
+async function toggleAcpChatCommand() {
+  if (
+    acpProviderInstance &&
+    typeof acpProviderInstance.isViewVisible === 'function' &&
+    acpProviderInstance.isViewVisible() === true
+  ) {
+    try {
+      await vscode.commands.executeCommand('workbench.action.toggleAuxiliaryBar');
+    } catch (_) {
+      // Ignore when auxiliary bar toggle command is unavailable
+    }
+    return;
+  }
+  await openAcpChatCommand();
+}
+
 async function sendSelectionToAcpCommand() {
   await openAcpChatCommand();
   if (acpProviderInstance) {
     await acpProviderInstance.attachActiveSelection();
   } else {
+    vscode.window.showInformationMessage('AI エージェント (ACP) パネルを初期化中です');
+  }
+}
+
+async function askAcpFixDiagnosticsCommand(uri, range, diagnostics) {
+  await openAcpChatCommand();
+  let targetUri = uri;
+  let targetRange = range;
+  let targetDiagnostics = diagnostics;
+
+  if (!targetUri) {
+    const editor = vscode.window && vscode.window.activeTextEditor;
+    if (editor && editor.document) {
+      targetUri = editor.document.uri;
+      if (!targetRange && editor.selection) {
+        targetRange = editor.selection;
+      }
+    }
+  }
+  if (!Array.isArray(targetDiagnostics) || targetDiagnostics.length === 0) {
+    if (targetUri && vscode.languages && typeof vscode.languages.getDiagnostics === 'function') {
+      const found = vscode.languages.getDiagnostics(targetUri);
+      if (Array.isArray(found)) {
+        targetDiagnostics = found;
+      }
+    }
+  }
+
+  if (acpProviderInstance && typeof acpProviderInstance.attachDiagnosticsPrompt === 'function') {
+    await acpProviderInstance.attachDiagnosticsPrompt(targetUri, targetRange, targetDiagnostics);
+  } else if (!acpProviderInstance) {
     vscode.window.showInformationMessage('AI エージェント (ACP) パネルを初期化中です');
   }
 }
@@ -735,17 +981,70 @@ function createSidebarMenuProvider() {
   };
 }
 
+function cleanupExtensionState() {
+  activationGen += 1;
+  if (startupDockTimer) {
+    clearTimeout(startupDockTimer);
+    startupDockTimer = null;
+  }
+  dockingPromise = null;
+  activeExtensionContext = null;
+  if (snapshotProviderInstance) {
+    if (typeof snapshotProviderInstance.dispose === 'function') {
+      snapshotProviderInstance.dispose();
+    } else if (typeof snapshotProviderInstance.clearSnapshots === 'function') {
+      snapshotProviderInstance.clearSnapshots();
+    }
+    snapshotProviderInstance = null;
+  }
+  if (acpProviderInstance) {
+    const inst = acpProviderInstance;
+    acpProviderInstance = null;
+    if (typeof inst.dispose === 'function') {
+      return Promise.resolve(inst.dispose()).catch(() => {});
+    }
+  }
+  return undefined;
+}
+
+function notifyImplicitContextChange() {
+  if (acpProviderInstance && typeof acpProviderInstance.pushImplicitContext === 'function') {
+    try {
+      const res = acpProviderInstance.pushImplicitContext();
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {});
+      }
+    } catch (_) {
+      // Ignore implicit context sync errors in minimal mocks
+    }
+  }
+}
+
 function activate(context) {
+  activationGen += 1;
+  if (startupDockTimer) {
+    clearTimeout(startupDockTimer);
+    startupDockTimer = null;
+  }
+  dockingPromise = null;
+  activeExtensionContext = context || null;
+
+  snapshotProviderInstance = createSnapshotContentProvider();
+
   acpProviderInstance = new AcpChatViewProvider({
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.10.1',
+    extensionVersion: '0.10.2',
+    extensionContext: context,
+    snapshotProvider: snapshotProviderInstance,
   });
 
   context.subscriptions.push(
     vscode.commands.registerCommand('kucode.openAcpChat', openAcpChatCommand),
+    vscode.commands.registerCommand('kucode.toggleAcpChat', toggleAcpChatCommand),
     vscode.commands.registerCommand('kucode.sendSelectionToAcp', sendSelectionToAcpCommand),
+    vscode.commands.registerCommand('kucode.askAcpFixDiagnostics', askAcpFixDiagnosticsCommand),
     vscode.commands.registerCommand('kucode.setupAntigravityCli', setupAntigravityCliCommand),
     vscode.commands.registerCommand('kucode.setupCopilotCli', setupCopilotCliCommand),
     vscode.commands.registerCommand('kucode.openMenu', openMenuCommand),
@@ -765,13 +1064,16 @@ function activate(context) {
     vscode.window.registerTreeDataProvider('kucode.menuView', createSidebarMenuProvider()),
     {
       dispose() {
-        if (acpProviderInstance) {
-          acpProviderInstance.dispose().catch(() => {});
-          acpProviderInstance = null;
-        }
+        cleanupExtensionState();
       },
     }
   );
+
+  if (vscode.workspace && typeof vscode.workspace.registerTextDocumentContentProvider === 'function') {
+    context.subscriptions.push(
+      vscode.workspace.registerTextDocumentContentProvider('kucode-acp-snapshot', snapshotProviderInstance)
+    );
+  }
 
   if (typeof vscode.window.registerWebviewViewProvider === 'function') {
     context.subscriptions.push(
@@ -779,6 +1081,27 @@ function activate(context) {
         webviewOptions: { retainContextWhenHidden: true },
       })
     );
+  }
+
+  if (vscode.languages && typeof vscode.languages.registerCodeActionsProvider === 'function') {
+    const providedCodeActionKinds = [];
+    if (vscode.CodeActionKind && vscode.CodeActionKind.QuickFix !== undefined) {
+      providedCodeActionKinds.push(vscode.CodeActionKind.QuickFix);
+    }
+    if (vscode.CodeActionKind && vscode.CodeActionKind.Refactor !== undefined) {
+      providedCodeActionKinds.push(vscode.CodeActionKind.Refactor);
+    }
+    const metadata = providedCodeActionKinds.length > 0 ? { providedCodeActionKinds } : undefined;
+    context.subscriptions.push(
+      vscode.languages.registerCodeActionsProvider({ scheme: 'file' }, createCodeActionProvider(), metadata)
+    );
+  }
+
+  if (typeof vscode.window.onDidChangeActiveTextEditor === 'function') {
+    context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(notifyImplicitContextChange));
+  }
+  if (typeof vscode.window.onDidChangeTextEditorSelection === 'function') {
+    context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(notifyImplicitContextChange));
   }
 
   if (typeof vscode.window.onDidChangeWindowState === 'function') {
@@ -821,14 +1144,27 @@ function activate(context) {
   statusItem.command = 'kucode.openMenu';
   statusItem.show();
   context.subscriptions.push(statusItem);
+
+  if (
+    context &&
+    context.globalState &&
+    typeof context.globalState.get === 'function' &&
+    context.globalState.get(DOCKED_STATE_KEY) !== true
+  ) {
+    const myGen = activationGen;
+    startupDockTimer = setTimeout(() => {
+      startupDockTimer = null;
+      if (activationGen !== myGen) return;
+      ensureDockedInSecondarySideBar(context).catch(() => {});
+    }, 50);
+    if (startupDockTimer && typeof startupDockTimer.unref === 'function') {
+      startupDockTimer.unref();
+    }
+  }
 }
 
 function deactivate() {
-  if (acpProviderInstance) {
-    const inst = acpProviderInstance;
-    acpProviderInstance = null;
-    return inst.dispose().catch(() => {});
-  }
+  return cleanupExtensionState();
 }
 
 module.exports = {
@@ -845,4 +1181,10 @@ module.exports = {
   extractEditorCopyPlan,
   normalizeTerminalPasteText,
   createSidebarMenuProvider,
+  createSnapshotContentProvider,
+  createCodeActionProvider,
+  ensureDockedInSecondarySideBar,
+  openAcpChatCommand,
+  toggleAcpChatCommand,
+  askAcpFixDiagnosticsCommand,
 };

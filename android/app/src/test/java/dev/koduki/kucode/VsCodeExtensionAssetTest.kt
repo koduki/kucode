@@ -38,14 +38,16 @@ class VsCodeExtensionAssetTest {
             assertTrue(extDir.resolve("acp-webview.js").isFile)
             val pkgJson = JSONObject(extDir.resolve("package.json").readText())
             assertEquals("kucode-tools", pkgJson.getString("name"))
-            assertEquals("0.10.1", pkgJson.getString("version"))
+            assertEquals("0.10.2", pkgJson.getString("version"))
             assertEquals("./extension.js", pkgJson.getString("main"))
 
             val contributes = pkgJson.getJSONObject("contributes")
             val commands = contributes.getJSONArray("commands")
             val commandIds = (0 until commands.length()).map { commands.getJSONObject(it).getString("command") }
             assertTrue(commandIds.contains("kucode.openAcpChat"))
+            assertTrue(commandIds.contains("kucode.toggleAcpChat"))
             assertTrue(commandIds.contains("kucode.sendSelectionToAcp"))
+            assertTrue(commandIds.contains("kucode.askAcpFixDiagnostics"))
             assertTrue(commandIds.contains("kucode.setupAntigravityCli"))
             assertTrue(commandIds.contains("kucode.setupCopilotCli"))
             assertTrue(commandIds.contains("kucode.openMenu"))
@@ -57,7 +59,25 @@ class VsCodeExtensionAssetTest {
             assertTrue(commandIds.contains("kucode.openManager"))
             assertTrue(commandIds.contains("kucode.requestStorage"))
 
+            val keybindings = contributes.getJSONArray("keybindings")
+            val hasToggleBinding = (0 until keybindings.length()).any { idx ->
+                val kb = keybindings.getJSONObject(idx)
+                kb.getString("command") == "kucode.toggleAcpChat" &&
+                    kb.getString("key") == "ctrl+alt+i" &&
+                    !kb.has("when")
+            }
+            assertTrue(hasToggleBinding)
+
             val menus = contributes.getJSONObject("menus")
+            assertTrue(menus.has("editor/title"))
+            val editorTitle = menus.getJSONArray("editor/title")
+            assertTrue(
+                (0 until editorTitle.length()).any { idx ->
+                    val item = editorTitle.getJSONObject(idx)
+                    item.getString("command") == "kucode.toggleAcpChat" &&
+                        item.getString("group") == "navigation@998"
+                },
+            )
             assertTrue(menus.has("editor/context"))
             assertTrue(menus.has("explorer/context"))
             assertTrue(contributes.getJSONObject("viewsContainers").has("activitybar"))
@@ -67,8 +87,18 @@ class VsCodeExtensionAssetTest {
             assertEquals("limited", capabilities.getJSONObject("untrustedWorkspaces").getString("supported"))
             val acpProps = contributes.getJSONObject("configuration").getJSONObject("properties")
             assertEquals("application", acpProps.getJSONObject("kucode.acp.agents").getString("scope"))
-            assertEquals("application", acpProps.getJSONObject("kucode.acp.permissionMode").getString("scope"))
+            assertEquals(true, acpProps.getJSONObject("kucode.acp.agents").getBoolean("restricted"))
+            val permProp = acpProps.getJSONObject("kucode.acp.permissionMode")
+            assertEquals("application", permProp.getString("scope"))
+            assertEquals(true, permProp.getBoolean("restricted"))
+            assertEquals("ask", permProp.getString("default"))
+            val permEnum = permProp.getJSONArray("enum")
+            assertEquals(
+                listOf("ask", "auto", "allowAll"),
+                (0 until permEnum.length()).map { permEnum.getString(it) },
+            )
             assertEquals("application", acpProps.getJSONObject("kucode.acp.defaultAgent").getString("scope"))
+            assertEquals(true, acpProps.getJSONObject("kucode.acp.defaultAgent").getBoolean("restricted"))
 
             val js = extDir.resolve("extension.js").readText()
             assertTrue(js.contains("KUCODE_ADMIN_PORT"))
