@@ -188,6 +188,72 @@ class RuntimeInstallerTest {
     }
 
     @Test
+    fun ensureMachineVsCodeSettingsMigratesSecondarySideBarOnceAndPreservesSubsequentUserOverrideAndJsonc() {
+        val base = Files.createTempDirectory("xr-settings-sidebar-migrate").toFile()
+        try {
+            val paths = testPaths(base)
+            val installer = RuntimeInstaller(openAsset = { throw AssertionError("unexpected asset open") })
+            val marker = File(paths.vscodeDataDir, ".migrated-secondary-sidebar-v0102")
+            val userSettings = File(paths.vscodeDataDir, "user/User/settings.json")
+
+            // 1. Existing strict JSON with "hidden" (from v0.10.1) migrates once to "visible" and writes marker
+            paths.machineSettingsFile.parentFile!!.mkdirs()
+            paths.machineSettingsFile.writeText(
+                """{"workbench.secondarySideBar.defaultVisibility": "hidden", "editor.fontSize": 18}""",
+            )
+            userSettings.parentFile!!.mkdirs()
+            val userContent = """{"workbench.secondarySideBar.defaultVisibility": "hidden"}"""
+            userSettings.writeText(userContent)
+
+            installer.ensureMachineVsCodeSettings(paths)
+            val migrated = JSONObject(paths.machineSettingsFile.readText())
+            assertEquals("visible", migrated.getString("workbench.secondarySideBar.defaultVisibility"))
+            assertEquals(18, migrated.getInt("editor.fontSize"))
+            assertTrue("Migration marker should be created", marker.isFile)
+            assertEquals("user/User/settings.json must never be touched", userContent, userSettings.readText())
+
+            // 2. Subsequent user change back to "hidden" is preserved once marker exists
+            val userHidden = JSONObject(paths.machineSettingsFile.readText())
+                .put("workbench.secondarySideBar.defaultVisibility", "hidden")
+                .toString(2) + "\n"
+            paths.machineSettingsFile.writeText(userHidden)
+            installer.ensureMachineVsCodeSettings(paths)
+            assertEquals(
+                "hidden",
+                JSONObject(paths.machineSettingsFile.readText()).getString("workbench.secondarySideBar.defaultVisibility"),
+            )
+
+            // 3. Existing strict JSON already set to "visible" still writes marker so later "hidden" is preserved
+            val paths2 = testPaths(File(base, "case3"))
+            val marker2 = File(paths2.vscodeDataDir, ".migrated-secondary-sidebar-v0102")
+            paths2.machineSettingsFile.parentFile!!.mkdirs()
+            paths2.machineSettingsFile.writeText("""{"workbench.secondarySideBar.defaultVisibility": "visible"}""")
+            installer.ensureMachineVsCodeSettings(paths2)
+            assertTrue("Marker should be written even when already visible", marker2.isFile)
+            paths2.machineSettingsFile.writeText(
+                JSONObject(paths2.machineSettingsFile.readText())
+                    .put("workbench.secondarySideBar.defaultVisibility", "hidden")
+                    .toString(2) + "\n",
+            )
+            installer.ensureMachineVsCodeSettings(paths2)
+            assertEquals(
+                "hidden",
+                JSONObject(paths2.machineSettingsFile.readText()).getString("workbench.secondarySideBar.defaultVisibility"),
+            )
+
+            // 4. JSONC Machine settings with "hidden" is left completely untouched
+            val paths3 = testPaths(File(base, "case4"))
+            paths3.machineSettingsFile.parentFile!!.mkdirs()
+            val jsoncWithHidden = "{\n  // keep hidden\n  \"workbench.secondarySideBar.defaultVisibility\": \"hidden\",\n}\n"
+            paths3.machineSettingsFile.writeText(jsoncWithHidden)
+            installer.ensureMachineVsCodeSettings(paths3)
+            assertEquals(jsoncWithHidden, paths3.machineSettingsFile.readText())
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
     fun prepareRuntimeDirectories_syncsWorldReadableAptConfResolvConfCaBundleAndDirModes() {
         val base = Files.createTempDirectory("xr-prepare-test").toFile()
         try {

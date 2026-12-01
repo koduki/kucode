@@ -111,10 +111,12 @@ class PosixRuntimeConfigTest {
 
     @Test
     fun buildMinimalVsCodeSettingsJson_setsOstHighContrastCursorZoomAndTerminalDom() {
+        assertEquals("0.10.2-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
         val json = JSONObject(PosixRuntimeConfig.buildMinimalVsCodeSettingsJson())
         assertEquals(false, json.getBoolean("editor.minimap.enabled"))
         assertEquals(false, json.getBoolean("breadcrumbs.enabled"))
         assertEquals(true, json.getBoolean("security.workspace.trust.enabled"))
+        assertEquals("visible", json.getString("workbench.secondarySideBar.defaultVisibility"))
         assertEquals(true, json.getBoolean("chat.disableAIFeatures"))
         assertEquals("off", json.getString("telemetry.telemetryLevel"))
         assertEquals("off", json.getString("files.autoSave"))
@@ -134,6 +136,7 @@ class PosixRuntimeConfigTest {
         val skipList = (0 until skipShell.length()).map { skipShell.getString(it) }
         assertTrue(skipList.contains("kucode.terminalCopy"))
         assertTrue(skipList.contains("kucode.terminalPaste"))
+        assertTrue(skipList.contains("kucode.toggleAcpChat"))
         assertEquals("copyPaste", json.getString("terminal.integrated.rightClickBehavior"))
     }
 
