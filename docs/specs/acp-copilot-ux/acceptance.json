@@ -1,0 +1,90 @@
+{
+  "slug": "acp-copilot-ux",
+  "version": "0.10.2",
+  "versionCode": 13,
+  "deployTarget": "release-tag",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "category": "right-sidebar-and-manifest",
+      "description": "kucode-tools/package.json contributes kucode.toggleAcpChat (Ctrl+Alt+I, editor/title icon) and kucode.askAcpFixDiagnostics while preserving views.kucode, untrustedWorkspaces='limited', and application+restricted scopes on kucode.acp.{defaultAgent,permissionMode,agents}; PosixRuntimeConfig defaults workbench.secondarySideBar.defaultVisibility='visible' and includes kucode.toggleAcpChat in commandsToSkipShell; RuntimeInstaller performs a one-time idempotent migration from hidden->visible without touching JSONC.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs",
+        "android/app/src/test/java/dev/koduki/kucode/PosixRuntimeConfigTest.kt",
+        "android/app/src/test/java/dev/koduki/kucode/RuntimeInstallerTest.kt"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-2",
+      "category": "auto-permission-mode",
+      "description": "kucode.acp.permissionMode supports ['ask', 'auto', 'allowAll'] with default 'ask' (application-scoped, ignoring workspace overrides). classifyAutoApprove auto-approves strictly workspace-confined read/edit/search/move/think requests and fail-closes on execute/terminal/shell/delete/fetch/unknown kinds, missing edit/read paths, path traversal/symlink escapes, and .git/hooks or .git/config targets. UI mode changes persist globally while 'Switch to Auto (session)' changes session state without writing global config.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-3",
+      "category": "turn-diff-and-undo",
+      "description": "AcpSessionClient invokes onBeforeWriteTextFile before modifying files; AcpChatViewProvider captures pre-turn snapshots on first edit per file, emits turnChanges, supports openTurnDiff (vscode.diff with kucode-acp-snapshot provider), and supports undoTurnChanges restoring modified files and removing newly created files while rejecting workspace/symlink escapes.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-4",
+      "category": "implicit-and-explicit-context",
+      "description": "Active editor and selection changes emit live implicitContext (strictly confined to workspaceRoot) with eye toggle; outgoing prompts include active editor/selection and open tab relative paths when enabled WITHOUT inflating kucode.acp.attachment_count; + Context QuickPick supports files/tabs/problems/selection; Ctrl+. CodeActionProvider offers diagnostic fix and selection consult actions.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-5",
+      "category": "session-history-and-reopen",
+      "description": "AcpSessionClient implements capability-gated session/load and session/list; AcpSessionStore persists redacted sessions atomically with crash-finalized recovery; reopening switches agents automatically, prefers native session/load when supported, and falls back to local transcript restore + one-shot redacted handoff on session/new; last active session auto-restores on webview ready.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-6",
+      "category": "copilot-minimal-ui-and-queue",
+      "description": "Webview HTML keeps strict CSP nonce, OST pure-black #000000 background, single valid inline <script>, 1-line header (+, history, reconnect, settings), composer bottom bar (Ask/Auto/All, agent, config), DOM-only Markdown rendering with Copy + Insert at Cursor, clickable workspace file links, smart auto-scroll + Latest pill, Thinking indicator, prompt queue during active turn (auto-draining on turnEnd, cleared on cancel), and up-arrow prompt history.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-7",
+      "category": "release-version-parity",
+      "description": "Release metadata is consistently bumped to 0.10.2 (versionCode = 13, RUNTIME_VERSION = '0.10.2-debian12-openvscode-1.109.5') across build.gradle.kts, PosixRuntimeConfig.kt, kucode-tools/package.json, extension.js, acp-webview.js, and acp-client.js, and all existing oracle suites (including otel-flight-recorder and updated agy-installer-fix parity check) pass.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs",
+        "tests/oracle/agy-installer-fix.oracle.test.cjs",
+        "tests/oracle/otel-flight-recorder.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-8",
+      "category": "physical-device-aura-ux",
+      "description": "Physical XREAL AURA real-device verification of right Secondary Side Bar layout, Ctrl+Alt+I toggle, Ctrl+. QuickFix, OST pure-black legibility, and live agy acp / copilot CLI session/load.",
+      "verification": "manual-hardware",
+      "status": "NOT RUN",
+      "passed": false
+    }
+  ]
+}

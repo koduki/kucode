@@ -611,41 +611,55 @@ test('[AC-5] kucode-install-agy verifies curl/git/tar/gzip/sha512sum, preserves 
 });
 
 // ---------------------------------------------------------------------------
-// AC-6: Consistent release version parity 0.10.1 (versionCode = 12)
+// AC-6: Consistent release version parity (>= 0.10.1, versionCode >= 12)
 // ---------------------------------------------------------------------------
-test('[AC-6] Release version metadata is consistently bumped to 0.10.1 (versionCode = 12) across Gradle, PosixRuntimeConfig, and kucode-tools assets', () => {
+test('[AC-6] Release version metadata maintains >= 0.10.1 (versionCode >= 12) and exact cross-file parity across Gradle, PosixRuntimeConfig, and kucode-tools assets', () => {
   const buildGradle = fs.readFileSync(BUILD_GRADLE_PATH, 'utf8');
-  assert.match(buildGradle, /\bversionCode\s*=\s*12\b/, 'build.gradle.kts must set versionCode = 12');
-  assert.match(buildGradle, /\bversionName\s*=\s*"0\.10\.1"/, 'build.gradle.kts must set versionName = "0.10.1"');
+  const vcMatch = buildGradle.match(/\bversionCode\s*=\s*(\d+)\b/);
+  assert.ok(vcMatch, 'build.gradle.kts must define integer versionCode');
+  const versionCode = Number(vcMatch[1]);
+  assert.ok(versionCode >= 12, `build.gradle.kts versionCode must be >= 12, got ${versionCode}`);
+
+  const vnMatch = buildGradle.match(/\bversionName\s*=\s*"(\d+)\.(\d+)\.(\d+)"/);
+  assert.ok(vnMatch, 'build.gradle.kts must define semver versionName = "X.Y.Z"');
+  const major = Number(vnMatch[1]);
+  const minor = Number(vnMatch[2]);
+  const patch = Number(vnMatch[3]);
+  const versionName = `${major}.${minor}.${patch}`;
+  const isAtLeast0101 =
+    major > 0 || (major === 0 && (minor > 10 || (minor === 10 && patch >= 1)));
+  assert.ok(isAtLeast0101, `build.gradle.kts versionName must be >= 0.10.1, got ${versionName}`);
+
+  const escapedVersion = versionName.replace(/\./g, '\\.');
 
   const posixRuntimeConfig = fs.readFileSync(POSIX_RUNTIME_CONFIG_PATH, 'utf8');
   assert.match(
     posixRuntimeConfig,
-    /const val RUNTIME_VERSION\s*=\s*"0\.10\.1-debian12-openvscode-1\.109\.5"/,
-    'PosixRuntimeConfig.RUNTIME_VERSION must be "0.10.1-debian12-openvscode-1.109.5"'
+    new RegExp(`const val RUNTIME_VERSION\\s*=\\s*"${escapedVersion}-debian12-openvscode-[^"]+"`),
+    `PosixRuntimeConfig.RUNTIME_VERSION must start with "${versionName}-debian12-openvscode-"`
   );
 
   const toolsPkg = JSON.parse(fs.readFileSync(TOOLS_PACKAGE_JSON_PATH, 'utf8'));
-  assert.equal(toolsPkg.version, '0.10.1', 'kucode-tools/package.json version must be 0.10.1');
+  assert.equal(toolsPkg.version, versionName, `kucode-tools/package.json version must match ${versionName}`);
 
   const extensionJs = fs.readFileSync(TOOLS_EXTENSION_JS_PATH, 'utf8');
   assert.match(
     extensionJs,
-    /extensionVersion\s*:\s*['"]0\.10\.1['"]/,
-    "kucode-tools/extension.js must pass extensionVersion: '0.10.1'"
+    new RegExp(`extensionVersion\\s*:\\s*['"]${escapedVersion}['"]`),
+    `kucode-tools/extension.js must pass extensionVersion: '${versionName}'`
   );
 
   const acpWebviewJs = fs.readFileSync(TOOLS_ACP_WEBVIEW_JS_PATH, 'utf8');
   assert.match(
     acpWebviewJs,
-    /this\.extensionVersion\s*=\s*\(options\s*&&\s*options\.extensionVersion\)\s*\|\|\s*['"]0\.10\.1['"]/,
-    "kucode-tools/acp-webview.js must default extensionVersion fallback to '0.10.1'"
+    new RegExp(`this\\.extensionVersion\\s*=\\s*(?:\\(\\s*options\\s*&&\\s*options\\.extensionVersion\\s*\\)|options\\.extensionVersion)\\s*\\|\\|\\s*['"]${escapedVersion}['"]`),
+    `kucode-tools/acp-webview.js must default extensionVersion fallback to '${versionName}'`
   );
 
   const acpClientJs = fs.readFileSync(TOOLS_ACP_CLIENT_JS_PATH, 'utf8');
   assert.match(
     acpClientJs,
-    /this\.clientVersion\s*=\s*options\.clientVersion\s*\|\|\s*['"]0\.10\.1['"]/,
-    "kucode-tools/acp-client.js must default clientVersion fallback to '0.10.1'"
+    new RegExp(`this\\.clientVersion\\s*=\\s*(?:\\(\\s*options\\s*&&\\s*options\\.clientVersion\\s*\\)|options\\.clientVersion)\\s*\\|\\|\\s*['"]${escapedVersion}['"]`),
+    `kucode-tools/acp-client.js must default clientVersion fallback to '${versionName}'`
   );
 });
