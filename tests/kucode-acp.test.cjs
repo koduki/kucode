@@ -1307,4 +1307,212 @@ test('AcpChatViewProvider drains prompts queued after cancel, aligns activeAgent
   assert.equal(provider2.activeAgentId, 'copilot');
 });
 
+test('AcpChatViewProvider preserves isPrompting lock across cold-start connect and queues concurrent prompts', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-coldlock-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const agentScript = createMockAcpAgentScript(base);
+
+  const posted = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          get(key) {
+            if (key === 'acp.agents') {
+              return {
+                antigravity: { label: 'Mock AGY', command: process.execPath, args: [agentScript], env: {} },
+              };
+            }
+            return undefined;
+          },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 'hist.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Cold start: NOT connected yet. Start slow prompt first.
+  const firstTurn = listener({ type: 'sendPrompt', text: 'TRIGGER_CANCEL' });
+  await new Promise((r) => setTimeout(r, 150));
+
+  // Must still hold isPrompting=true during active cold-started turn
+  assert.equal(provider.isPrompting, true, 'isPrompting must remain true after cold-start _ensureConnected');
+
+  // Sending a second prompt while first turn is running must enqueue, NOT bypass the queue
+  await listener({ type: 'sendPrompt', text: 'QUEUED_SECOND' });
+  assert.equal(provider.promptQueue.length, 1);
+  assert.ok(posted.some((m) => m.type === 'queue' && m.items.length === 1 && m.items[0].text === 'QUEUED_SECOND'));
+
+  // Cancel first turn (clears queue & exits cleanly)
+  await listener({ type: 'cancel' });
+  await firstTurn;
+});
+
+test('AcpChatViewProvider blocks undo while prompting and aborts undo without modifying any file after intervening edits', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-undo-guard-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const fileA = path.join(workspace, 'hello.txt');
+  fs.writeFileSync(fileA, 'L1\nL2\nL3\nL4\n', 'utf8');
+  const agentScript = createMockAcpAgentScript(base);
+
+  const posted = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          get(key) {
+            if (key === 'acp.permissionMode') return 'allowAll';
+            if (key === 'acp.agents') {
+              return {
+                antigravity: { label: 'Mock AGY', command: process.execPath, args: [agentScript], env: {} },
+              };
+            }
+            return undefined;
+          },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 'hist.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Execute real turn that writes sub/output.txt via fs/write_text_file
+  await listener({ type: 'sendPrompt', text: 'TRIGGER_FULL_FLOW' });
+  const changes = posted.find((m) => m.type === 'turnChanges' && m.files.length > 0);
+  assert.ok(changes, 'Expected turnChanges after TRIGGER_FULL_FLOW');
+  const outFile = path.join(workspace, 'sub', 'output.txt');
+  assert.equal(fs.existsSync(outFile), true);
+  const turnOutput = fs.readFileSync(outFile, 'utf8');
+
+  // Also add a second snapshotted existing file to verify atomic all-or-nothing abort
+  const map = provider.turnSnapshots.get(changes.turnId);
+  const secondFile = path.join(workspace, 'second.txt');
+  fs.writeFileSync(secondFile, 'AFTER_TURN_SECOND', 'utf8');
+  map.set(secondFile, {
+    absPath: secondFile,
+    relPath: 'second.txt',
+    existed: true,
+    beforeContent: 'BEFORE_TURN_SECOND',
+    afterContent: 'AFTER_TURN_SECOND',
+    created: false,
+    undone: false,
+  });
+
+  // 1. Undo while isPrompting === true must be rejected without mutating files
+  provider.isPrompting = true;
+  await listener({ type: 'undoTurnChanges', turnId: changes.turnId });
+  assert.equal(fs.readFileSync(secondFile, 'utf8'), 'AFTER_TURN_SECOND');
+  assert.equal(fs.readFileSync(outFile, 'utf8'), turnOutput);
+  assert.ok(posted.some((m) => m.type === 'error' && /応答中/.test(m.message)));
+  provider.isPrompting = false;
+
+  // 2. User edits sub/output.txt after turn end -> Undo must abort ALL files atomically!
+  fs.writeFileSync(outFile, 'USER_INTERVENING_EDIT', 'utf8');
+  await listener({ type: 'undoTurnChanges', turnId: changes.turnId });
+  assert.equal(fs.readFileSync(outFile, 'utf8'), 'USER_INTERVENING_EDIT', 'Intervening edit must not be deleted');
+  assert.equal(fs.readFileSync(secondFile, 'utf8'), 'AFTER_TURN_SECOND', 'No file in turn should be reverted on conflict');
+  assert.ok(posted.some((m) => m.type === 'error' && /編集されている/.test(m.message)));
+});
+
+test('AcpChatViewProvider auto permission mode only auto-selects allow_once and never falls back to allow_always', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-auto-once-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const posted = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: base } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 's.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  provider.permissionMode = 'auto';
+  let settled = false;
+  const permPromise = provider._handlePermissionFromAgent({
+    toolCall: { kind: 'edit', title: 'Edit app.js', rawInput: { path: 'app.js' } },
+    options: [
+      { optionId: 'always-1', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'reject-1', name: 'Reject', kind: 'reject_once' },
+    ],
+  }).then((res) => {
+    settled = true;
+    return res;
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(settled, false, 'auto mode must NOT auto-select allow_always when allow_once is absent');
+  const req = [...posted].reverse().find((m) => m.type === 'permissionRequest');
+  assert.ok(req, 'Expected permissionRequest to prompt user');
+
+  // Resolve manually so test cleans up
+  await listener({ type: 'permissionDecision', permId: req.permId, optionId: 'reject-1' });
+  assert.deepEqual(await permPromise, { outcome: { outcome: 'selected', optionId: 'reject-1' } });
+});
+
+
 

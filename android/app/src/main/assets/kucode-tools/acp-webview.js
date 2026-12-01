@@ -977,11 +977,49 @@ class AcpChatViewProvider {
     await this._openWorkspaceFileLocation(safePath, 1);
   }
 
+  _readCurrentFileContent(safePath) {
+    const openDoc = ((vscode.workspace && vscode.workspace.textDocuments) || []).find(
+      (d) => d && d.uri && d.uri.fsPath === safePath
+    );
+    if (openDoc && typeof openDoc.getText === 'function') {
+      return String(openDoc.getText());
+    }
+    let stat = null;
+    try {
+      stat = fs.lstatSync(safePath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return null;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error('シンボリックリンクへの操作は安全のため拒否しました: ' + safePath);
+    }
+    if (!stat.isFile()) return null;
+    return fs.readFileSync(safePath, 'utf8');
+  }
+
+  _capturePostTurnSnapshots(turnId) {
+    const map = this.turnSnapshots.get(String(turnId || ''));
+    if (!map || map.size === 0) return;
+    for (const entry of map.values()) {
+      try {
+        entry.afterContent = this._readCurrentFileContent(entry.absPath);
+      } catch (_) {
+        entry.afterContent = undefined;
+      }
+    }
+  }
+
   async _undoTurnChanges(turnId) {
     const tid = String(turnId || '');
     const map = this.turnSnapshots.get(tid);
     if (!map || map.size === 0) return;
+    if (this.isPrompting) {
+      this._post({ type: 'error', message: 'エージェント応答中は元に戻せません' });
+      return;
+    }
     const root = getWorkspaceRoot();
+    const validated = [];
     for (const entry of map.values()) {
       const safePath = resolveSafeWorkspacePath(root, entry.absPath);
       let stat = null;
@@ -993,6 +1031,19 @@ class AcpChatViewProvider {
       if (stat && stat.isSymbolicLink()) {
         throw new Error('シンボリックリンクへの Undo は安全のため拒否しました: ' + entry.relPath);
       }
+      if (entry.afterContent !== undefined) {
+        const currentContent = this._readCurrentFileContent(safePath);
+        if (currentContent !== entry.afterContent) {
+          this._post({
+            type: 'error',
+            message: 'ターン終了後にファイルが編集されているため元に戻せませんでした: ' + entry.relPath,
+          });
+          return;
+        }
+      }
+      validated.push({ entry, safePath, stat });
+    }
+    for (const { entry, safePath, stat } of validated) {
       if (entry.existed === true) {
         const openDoc = ((vscode.workspace && vscode.workspace.textDocuments) || []).find(
           (d) => d && d.uri && d.uri.fsPath === safePath
@@ -1549,11 +1600,14 @@ class AcpChatViewProvider {
     }
   }
 
-  async _disconnectClient() {
+  async _disconnectClient(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
     const disconnectGen = this.sessionGen;
     this._finalizeActiveTurnAsInterrupted();
     this._cancelAllPendingPermissions();
-    this.isPrompting = false;
+    if (!opts.preservePrompting) {
+      this.isPrompting = false;
+    }
     this.availableCommands = [];
     this.configOptions = [];
     this.sessionTitle = '';
@@ -1578,7 +1632,7 @@ class AcpChatViewProvider {
     const opts = connectOpts && typeof connectOpts === 'object' ? connectOpts : {};
     const myGen = opts.expectedGen !== undefined ? opts.expectedGen : ++this.sessionGen;
 
-    await this._disconnectClient();
+    await this._disconnectClient({ preservePrompting: Boolean(opts.preservePrompting) });
     if (myGen !== this.sessionGen) return null;
 
     const agents = getConfiguredAgents();
@@ -1808,7 +1862,7 @@ class AcpChatViewProvider {
 
     let client = null;
     try {
-      client = await this._ensureConnected(false, { expectedGen: myGen });
+      client = await this._ensureConnected(false, { expectedGen: myGen, preservePrompting: true });
     } catch (err) {
       if (myGen === this.sessionGen) {
         this.isPrompting = false;
@@ -1821,6 +1875,7 @@ class AcpChatViewProvider {
       }
       return;
     }
+    this.isPrompting = true;
 
     const attachments = hasExplicitOverride
       ? explicitAttachmentsOverride
@@ -1908,6 +1963,7 @@ class AcpChatViewProvider {
     try {
       const result = await client.prompt(blocks);
       const stopReason = (result && result.stopReason) || 'end_turn';
+      this._capturePostTurnSnapshots(turnId);
       const changedFiles = this._getTurnChangedFilesSummary(turnId);
       turnRecord.status = stopReason === 'cancelled' ? 'interrupted' : 'completed';
       turnRecord.stopReason = stopReason;
@@ -1939,6 +1995,7 @@ class AcpChatViewProvider {
       });
     } catch (err) {
       const message = err && err.message ? err.message : String(err);
+      this._capturePostTurnSnapshots(turnId);
       const changedFiles = this._getTurnChangedFilesSummary(turnId);
       turnRecord.status = 'error';
       turnRecord.errorText = message;
@@ -2016,9 +2073,7 @@ class AcpChatViewProvider {
         });
       }
     } else if (this.permissionMode === 'auto' && autoCheck.allowed === true) {
-      const allow =
-        options.find((o) => o && o.kind === 'allow_once') ||
-        options.find((o) => o && o.kind === 'allow_always');
+      const allow = options.find((o) => o && o.kind === 'allow_once');
       if (allow) {
         return Promise.resolve({
           outcome: { outcome: 'selected', optionId: allow.optionId },
@@ -2892,8 +2947,10 @@ class AcpChatViewProvider {
     }
     const undoBtn = document.createElement('button');
     undoBtn.className = undone ? '' : 'danger';
+    undoBtn.dataset.role = 'undo-btn';
+    undoBtn.dataset.undone = undone ? '1' : '0';
     undoBtn.textContent = undone ? '元に戻しました' : 'Undo';
-    undoBtn.disabled = Boolean(undone);
+    undoBtn.disabled = Boolean(undone) || isPrompting;
     undoBtn.addEventListener('click', () => {
       vscode.postMessage({ type: 'undoTurnChanges', turnId });
     });
@@ -3097,6 +3154,10 @@ class AcpChatViewProvider {
     isPrompting = active;
     stopBtn.style.display = active ? '' : 'none';
     sendBtn.title = active ? 'キューに追加' : '送信';
+    const undoBtn = changesBar.querySelector('[data-role="undo-btn"]');
+    if (undoBtn) {
+      undoBtn.disabled = undoBtn.dataset.undone === '1' || active;
+    }
   }
 
   function doSend() {
