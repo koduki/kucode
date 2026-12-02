@@ -191,12 +191,28 @@ function resolveSafeWorkspacePath(workspaceRoot, requestedPath) {
     throw new Error('Path escapes workspace root: ' + requestedPath);
   }
 
-  // Walk up to the deepest existing ancestor and resolve symlinks
+  // Walk up to the deepest existing ancestor without following symlinks so dangling symlinks are caught
   let probe = candidate;
   const trailing = [];
   while (true) {
-    if (fs.existsSync(probe)) {
-      const realProbe = fs.realpathSync(probe);
+    let stat = null;
+    try {
+      stat = fs.lstatSync(probe);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    if (stat) {
+      let realProbe;
+      try {
+        realProbe = fs.realpathSync(probe);
+      } catch (_) {
+        if (stat.isSymbolicLink()) {
+          throw new Error('Dangling symlink is not allowed: ' + requestedPath);
+        }
+        throw new Error('Invalid path: ' + requestedPath);
+      }
       const realRel = path.relative(canonicalRoot, realProbe);
       if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
         throw new Error('Symlink escapes workspace root: ' + requestedPath);
@@ -236,6 +252,223 @@ function isAuthRequiredError(err) {
   return /auth|login|token|401|not logged in|unauthorized|sign in|credentials/i.test(msg);
 }
 
+const SAFE_AUTO_KINDS = Object.freeze(['read', 'edit', 'search', 'move', 'think']);
+const FORBIDDEN_AUTO_KINDS = Object.freeze([
+  'execute',
+  'terminal',
+  'shell',
+  'bash',
+  'command',
+  'delete',
+  'remove',
+  'fetch',
+  'network',
+  'http',
+  'web',
+  'other',
+]);
+
+const FORBIDDEN_INPUT_KEYS = new Set(['command', 'cmd', 'script', 'shell', 'url', 'uri']);
+const PATH_INPUT_KEYS = new Set([
+  'path',
+  'filepath',
+  'file',
+  'target',
+  'source',
+  'dest',
+  'destination',
+  'cwd',
+  'dir',
+  'directory',
+  'paths',
+  'files',
+]);
+
+function redactSensitiveText(raw) {
+  if (raw === undefined || raw === null) return '';
+  let out = String(raw);
+  const adminToken = typeof process.env.KUCODE_ADMIN_TOKEN === 'string' ? process.env.KUCODE_ADMIN_TOKEN.trim() : '';
+  if (adminToken.length >= 8 && out.includes(adminToken)) {
+    out = out.split(adminToken).join('[REDACTED_TOKEN]');
+  }
+  out = out.replace(/-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}[\s\S]*?-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}/g, '[REDACTED_PRIVATE_KEY]');
+  out = out.replace(/\b(https?|wss?|ftp|ssh|git):\/\/([^:@\s"'/]+):([^@\s"'/]+)@/gi, '$1://$2:[REDACTED]@');
+  out = out.replace(/([?&#])(tkn|token|access_token|refresh_token|id_token|client_secret|code|api_key|apikey|key|secret|password|passwd|x-amz-signature|x-amz-security-token|code_challenge|code_verifier|nonce|login_hint|session_state|device_code|user_code|oauth_token|oauth_verifier)=([^&#\s"']+)/gi, '$1$2=[REDACTED]');
+  out = out.replace(/(vscode-tkn)=([^;\s"']+)/gi, '$1=[REDACTED]');
+  out = out.replace(/((?:X-KuCode-Token|X-API-Key|X-Goog-Api-Key|Anthropic-Api-Key|Proxy-Authorization)\s*:\s*)([^\r\n]+)/gim, '$1[REDACTED]');
+  out = out.replace(/(Authorization\s*:\s*(?:(?:Bearer|Basic|Token|Digest|AWS4-HMAC-SHA256)\s+)?)([^\r\n"']+)/gim, '$1[REDACTED]');
+  out = out.replace(/\b((?:Bearer|Basic|Token)\s+)([^\s"';,]+)/gi, '$1[REDACTED]');
+  out = out.replace(/\b([A-Z0-9_]*(?:TOKEN|API_KEY|SECRET|PASSWORD|PASSWD)=)([^\s"'`]+)/gi, '$1[REDACTED]');
+  out = out.replace(/("(?:access_token|refresh_token|id_token|client_secret|api_key|apiKey|password|secret|token|authorization)"\s*:\s*")([^"]+)(")/gi, '$1[REDACTED]$3');
+  out = out.replace(/\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[REDACTED_GH_TOKEN]');
+  out = out.replace(/\b(sk-(?:proj-|ant-[A-Za-z0-9_-]*|svcacct-)?[A-Za-z0-9_-]{20,})\b/g, '[REDACTED_API_KEY]');
+  out = out.replace(/\b(AIza[0-9A-Za-z_-]{35})\b/g, '[REDACTED_GOOGLE_KEY]');
+  out = out.replace(/\b(xox[baprs]-[0-9A-Za-z-]{10,})\b/g, '[REDACTED_SLACK_TOKEN]');
+  out = out.replace(/\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g, '[REDACTED_AWS_KEY]');
+  out = out.replace(/\b(hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})\b/g, '[REDACTED_API_KEY]');
+  return out;
+}
+
+function redactErrorMessage(raw) {
+  return redactSensitiveText(raw).slice(0, 512);
+}
+
+function isNonEmptyValue(val) {
+  if (val === null || val === undefined || val === false) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object') return Object.keys(val).length > 0;
+  return true;
+}
+
+function inspectToolRawInput(rawInput) {
+  let hasForbiddenField = false;
+  const paths = [];
+  const seen = new WeakSet();
+
+  const visit = (node, depth) => {
+    if (hasForbiddenField) return;
+    if (depth > 16) {
+      hasForbiddenField = true;
+      return;
+    }
+    if (node === null || node === undefined) return;
+    if (Array.isArray(node)) {
+      if (seen.has(node)) return;
+      seen.add(node);
+      for (const item of node) {
+        if (item && typeof item === 'object') {
+          visit(item, depth + 1);
+          if (hasForbiddenField) return;
+        }
+      }
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (seen.has(node)) return;
+    seen.add(node);
+
+    for (const [key, value] of Object.entries(node)) {
+      const lowerKey = key.toLowerCase();
+      if (FORBIDDEN_INPUT_KEYS.has(lowerKey) && isNonEmptyValue(value)) {
+        hasForbiddenField = true;
+        return;
+      }
+      if (PATH_INPUT_KEYS.has(lowerKey)) {
+        if (typeof value === 'string') {
+          if (value.trim().length > 0) paths.push(value);
+        } else if (Array.isArray(value)) {
+          for (const item of value) {
+            if (typeof item === 'string') {
+              if (item.trim().length > 0) paths.push(item);
+            } else if (item && typeof item === 'object') {
+              visit(item, depth + 1);
+              if (hasForbiddenField) return;
+            }
+          }
+        } else if (value && typeof value === 'object') {
+          visit(value, depth + 1);
+          if (hasForbiddenField) return;
+        }
+      } else if (value && typeof value === 'object') {
+        visit(value, depth + 1);
+        if (hasForbiddenField) return;
+      }
+    }
+  };
+
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (trimmed.length > 0) {
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch (_) {
+          hasForbiddenField = true;
+        }
+        if (!hasForbiddenField && parsed && typeof parsed === 'object') {
+          visit(parsed, 0);
+        }
+      } else if (/(?:^|[\s,&;])(?:command|cmd|script|shell|url|uri)\s*[:=]\s*\S/i.test(trimmed)) {
+        hasForbiddenField = true;
+      }
+    }
+  } else if (rawInput && typeof rawInput === 'object') {
+    visit(rawInput, 0);
+  }
+
+  return { hasForbiddenField, paths };
+}
+
+/**
+ * Fail-closed classifier for `auto` permission mode.
+ * Allows only strictly workspace-confined safe kinds without forbidden shell/network fields
+ * or protected `.git/hooks` / `.git/config` targets.
+ */
+function classifyAutoApprove(params, workspaceRoot) {
+  const toolCall = params && typeof params === 'object' && params.toolCall && typeof params.toolCall === 'object'
+    ? params.toolCall
+    : {};
+  const kind = typeof toolCall.kind === 'string' ? toolCall.kind.trim().toLowerCase() : '';
+  if (!kind || FORBIDDEN_AUTO_KINDS.includes(kind) || !SAFE_AUTO_KINDS.includes(kind)) {
+    return { allowed: false, reason: 'disallowed_or_unknown_kind' };
+  }
+
+  const inspected = inspectToolRawInput(toolCall.rawInput);
+  if (inspected.hasForbiddenField) {
+    return { allowed: false, reason: 'forbidden_input_field' };
+  }
+
+  const candidatePaths = [...inspected.paths];
+  if (Array.isArray(toolCall.locations)) {
+    for (const loc of toolCall.locations) {
+      if (typeof loc === 'string' && loc.trim().length > 0) {
+        candidatePaths.push(loc);
+      } else if (loc && typeof loc === 'object') {
+        if (typeof loc.path === 'string' && loc.path.trim().length > 0) {
+          candidatePaths.push(loc.path);
+        } else if (typeof loc.filePath === 'string' && loc.filePath.trim().length > 0) {
+          candidatePaths.push(loc.filePath);
+        }
+      }
+    }
+  }
+
+  if (['read', 'edit', 'move'].includes(kind) && candidatePaths.length === 0) {
+    return { allowed: false, reason: 'missing_target_path' };
+  }
+
+  const isMutatingKind = kind === 'edit' || kind === 'move';
+  let canonicalRoot = null;
+  for (const p of candidatePaths) {
+    if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+      return { allowed: false, reason: 'missing_workspace_root' };
+    }
+    let safePath;
+    try {
+      if (canonicalRoot === null) {
+        canonicalRoot = fs.realpathSync(workspaceRoot);
+      }
+      safePath = resolveSafeWorkspacePath(workspaceRoot, p);
+    } catch (_) {
+      return { allowed: false, reason: 'path_outside_workspace' };
+    }
+    const rel = path.relative(canonicalRoot, safePath).replace(/\\/g, '/');
+    if (
+      rel === '.git/config' ||
+      rel === '.git/hooks' ||
+      rel.startsWith('.git/hooks/') ||
+      /(^|\/)\.git\/(hooks(\/|$)|config$)/.test(rel) ||
+      (isMutatingKind && (rel === '.git' || /(^|\/)\.git$/.test(rel)))
+    ) {
+      return { allowed: false, reason: 'protected_git_path' };
+    }
+  }
+
+  return { allowed: true, reason: 'safe_workspace_tool' };
+}
+
 class AcpSessionClient extends EventEmitter {
   /**
    * @param {object} options
@@ -246,6 +479,7 @@ class AcpSessionClient extends EventEmitter {
    * @param {(params: object) => Promise<object>} [options.onPermissionRequest]
    * @param {(absPath: string) => Promise<string|null>} [options.readOpenEditorText]
    * @param {(absPath: string, content: string) => Promise<boolean>} [options.writeOpenEditorText]
+   * @param {(absPath: string, content: string) => Promise<void>|void} [options.onBeforeWriteTextFile]
    * @param {number} [options.initTimeoutMs]
    * @param {number} [options.requestTimeoutMs]
    * @param {string} [options.clientVersion]
@@ -259,9 +493,10 @@ class AcpSessionClient extends EventEmitter {
     this.onPermissionRequest = options.onPermissionRequest || null;
     this.readOpenEditorText = options.readOpenEditorText || null;
     this.writeOpenEditorText = options.writeOpenEditorText || null;
+    this.onBeforeWriteTextFile = options.onBeforeWriteTextFile || null;
     this.initTimeoutMs = options.initTimeoutMs || DEFAULT_INIT_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs || DEFAULT_REQUEST_TIMEOUT_MS;
-    this.clientVersion = options.clientVersion || '0.10.1';
+    this.clientVersion = options.clientVersion || '0.10.2';
 
     this.proc = null;
     this.connected = false;
@@ -281,9 +516,25 @@ class AcpSessionClient extends EventEmitter {
     this.disposed = false;
   }
 
-  async connect() {
+  supportsLoadSession() {
+    return Boolean(this.agentCapabilities && this.agentCapabilities.loadSession === true);
+  }
+
+  supportsListSessions() {
+    return Boolean(
+      this.agentCapabilities &&
+        (this.agentCapabilities.listSessions === true ||
+          (this.agentCapabilities.sessionCapabilities &&
+            this.agentCapabilities.sessionCapabilities.list))
+    );
+  }
+
+  async connect(options = {}) {
     if (this.disposed) throw new Error('ACP client is disposed');
     if (this.proc) throw new Error('ACP client already started');
+
+    const opts = options && typeof options === 'object' ? options : {};
+    const resumeSessionId = opts.resumeSessionId ? String(opts.resumeSessionId) : '';
 
     const augmentedPath = buildAugmentedPath(this.extraEnv.PATH || process.env.PATH, process.env.HOME);
     const resolvedCmd = resolveExecutableOnPath(this.command, augmentedPath, process.env.HOME);
@@ -361,22 +612,40 @@ class AcpSessionClient extends EventEmitter {
     this.connected = true;
 
     let sessionResp;
+    let loadedSession = false;
+    const shouldLoad = Boolean(resumeSessionId && this.supportsLoadSession());
     try {
-      sessionResp = await this.sendRequest(
-        'session/new',
-        {
-          cwd: this.workspaceRoot,
-          mcpServers: [],
-        },
-        this.initTimeoutMs
-      );
+      if (shouldLoad) {
+        sessionResp = await this.sendRequest(
+          'session/load',
+          {
+            sessionId: resumeSessionId,
+            cwd: this.workspaceRoot,
+            mcpServers: [],
+          },
+          this.initTimeoutMs
+        );
+        loadedSession = true;
+      } else {
+        sessionResp = await this.sendRequest(
+          'session/new',
+          {
+            cwd: this.workspaceRoot,
+            mcpServers: [],
+          },
+          this.initTimeoutMs
+        );
+      }
     } catch (err) {
       if (err && typeof err === 'object' && this.authMethods.length > 0 && !err.authMethods) {
         err.authMethods = this.authMethods;
       }
       throw err;
     }
-    this.sessionId = sessionResp && sessionResp.sessionId ? String(sessionResp.sessionId) : null;
+    this.sessionId =
+      sessionResp && sessionResp.sessionId
+        ? String(sessionResp.sessionId)
+        : (loadedSession ? resumeSessionId : null);
     this.modes = sessionResp && sessionResp.modes ? sessionResp.modes : null;
     this.configOptions = Array.isArray(sessionResp && sessionResp.configOptions)
       ? sessionResp.configOptions
@@ -392,6 +661,7 @@ class AcpSessionClient extends EventEmitter {
       modes: this.modes,
       configOptions: this.configOptions,
       authMethods: this.authMethods,
+      loadedSession,
     });
     return {
       sessionId: this.sessionId,
@@ -399,7 +669,60 @@ class AcpSessionClient extends EventEmitter {
       modes: this.modes,
       configOptions: this.configOptions,
       authMethods: this.authMethods,
+      loadedSession,
     };
+  }
+
+  async loadSession(sessionId) {
+    if (!this.supportsLoadSession()) {
+      const err = new Error('ACP agent does not support session/load');
+      err.code = 'UNSUPPORTED_CAPABILITY';
+      throw err;
+    }
+    if (!this.connected) {
+      throw new Error('ACP client is not connected');
+    }
+    const targetSessionId = String(sessionId || '');
+    if (!targetSessionId) {
+      throw new Error('sessionId is required');
+    }
+    const resp = await this.sendRequest(
+      'session/load',
+      {
+        sessionId: targetSessionId,
+        cwd: this.workspaceRoot,
+        mcpServers: [],
+      },
+      this.initTimeoutMs
+    );
+    this.sessionId = resp && resp.sessionId ? String(resp.sessionId) : targetSessionId;
+    if (resp && resp.modes !== undefined) {
+      this.modes = resp.modes;
+    }
+    if (resp && Array.isArray(resp.configOptions)) {
+      this.configOptions = resp.configOptions;
+    }
+    return {
+      sessionId: this.sessionId,
+      modes: this.modes,
+      configOptions: this.configOptions,
+    };
+  }
+
+  async listSessions() {
+    if (!this.supportsListSessions()) {
+      const err = new Error('ACP agent does not support session/list');
+      err.code = 'UNSUPPORTED_CAPABILITY';
+      throw err;
+    }
+    if (!this.connected) {
+      throw new Error('ACP client is not connected');
+    }
+    return await this.sendRequest(
+      'session/list',
+      { cwd: this.workspaceRoot },
+      this.initTimeoutMs
+    );
   }
 
   async prompt(promptBlocks) {
@@ -688,6 +1011,9 @@ class AcpSessionClient extends EventEmitter {
     if (Buffer.byteLength(content, 'utf8') > MAX_READ_BYTES) {
       throw new Error(`Write exceeds ${MAX_READ_BYTES} byte limit`);
     }
+    if (typeof this.onBeforeWriteTextFile === 'function') {
+      await this.onBeforeWriteTextFile(safePath, content);
+    }
     let handledByEditor = false;
     if (typeof this.writeOpenEditorText === 'function') {
       handledByEditor = Boolean(await this.writeOpenEditorText(safePath, content));
@@ -870,11 +1196,16 @@ class AcpSessionClient extends EventEmitter {
 module.exports = {
   PROTOCOL_VERSION,
   DEFAULT_AGENT_PRESETS,
+  SAFE_AUTO_KINDS,
+  FORBIDDEN_AUTO_KINDS,
   buildAugmentedPath,
   resolveExecutableOnPath,
   resolveSafeWorkspacePath,
   sliceLines,
   isAuthRequiredError,
+  redactSensitiveText,
+  redactErrorMessage,
+  classifyAutoApprove,
   parseTraceParent,
   deriveChildTraceParent,
   AcpSessionClient,

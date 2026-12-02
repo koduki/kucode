@@ -2,7 +2,7 @@
   "name": "kucode-tools",
   "displayName": "KuCode Diagnostics & Tools",
   "description": "Built-in Android XR ACP AI agent chat, diagnostics, clipboard bridge, optical presets, log viewer, and storage menu for KuCode",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "publisher": "koduki",
   "engines": {
     "vscode": "^1.80.0"
@@ -28,8 +28,17 @@
         "icon": "$(comment-discussion)"
       },
       {
+        "command": "kucode.toggleAcpChat",
+        "title": "KuCode: AI エージェント (ACP) チャットを開閉",
+        "icon": "$(comment-discussion)"
+      },
+      {
         "command": "kucode.sendSelectionToAcp",
         "title": "KuCode: 選択範囲を AI (ACP) チャットへ送る"
+      },
+      {
+        "command": "kucode.askAcpFixDiagnostics",
+        "title": "KuCode: 診断エラーを AI (ACP) に相談"
       },
       {
         "command": "kucode.setupAntigravityCli",
@@ -99,6 +108,10 @@
     ],
     "keybindings": [
       {
+        "command": "kucode.toggleAcpChat",
+        "key": "ctrl+alt+i"
+      },
+      {
         "command": "kucode.sendSelectionToAcp",
         "key": "ctrl+shift+i",
         "when": "editorTextFocus"
@@ -131,6 +144,10 @@
     ],
     "menus": {
       "editor/title": [
+        {
+          "command": "kucode.toggleAcpChat",
+          "group": "navigation@998"
+        },
         {
           "command": "kucode.openMenu",
           "group": "navigation@999"
@@ -248,9 +265,10 @@
           "default": "ask",
           "enum": [
             "ask",
+            "auto",
             "allowAll"
           ],
-          "description": "ACP エージェントのツール実行権限モード（ask: 都度確認 / allowAll: 自動許可）"
+          "description": "ACP エージェントのツール実行権限モード（ask: 都度確認 / auto: ワークスペース内の安全な読取・編集を自動許可 / allowAll: すべて自動許可）"
         },
         "kucode.acp.agents": {
           "type": "object",

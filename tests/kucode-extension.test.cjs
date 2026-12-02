@@ -230,14 +230,16 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.10.1');
+  assert.equal(pkg.version, '0.10.2');
   assert.equal(pkg.main, './extension.js');
-  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 17);
+  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 19);
 
   const commandIds = new Set(pkg.contributes.commands.map((c) => c.command));
   for (const required of [
     'kucode.openAcpChat',
+    'kucode.toggleAcpChat',
     'kucode.sendSelectionToAcp',
+    'kucode.askAcpFixDiagnostics',
     'kucode.setupAntigravityCli',
     'kucode.setupCopilotCli',
     'kucode.editorCopy',
@@ -255,10 +257,13 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.ok(defaultAgentProp);
   assert.equal(defaultAgentProp.default, 'antigravity');
   assert.equal(defaultAgentProp.enum[0], 'antigravity');
-  assert.ok(pkg.contributes.configuration.properties['kucode.acp.permissionMode']);
+  const permModeProp = pkg.contributes.configuration.properties['kucode.acp.permissionMode'];
+  assert.ok(permModeProp);
+  assert.deepEqual(permModeProp.enum, ['ask', 'auto', 'allowAll']);
   assert.ok(pkg.contributes.configuration.properties['kucode.acp.agents']);
 
   const keybindings = pkg.contributes.keybindings || [];
+  assert.ok(keybindings.some((k) => k.command === 'kucode.toggleAcpChat' && k.key === 'ctrl+alt+i'));
   assert.ok(keybindings.some((k) => k.command === 'kucode.sendSelectionToAcp' && k.key === 'ctrl+shift+i' && k.when === 'editorTextFocus'));
   assert.ok(keybindings.some((k) => k.command === 'kucode.editorCopy' && k.key === 'ctrl+c' && k.when === 'editorTextFocus'));
   assert.ok(keybindings.some((k) => k.command === 'kucode.editorCut' && k.key === 'ctrl+x' && k.when === 'editorTextFocus && !editorReadonly'));
@@ -267,6 +272,9 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.ok(keybindings.some((k) => k.command === 'kucode.terminalPaste' && k.key === 'ctrl+v' && k.when === 'terminalFocus'));
   // Ctrl+C must stay untouched in terminalFocus so SIGINT continues to work
   assert.ok(!keybindings.some((k) => k.key === 'ctrl+c' && String(k.when).includes('terminalFocus')));
+
+  const editorTitle = pkg.contributes.menus['editor/title'].map((m) => m.command);
+  assert.ok(editorTitle.includes('kucode.toggleAcpChat'));
 
   const editorCtx = pkg.contributes.menus['editor/context'].map((m) => m.command);
   assert.ok(editorCtx.includes('kucode.editorCut'));
@@ -685,4 +693,271 @@ test('openSessionLogs lists current and past abnormal sessions and opens AI bund
   assert.ok(postedEvents.some((e) => e.source === 'ext.terminal' && e.level === 'WARN' && e.msg.includes('code=137')));
 });
 
+test('createSnapshotContentProvider stores, serves, and clears snapshots and registers scheme on activate', () => {
+  const mock = createMockVscode();
+  const registeredContentProviders = new Map();
+  mock.vscode.workspace.registerTextDocumentContentProvider = (scheme, provider) => {
+    registeredContentProviders.set(scheme, provider);
+    return { dispose() {} };
+  };
 
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  const directProvider = ext.createSnapshotContentProvider();
+  const uriA = {
+    scheme: 'kucode-acp-snapshot',
+    path: '/workspace/app.js',
+    toString() {
+      return 'kucode-acp-snapshot:/workspace/app.js?turn=1';
+    },
+  };
+  assert.equal(directProvider.provideTextDocumentContent(uriA), '');
+  directProvider.setSnapshot(uriA.toString(), 'const x = 1;\n');
+  assert.equal(directProvider.provideTextDocumentContent(uriA), 'const x = 1;\n');
+  assert.equal(directProvider.provideTextDocumentContent('kucode-acp-snapshot:/workspace/app.js?turn=1'), 'const x = 1;\n');
+  directProvider.clearSnapshots();
+  assert.equal(directProvider.provideTextDocumentContent(uriA), '');
+
+  const context = { subscriptions: [] };
+  ext.activate(context);
+  assert.ok(registeredContentProviders.has('kucode-acp-snapshot'));
+  const registered = registeredContentProviders.get('kucode-acp-snapshot');
+  registered.setSnapshot('kucode-acp-snapshot:/workspace/a.txt', 'before');
+  assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
+
+  const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
+  assert.equal(webviewProvider.extensionVersion, '0.10.2');
+
+  ext.deactivate();
+  assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
+});
+
+test('ensureDockedInSecondarySideBar docks once idempotently, deduplicates concurrent calls, and guards minimal mocks', async () => {
+  const mock = createMockVscode();
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+
+  // Minimal mock context without globalState must NOT schedule startup docking or dock
+  ext.activate({ subscriptions: [] });
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.equal(mock.executedCommands.length, 0);
+  assert.equal(await ext.ensureDockedInSecondarySideBar({ subscriptions: [] }), false);
+
+  // Legacy openAcpChat behavior preserved when no globalState exists
+  await mock.commands.get('kucode.openAcpChat')();
+  assert.deepEqual(mock.executedCommands, ['workbench.view.extension.kucode', 'kucode.acpChatView.focus']);
+  ext.deactivate();
+
+  // Context with globalState docks once and deduplicates concurrent calls
+  mock.executedCommands.length = 0;
+  const store = new Map();
+  let updateCalls = 0;
+  const globalState = {
+    get(key) {
+      return store.get(key);
+    },
+    async update(key, value) {
+      updateCalls += 1;
+      store.set(key, value);
+    },
+  };
+  const ctx = { subscriptions: [], globalState };
+
+  const [r1, r2] = await Promise.all([
+    ext.ensureDockedInSecondarySideBar(ctx),
+    ext.ensureDockedInSecondarySideBar(ctx),
+  ]);
+  assert.equal(r1, true);
+  assert.equal(r2, true);
+  assert.equal(updateCalls, 1);
+  assert.equal(store.get('kucode.acpChatView.dockedInSecondarySideBar'), true);
+  assert.deepEqual(mock.executedCommands, [
+    'kucode.acpChatView.focus',
+    'workbench.action.moveViewToSecondarySideBar',
+    'workbench.view.explorer',
+    'kucode.acpChatView.focus',
+  ]);
+
+  // Subsequent call is a no-op once persisted
+  mock.executedCommands.length = 0;
+  assert.equal(await ext.ensureDockedInSecondarySideBar(ctx), true);
+  assert.equal(mock.executedCommands.length, 0);
+
+  // If focus fails, do not invoke moveViewToSecondarySideBar and do not persist
+  const failingMock = createMockVscode();
+  failingMock.vscode.commands.executeCommand = async (id) => {
+    failingMock.executedCommands.push(id);
+    if (id === 'kucode.acpChatView.focus') {
+      throw new Error('focus unavailable');
+    }
+  };
+  const ext2 = loadExtensionWithMockVscode(failingMock.vscode);
+  const store2 = new Map();
+  const ctx2 = {
+    subscriptions: [],
+    globalState: {
+      get: (k) => store2.get(k),
+      update: async (k, v) => store2.set(k, v),
+    },
+  };
+  assert.equal(await ext2.ensureDockedInSecondarySideBar(ctx2), false);
+  assert.deepEqual(failingMock.executedCommands, ['kucode.acpChatView.focus']);
+  assert.equal(store2.get('kucode.acpChatView.dockedInSecondarySideBar'), undefined);
+
+  // Startup docking timer is canceled cleanly on deactivate()
+  const mock3 = createMockVscode();
+  const ext3 = loadExtensionWithMockVscode(mock3.vscode);
+  const store3 = new Map();
+  ext3.activate({
+    subscriptions: [],
+    globalState: {
+      get: (k) => store3.get(k),
+      update: async (k, v) => store3.set(k, v),
+    },
+  });
+  ext3.deactivate();
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.equal(mock3.executedCommands.length, 0);
+});
+
+test('kucode.toggleAcpChat toggles auxiliary bar when visible and opens chat without switching left sidebar when docked', async () => {
+  const mock = createMockVscode();
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  const store = new Map([['kucode.acpChatView.dockedInSecondarySideBar', true]]);
+  const ctx = {
+    subscriptions: [],
+    globalState: {
+      get: (k) => store.get(k),
+      update: async (k, v) => store.set(k, v),
+    },
+  };
+
+  ext.activate(ctx);
+  const provider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
+
+  let visible = true;
+  provider.isViewVisible = () => visible;
+
+  await mock.commands.get('kucode.toggleAcpChat')();
+  assert.deepEqual(mock.executedCommands, ['workbench.action.toggleAuxiliaryBar']);
+
+  mock.executedCommands.length = 0;
+  visible = false;
+  await mock.commands.get('kucode.toggleAcpChat')();
+  assert.deepEqual(mock.executedCommands, ['kucode.acpChatView.focus']);
+  assert.ok(!mock.executedCommands.includes('workbench.view.extension.kucode'));
+
+  ext.deactivate();
+});
+
+test('kucode.askAcpFixDiagnostics forwards explicit args and falls back to active editor diagnostics', async () => {
+  const mock = createMockVscode();
+  const fallbackDiags = [{ message: 'Type mismatch', severity: 0 }];
+  mock.vscode.languages = {
+    getDiagnostics(uri) {
+      return uri && uri.fsPath === '/workspace/main.ts' ? fallbackDiags : [];
+    },
+  };
+
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  ext.activate({ subscriptions: [] });
+  const provider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
+
+  const calls = [];
+  provider.attachDiagnosticsPrompt = async (uri, range, diagnostics) => {
+    calls.push({ uri, range, diagnostics });
+  };
+
+  // Explicit invocation (e.g., from QuickFix CodeAction)
+  const explicitUri = { fsPath: '/workspace/foo.ts' };
+  const explicitRange = { start: { line: 3 }, end: { line: 3 }, isEmpty: true };
+  const explicitDiags = [{ message: 'Cannot find name x' }];
+  await mock.commands.get('kucode.askAcpFixDiagnostics')(explicitUri, explicitRange, explicitDiags);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].uri, explicitUri);
+  assert.equal(calls[0].range, explicitRange);
+  assert.deepEqual(calls[0].diagnostics, explicitDiags);
+
+  // Fallback invocation without args uses activeTextEditor + languages.getDiagnostics
+  const editorUri = { fsPath: '/workspace/main.ts' };
+  const editorSel = { start: { line: 10 }, end: { line: 12 }, isEmpty: false };
+  mock.vscode.window.activeTextEditor = {
+    document: { uri: editorUri },
+    selection: editorSel,
+  };
+  await mock.commands.get('kucode.askAcpFixDiagnostics')();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].uri, editorUri);
+  assert.equal(calls[1].range, editorSel);
+  assert.deepEqual(calls[1].diagnostics, fallbackDiags);
+
+  ext.deactivate();
+});
+
+test('CodeActionProvider registers and returns QuickFix & selection actions, and editor events push implicit context', () => {
+  const mock = createMockVscode();
+  const registeredCodeActionProviders = [];
+  let activeEditorListener = null;
+  let selectionListener = null;
+
+  mock.vscode.CodeActionKind = { QuickFix: 'quickfix', Refactor: 'refactor' };
+  mock.vscode.CodeAction = class CodeAction {
+    constructor(title, kind) {
+      this.title = title;
+      this.kind = kind;
+    }
+  };
+  mock.vscode.languages = {
+    registerCodeActionsProvider(selector, provider, metadata) {
+      registeredCodeActionProviders.push({ selector, provider, metadata });
+      return { dispose() {} };
+    },
+  };
+  mock.vscode.window.onDidChangeActiveTextEditor = (fn) => {
+    activeEditorListener = fn;
+    return { dispose() {} };
+  };
+  mock.vscode.window.onDidChangeTextEditorSelection = (fn) => {
+    selectionListener = fn;
+    return { dispose() {} };
+  };
+
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  ext.activate({ subscriptions: [] });
+
+  assert.equal(registeredCodeActionProviders.length, 1);
+  assert.deepEqual(registeredCodeActionProviders[0].selector, { scheme: 'file' });
+  const codeActionProvider = registeredCodeActionProviders[0].provider;
+
+  const doc = { uri: { fsPath: '/workspace/app.js' } };
+  const emptyRange = { isEmpty: true };
+  const nonEmptyRange = { isEmpty: false, start: { line: 1 }, end: { line: 4 } };
+  const diags = [{ message: 'Unexpected token' }];
+
+  // No diagnostics, empty selection -> no actions
+  assert.deepEqual(codeActionProvider.provideCodeActions(doc, emptyRange, { diagnostics: [] }), []);
+
+  // Diagnostics + non-empty selection -> QuickFix + Refactor actions
+  const actions = codeActionProvider.provideCodeActions(doc, nonEmptyRange, { diagnostics: diags });
+  assert.equal(actions.length, 2);
+  assert.equal(actions[0].title, 'KuCode AI: エラーを修正相談');
+  assert.equal(actions[0].kind, 'quickfix');
+  assert.equal(actions[0].command.command, 'kucode.askAcpFixDiagnostics');
+  assert.deepEqual(actions[0].command.arguments, [doc.uri, nonEmptyRange, diags]);
+
+  assert.equal(actions[1].title, 'KuCode AI: 選択範囲を説明 / 相談');
+  assert.equal(actions[1].kind, 'refactor');
+  assert.equal(actions[1].command.command, 'kucode.sendSelectionToAcp');
+
+  // Editor & selection events trigger pushImplicitContext
+  const provider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
+  let pushCount = 0;
+  provider.pushImplicitContext = () => {
+    pushCount += 1;
+  };
+  assert.equal(typeof activeEditorListener, 'function');
+  assert.equal(typeof selectionListener, 'function');
+  activeEditorListener({});
+  selectionListener({});
+  assert.equal(pushCount, 2);
+
+  ext.deactivate();
+});

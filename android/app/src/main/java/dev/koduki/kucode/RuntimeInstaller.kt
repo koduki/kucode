@@ -376,13 +376,28 @@ internal class RuntimeInstaller(
             null
         }
 
-        // v0.9.x disabled Workspace Trust in the generated Machine defaults.
-        // Change only this app-managed setting; user/User/settings.json is untouched.
+        val secondarySidebarMarker = File(paths.vscodeDataDir, ".migrated-secondary-sidebar-v0102")
+        val needsSecondarySidebarMigration = !exists(secondarySidebarMarker)
+
+        // v0.9.x disabled Workspace Trust in the generated Machine defaults, and
+        // v0.10.1 defaulted workbench.secondarySideBar.defaultVisibility to "hidden".
+        // Change only these app-managed settings; user/User/settings.json is untouched.
         val migrated = existing?.let { text ->
-            if (text.isNotBlank() && PosixRuntimeConfig.mergeDefaultVsCodeSettings(text) != null) {
-                val obj = org.json.JSONObject(text)
-                if (!obj.optBoolean("security.workspace.trust.enabled", true)) {
-                    obj.put("security.workspace.trust.enabled", true).toString(2) + "\n"
+            if (text.isNotBlank() && !PosixRuntimeConfig.hasJsoncSyntaxOrTrailingContent(text)) {
+                val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
+                if (obj != null) {
+                    var changed = false
+                    if (!obj.optBoolean("security.workspace.trust.enabled", true)) {
+                        obj.put("security.workspace.trust.enabled", true)
+                        changed = true
+                    }
+                    if (needsSecondarySidebarMigration &&
+                        obj.opt("workbench.secondarySideBar.defaultVisibility") == "hidden"
+                    ) {
+                        obj.put("workbench.secondarySideBar.defaultVisibility", "visible")
+                        changed = true
+                    }
+                    if (changed) obj.toString(2) + "\n" else text
                 } else {
                     text
                 }
@@ -403,6 +418,9 @@ internal class RuntimeInstaller(
         }
         if (!targetExists || merged != existing) {
             writeTextAtomically(target, merged, Charsets.UTF_8)
+        }
+        if (needsSecondarySidebarMigration) {
+            writeTextAtomically(secondarySidebarMarker, "1\n", Charsets.US_ASCII)
         }
     }
 

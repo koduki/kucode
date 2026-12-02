@@ -11,7 +11,7 @@ import java.io.File
  */
 object PosixRuntimeConfig {
 
-    const val RUNTIME_VERSION = "0.10.1-debian12-openvscode-1.109.5"
+    const val RUNTIME_VERSION = "0.10.2-debian12-openvscode-1.109.5"
     const val ASSET_ROOTFS = "runtime/debian-arm64-rootfs.tgz"
     const val ASSET_OPENVSCODE = "runtime/openvscode-server-linux-arm64.tgz"
 
@@ -310,7 +310,7 @@ object PosixRuntimeConfig {
             .put("workbench.startupEditor", "readme")
             .put("workbench.tips.enabled", false)
             .put("workbench.welcomePage.walkthroughs.openOnInstall", false)
-            .put("workbench.secondarySideBar.defaultVisibility", "hidden")
+            .put("workbench.secondarySideBar.defaultVisibility", "visible")
             .put("chat.disableAIFeatures", true)
             .put("window.zoomLevel", 0.5)
             .put("editor.minimap.enabled", false)
@@ -332,7 +332,10 @@ object PosixRuntimeConfig {
             .put("terminal.integrated.rightClickBehavior", "copyPaste")
             .put(
                 "terminal.integrated.commandsToSkipShell",
-                JSONArray().put("kucode.terminalCopy").put("kucode.terminalPaste"),
+                JSONArray()
+                    .put("kucode.terminalCopy")
+                    .put("kucode.terminalPaste")
+                    .put("kucode.toggleAcpChat"),
             )
     }
 
@@ -369,7 +372,7 @@ object PosixRuntimeConfig {
         return if (changed) merged.toString(2) + "\n" else existingJson
     }
 
-    private fun hasJsoncSyntaxOrTrailingContent(raw: String): Boolean {
+    internal fun hasJsoncSyntaxOrTrailingContent(raw: String): Boolean {
         var i = 0
         val len = raw.length
         var inString = false

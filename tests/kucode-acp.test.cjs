@@ -521,7 +521,7 @@ test('AcpChatViewProvider defaults to antigravity, renders strict CSP OST webvie
     Module._load = origLoad;
   }
 
-  const provider = new AcpChatViewProvider({ extensionVersion: '0.10.1' });
+  const provider = new AcpChatViewProvider({ extensionVersion: '0.10.2' });
   t.after(async () => {
     await provider.dispose();
   });
@@ -672,7 +672,7 @@ test('AcpChatViewProvider ignores workspace-scoped ACP overrides and blocks untr
     Module._load = origLoad;
   }
 
-  const provider = new AcpChatViewProvider({ extensionVersion: '0.10.1' });
+  const provider = new AcpChatViewProvider({ extensionVersion: '0.10.2' });
   t.after(async () => { await provider.dispose(); });
   provider.resolveWebviewView({
     webview: {
@@ -700,3 +700,828 @@ test('AcpChatViewProvider ignores workspace-scoped ACP overrides and blocks untr
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(postedMessages.some((m) => m.type === 'error' && /Trust this workspace/.test(m.message)));
 });
+
+function loadAcpWebviewWithMock(mockVscode) {
+  delete require.cache[acpWebviewPath];
+  const origLoad = Module._load;
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === 'vscode') return mockVscode;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    return require(acpWebviewPath);
+  } finally {
+    Module._load = origLoad;
+  }
+}
+
+test('AcpSessionStore redacts secrets, recovers streaming turns as interrupted, handles corrupt JSON, and prunes cleanly', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-store-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const storeFile = path.join(base, 'sessions.json');
+  const { AcpSessionStore } = loadAcpWebviewWithMock({
+    workspace: { workspaceFolders: [{ uri: { fsPath: base } }] },
+    window: {},
+  });
+
+  const store = new AcpSessionStore({
+    storageFilePath: storeFile,
+    workspaceRoot: base,
+    maxSessions: 2,
+    maxTurnsPerSession: 2,
+  });
+
+  const dummyGhToken1 = 'ghp_' + '1234567890abcdef1234';
+  const dummyApiKey = 'sk-' + 'proj-' + '1234567890abcdefghij123456';
+  const dummyGhToken2 = 'ghp_' + 'abcdef1234567890abcdef';
+
+  store.upsertSession({
+    localId: 's-1',
+    agentId: 'antigravity',
+    workspaceRoot: base,
+    title: 'Fix token ' + dummyGhToken1,
+    updatedAt: 1000,
+    turns: [
+      { id: 't1', userText: 'Authorization: Bearer secret_token_abc', assistantText: 'done', status: 'completed' },
+      { id: 't2', userText: 'second', assistantText: dummyApiKey, status: 'streaming' },
+      { id: 't3', userText: 'third', assistantText: 'partial', status: 'streaming' },
+    ],
+  });
+  store.upsertSession({ localId: 's-2', agentId: 'copilot', workspaceRoot: base, title: 'S2', updatedAt: 2000, turns: [] });
+  store.upsertSession({ localId: 's-3', agentId: 'gemini', workspaceRoot: base, title: 'S3', updatedAt: 3000, turns: [] });
+  await store.flush();
+
+  // Pruned to maxSessions=2 (s-3, s-2 kept; s-1 evicted)
+  assert.deepEqual(store.listSessions({ workspaceRoot: base }).map((s) => s.localId), ['s-3', 's-2']);
+
+  // Verify redaction and streaming->interrupted crash recovery on fresh reload
+  const store2File = path.join(base, 'sessions2.json');
+  const store2 = new AcpSessionStore({ storageFilePath: store2File, workspaceRoot: base, maxTurnsPerSession: 2 });
+  store2.upsertSession({
+    localId: 's-crash',
+    agentId: 'antigravity',
+    workspaceRoot: base,
+    title: 'Key ' + dummyGhToken2,
+    updatedAt: 5000,
+    turns: [
+      { id: 't1', userText: 'u1', assistantText: 'a1', status: 'completed' },
+      { id: 't2', userText: 'u2', assistantText: 'a2', status: 'completed' },
+      { id: 't3', userText: 'Bearer my_super_secret_jwt', assistantText: 'streaming...', status: 'streaming' },
+    ],
+  });
+  await store2.flush();
+
+  const rawDisk = fs.readFileSync(store2File, 'utf8');
+  assert.equal(rawDisk.includes(dummyGhToken2), false);
+  assert.doesNotMatch(rawDisk, /my_super_secret_jwt/);
+
+  const reloaded = new AcpSessionStore({ storageFilePath: store2File, workspaceRoot: base });
+  const rec = reloaded.getSession('s-crash');
+  assert.ok(rec);
+  assert.equal(rec.turns.length, 2); // trimmed to maxTurnsPerSession
+  assert.equal(rec.turns[1].status, 'interrupted');
+  const handoff = reloaded.buildHandoffContext(rec);
+  assert.match(handoff, /\[Previous conversation context\]/);
+  assert.doesNotMatch(handoff, /my_super_secret_jwt/);
+
+  // Corrupt JSON does not throw
+  const corruptFile = path.join(base, 'corrupt.json');
+  fs.writeFileSync(corruptFile, '{not valid json', 'utf8');
+  const recovered = new AcpSessionStore({ storageFilePath: corruptFile, workspaceRoot: base });
+  assert.deepEqual(recovered.listSessions(), []);
+});
+
+test('AcpChatViewProvider supports 3-tier permission modes, switchToAutoSession, and per-request trust recheck', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-perm-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const configUpdates = [];
+  const posted = [];
+  let listener = null;
+  let trusted = true;
+
+  const mockVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      get isTrusted() { return trusted; },
+      workspaceFolders: [{ uri: { fsPath: base } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.permissionMode') return { defaultValue: 'ask', globalValue: 'ask' };
+            return { defaultValue: undefined };
+          },
+          get() { return undefined; },
+          async update(key, value, target) {
+            configUpdates.push({ key, value, target });
+          },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 's.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    visible: true,
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+  assert.equal(provider.isViewVisible(), true);
+
+  // setPermissionMode persists to ConfigurationTarget.Global
+  await listener({ type: 'setPermissionMode', mode: 'auto' });
+  assert.equal(provider.permissionMode, 'auto');
+  assert.equal(configUpdates.length, 1);
+  assert.deepEqual(configUpdates[0], { key: 'acp.permissionMode', value: 'auto', target: 1 });
+
+  // In auto mode: workspace edit is auto-approved, execute prompts user
+  const safeEdit = await provider._handlePermissionFromAgent({
+    toolCall: { kind: 'edit', title: 'Edit app.js', rawInput: { path: 'app.js' } },
+    options: [
+      { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject-1', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.deepEqual(safeEdit, { outcome: { outcome: 'selected', optionId: 'allow-1' } });
+
+  // Switch back to ask and trigger switchToAutoSession on a pending permission (must NOT mutate global config)
+  await listener({ type: 'setPermissionMode', mode: 'ask', persist: false });
+  const pendingPromise = provider._handlePermissionFromAgent({
+    toolCall: { kind: 'execute', title: 'Run npm test', rawInput: { command: 'npm test' } },
+    options: [
+      { optionId: 'allow-cmd', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'deny-cmd', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  const permReq = [...posted].reverse().find((m) => m.type === 'permissionRequest');
+  assert.ok(permReq);
+  assert.equal(permReq.autoEligible, false);
+
+  await listener({ type: 'switchToAutoSession', permId: permReq.permId, optionId: 'allow-cmd' });
+  assert.equal(provider.permissionMode, 'auto');
+  assert.equal(configUpdates.length, 1); // unchanged!
+  assert.deepEqual(await pendingPromise, { outcome: { outcome: 'selected', optionId: 'allow-cmd' } });
+
+  // Per-request trust recheck: untrusted workspace cancels even in allowAll mode
+  provider.permissionMode = 'allowAll';
+  trusted = false;
+  const untrustedRes = await provider._handlePermissionFromAgent({
+    toolCall: { kind: 'read', rawInput: { path: 'app.js' } },
+    options: [{ optionId: 'allow-1', name: 'Allow', kind: 'allow_once' }],
+  });
+  assert.deepEqual(untrustedRes, { outcome: { outcome: 'cancelled' } });
+});
+
+test('AcpChatViewProvider captures pre-turn snapshots, opens vscode.diff, undoes modified & created files, and rejects symlinks', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-undo-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const existingFile = path.join(workspace, 'existing.txt');
+  const createdFile = path.join(workspace, 'created.txt');
+  fs.writeFileSync(existingFile, 'ORIGINAL', 'utf8');
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'SECRET', 'utf8');
+
+  const diffCalls = [];
+  const snapshots = new Map();
+  const posted = [];
+  let listener = null;
+
+  const mockVscode = {
+    Uri: {
+      parse(s) { return { toString: () => s, fsPath: s }; },
+      file(p) { return { fsPath: p, toString: () => 'file://' + p }; },
+    },
+    commands: {
+      async executeCommand(cmd, ...args) {
+        diffCalls.push({ cmd, args });
+      },
+    },
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({
+    storageFilePath: path.join(base, 's.json'),
+    snapshotProvider: {
+      setSnapshot(uri, content) {
+        snapshots.set(uri.toString(), content);
+      },
+    },
+  });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  provider.activeTurnId = 'turn-1';
+  await provider._recordPreTurnSnapshot(existingFile);
+  fs.writeFileSync(existingFile, 'MODIFIED_1', 'utf8');
+  // Second write in same turn must NOT overwrite ORIGINAL snapshot
+  await provider._recordPreTurnSnapshot(existingFile);
+  fs.writeFileSync(existingFile, 'MODIFIED_2', 'utf8');
+
+  await provider._recordPreTurnSnapshot(createdFile);
+  fs.writeFileSync(createdFile, 'NEW_CONTENT', 'utf8');
+
+  // Open diff via snapshotProvider
+  await listener({ type: 'openTurnDiff', turnId: 'turn-1', path: 'existing.txt' });
+  assert.equal(diffCalls.length, 1);
+  assert.equal(diffCalls[0].cmd, 'vscode.diff');
+  assert.equal(snapshots.get(diffCalls[0].args[0].toString()), 'ORIGINAL');
+
+  // Undo restores existing.txt to ORIGINAL and deletes created.txt
+  await listener({ type: 'undoTurnChanges', turnId: 'turn-1' });
+  assert.equal(fs.readFileSync(existingFile, 'utf8'), 'ORIGINAL');
+  assert.equal(fs.existsSync(createdFile), false);
+  const changesMsg = posted.find((m) => m.type === 'turnChanges' && m.undone === true);
+  assert.ok(changesMsg);
+
+  // Symlink escape during undo is rejected
+  const symTarget = path.join(workspace, 'sym.txt');
+  provider.activeTurnId = 'turn-2';
+  fs.writeFileSync(symTarget, 'BEFORE', 'utf8');
+  await provider._recordPreTurnSnapshot(symTarget);
+  fs.unlinkSync(symTarget);
+  fs.symlinkSync(path.join(outside, 'secret.txt'), symTarget);
+  await assert.rejects(() => provider._undoTurnChanges('turn-2'), /escapes workspace|シンボリックリンク/);
+});
+
+test('AcpChatViewProvider tracks implicit context safely, preserves attachment_count telemetry, queues prompts, and restores session history', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-ux-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const wsFile = path.join(workspace, 'main.js');
+  const outsideFile = path.join(outside, 'secret.env');
+  fs.writeFileSync(wsFile, 'const a = 1;\nconst b = 2;\n', 'utf8');
+  fs.writeFileSync(outsideFile, 'SECRET=1', 'utf8');
+
+  const agentScript = createMockAcpAgentScript(base);
+  const posted = [];
+  const spans = [];
+  let listener = null;
+  let activeEditor = {
+    document: {
+      uri: { scheme: 'file', fsPath: wsFile },
+      languageId: 'javascript',
+      lineCount: 2,
+      getText() { return 'const a = 1;\nconst b = 2;\n'; },
+    },
+    selection: {
+      isEmpty: false,
+      start: { line: 0 },
+      end: { line: 1 },
+      active: { line: 0 },
+    },
+    inserted: [],
+    async edit(cb) {
+      cb({ insert: (_pos, txt) => this.inserted.push(txt) });
+      return true;
+    },
+  };
+
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          get(key) {
+            if (key === 'acp.agents') {
+              return {
+                antigravity: {
+                  label: 'Mock ACP',
+                  command: process.execPath,
+                  args: [agentScript],
+                  env: {},
+                },
+              };
+            }
+            return undefined;
+          },
+        };
+      },
+    },
+    window: {
+      get activeTextEditor() { return activeEditor; },
+      tabGroups: {
+        all: [
+          {
+            tabs: [
+              { input: { uri: { scheme: 'file', fsPath: wsFile } } },
+              { input: { uri: { scheme: 'file', fsPath: outsideFile } } },
+            ],
+          },
+        ],
+      },
+      showInformationMessage() {},
+      showErrorMessage() {},
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const storeFile = path.join(base, 'history.json');
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({
+    storageFilePath: storeFile,
+    reportHostSpan(payload) { spans.push(payload); },
+  });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Implicit context tracks workspace file & rejects outside file
+  const ctx1 = provider.pushImplicitContext();
+  assert.equal(ctx1.relPath, 'main.js');
+  assert.equal(ctx1.label, 'main.js:L1-L2');
+
+  const savedEditor = activeEditor;
+  activeEditor = {
+    document: { uri: { scheme: 'file', fsPath: outsideFile }, getText() { return 'SECRET=1'; } },
+    selection: { isEmpty: true, start: { line: 0 }, end: { line: 0 }, active: { line: 0 } },
+  };
+  assert.equal(provider.pushImplicitContext(), null);
+  activeEditor = savedEditor;
+
+  // insertCode inserts at active editor cursor
+  await listener({ type: 'insertCode', text: 'console.log(1);' });
+  assert.deepEqual(activeEditor.inserted, ['console.log(1);']);
+
+  // Sending prompt includes <editor_context> (with ws tab only, NOT outside tab) while attachment_count remains 0!
+  await listener({ type: 'sendPrompt', text: 'Explain this' });
+  const chunks = posted
+    .filter((m) => m.type === 'sessionUpdate' && m.update && m.update.sessionUpdate === 'agent_message_chunk')
+    .map((m) => m.update.content && m.update.content.text)
+    .join('');
+  assert.match(chunks, /<editor_context>/);
+  assert.match(chunks, /activeFile: main\.js/);
+  assert.doesNotMatch(chunks, /secret\.env/);
+  assert.equal(spans.length, 1);
+  assert.equal(spans[0].attributes['kucode.acp.attachment_count'], 0);
+
+  // attachDiagnosticsPrompt adds attachment and prefills prompt
+  await provider.attachDiagnosticsPrompt(
+    { fsPath: wsFile },
+    { start: { line: 0 }, end: { line: 0 } },
+    [{ message: 'Unused variable a', severity: 1, range: { start: { line: 0 } } }]
+  );
+  assert.equal(provider.pendingAttachments.length, 1);
+  assert.ok(posted.some((m) => m.type === 'prefillPrompt' && /main\.js/.test(m.text)));
+
+  // History list & auto-restore on reload
+  await provider.sessionStore.flush();
+  await listener({ type: 'listHistory' });
+  const histMsg = [...posted].reverse().find((m) => m.type === 'historyList');
+  assert.ok(histMsg && histMsg.items.length === 1);
+
+  const posted2 = [];
+  let listener2 = null;
+  const provider2 = new AcpChatViewProvider({ storageFilePath: storeFile });
+  t.after(async () => { await provider2.dispose(); });
+  provider2.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted2.push(m); },
+      onDidReceiveMessage(fn) { listener2 = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+  await listener2({ type: 'ready' });
+  const boot2 = posted2.find((m) => m.type === 'bootstrap');
+  assert.ok(boot2 && boot2.restoredSession && boot2.restoredSession.turns.length === 1);
+});
+
+test('resolveSafeWorkspacePath and classifyAutoApprove reject dangling symlinks, malformed JSON rawInput, and .git root edits', (t) => {
+  const { classifyAutoApprove } = require(acpClientPath);
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-sec-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+
+  // Dangling symlink pointing outside workspace
+  const danglingLink = path.join(workspace, 'dangling-out.txt');
+  fs.symlinkSync(path.join(outside, 'does-not-exist.txt'), danglingLink);
+  assert.throws(() => resolveSafeWorkspacePath(workspace, 'dangling-out.txt'), /Symlink|escapes workspace/i);
+
+  const danglingRes = classifyAutoApprove(
+    { toolCall: { kind: 'edit', rawInput: { path: 'dangling-out.txt' } } },
+    workspace
+  );
+  assert.equal(danglingRes.allowed, false);
+
+  // Malformed JSON rawInput must fail closed
+  const malformedRes = classifyAutoApprove(
+    { toolCall: { kind: 'edit', rawInput: '{malformed json', locations: [{ path: 'ok.txt' }] } },
+    workspace
+  );
+  assert.equal(malformedRes.allowed, false);
+
+  // Editing/moving .git root or .git/hooks must fail closed
+  const gitRootEditRes = classifyAutoApprove(
+    { toolCall: { kind: 'edit', rawInput: { path: '.git' } } },
+    workspace
+  );
+  assert.equal(gitRootEditRes.allowed, false);
+
+  const gitRootMoveRes = classifyAutoApprove(
+    { toolCall: { kind: 'move', rawInput: { source: '.git', destination: 'git-bak' } } },
+    workspace
+  );
+  assert.equal(gitRootMoveRes.allowed, false);
+
+  const gitHooksRes = classifyAutoApprove(
+    { toolCall: { kind: 'edit', rawInput: { path: '.git/hooks/pre-commit' } } },
+    workspace
+  );
+  assert.equal(gitHooksRes.allowed, false);
+});
+
+test('AcpChatViewProvider drains prompts queued after cancel, aligns activeAgentId on auto-restore, and rejects symlinks in diff/implicit context', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-postcancel-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const realFile = path.join(workspace, 'real.txt');
+  const symFile = path.join(workspace, 'sym-inside.txt');
+  fs.writeFileSync(realFile, 'hello', 'utf8');
+  fs.symlinkSync(realFile, symFile);
+
+  const agentScript = createMockAcpAgentScript(base);
+  const posted = [];
+  let listener = null;
+  let activeEditor = {
+    document: { uri: { scheme: 'file', fsPath: symFile }, languageId: 'plaintext', getText() { return 'hello'; } },
+    selection: { isEmpty: true, start: { line: 0 }, end: { line: 0 }, active: { line: 0 } },
+  };
+
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          get(key) {
+            if (key === 'acp.agents') {
+              return {
+                antigravity: { label: 'Mock AGY', command: process.execPath, args: [agentScript], env: {} },
+                copilot: { label: 'Mock Copilot', command: process.execPath, args: [agentScript], env: {} },
+              };
+            }
+            return undefined;
+          },
+        };
+      },
+    },
+    window: {
+      get activeTextEditor() { return activeEditor; },
+      showInformationMessage() {},
+      showErrorMessage() {},
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const storeFile = path.join(base, 'hist.json');
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: storeFile });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Defense-in-depth: symlinks rejected in implicit context and _openTurnDiff
+  assert.equal(provider.pushImplicitContext(), null);
+  activeEditor = null;
+  await listener({ type: 'openTurnDiff', turnId: 'turn-1', path: 'sym-inside.txt' });
+  assert.ok(posted.some((m) => m.type === 'error' && /シンボリックリンク/.test(m.message)));
+
+  // Start a slow cancellable turn, cancel it, then immediately enqueue a new prompt while still unwinding
+  await listener({ type: 'connect' });
+  const slowTurn = listener({ type: 'sendPrompt', text: 'TRIGGER_CANCEL' });
+  await new Promise((r) => setTimeout(r, 80));
+  await listener({ type: 'cancel' });
+  // Queue a new prompt BEFORE the cancelled turn completes unwinding (simulate by ensuring isPrompting or queuing right after cancel)
+  if (provider.isPrompting) {
+    await listener({ type: 'sendPrompt', text: 'POST_CANCEL_QUEUED' });
+  } else {
+    // If cancel already resolved synchronously on fast CPU, simulate exact race: isPrompting=true + _turnCancelled=true
+    provider.isPrompting = true;
+    provider._turnCancelled = true;
+    await listener({ type: 'sendPrompt', text: 'POST_CANCEL_QUEUED' });
+    assert.equal(provider._turnCancelled, false);
+    assert.equal(provider.promptQueue.length, 1);
+    provider.isPrompting = false;
+    const next = provider.promptQueue.shift();
+    await provider._sendPrompt(next.text, next.attachments);
+  }
+  await slowTurn;
+
+  const chunks = posted
+    .filter((m) => m.type === 'sessionUpdate' && m.update && m.update.sessionUpdate === 'agent_message_chunk')
+    .map((m) => m.update.content && m.update.content.text)
+    .join('');
+  assert.match(chunks, /POST_CANCEL_QUEUED/);
+
+  // Auto-restore aligns activeAgentId with last active session's agentId
+  provider.sessionStore.upsertSession({
+    localId: 'sess-copilot-last',
+    agentId: 'copilot',
+    workspaceRoot: workspace,
+    title: 'Copilot Session',
+    updatedAt: Date.now() + 10_000,
+    turns: [{ id: 't1', userText: 'hi', assistantText: 'hello', status: 'completed' }],
+  });
+  await provider.sessionStore.flush();
+
+  const posted2 = [];
+  let listener2 = null;
+  const provider2 = new AcpChatViewProvider({ storageFilePath: storeFile });
+  t.after(async () => { await provider2.dispose(); });
+  provider2.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted2.push(m); },
+      onDidReceiveMessage(fn) { listener2 = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+  await listener2({ type: 'ready' });
+  const boot2 = posted2.find((m) => m.type === 'bootstrap');
+  assert.ok(boot2);
+  assert.equal(boot2.activeAgentId, 'copilot');
+  assert.equal(provider2.activeAgentId, 'copilot');
+});
+
+test('AcpChatViewProvider preserves isPrompting lock across cold-start connect and queues concurrent prompts', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-coldlock-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const agentScript = createMockAcpAgentScript(base);
+
+  const posted = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          get(key) {
+            if (key === 'acp.agents') {
+              return {
+                antigravity: { label: 'Mock AGY', command: process.execPath, args: [agentScript], env: {} },
+              };
+            }
+            return undefined;
+          },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 'hist.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Cold start: NOT connected yet. Start slow prompt first.
+  const firstTurn = listener({ type: 'sendPrompt', text: 'TRIGGER_CANCEL' });
+  await new Promise((r) => setTimeout(r, 150));
+
+  // Must still hold isPrompting=true during active cold-started turn
+  assert.equal(provider.isPrompting, true, 'isPrompting must remain true after cold-start _ensureConnected');
+
+  // Sending a second prompt while first turn is running must enqueue, NOT bypass the queue
+  await listener({ type: 'sendPrompt', text: 'QUEUED_SECOND' });
+  assert.equal(provider.promptQueue.length, 1);
+  assert.ok(posted.some((m) => m.type === 'queue' && m.items.length === 1 && m.items[0].text === 'QUEUED_SECOND'));
+
+  // Cancel first turn (clears queue & exits cleanly)
+  await listener({ type: 'cancel' });
+  await firstTurn;
+});
+
+test('AcpChatViewProvider blocks undo while prompting and aborts undo without modifying any file after intervening edits', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-undo-guard-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const fileA = path.join(workspace, 'hello.txt');
+  fs.writeFileSync(fileA, 'L1\nL2\nL3\nL4\n', 'utf8');
+  const agentScript = createMockAcpAgentScript(base);
+
+  const posted = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          get(key) {
+            if (key === 'acp.permissionMode') return 'allowAll';
+            if (key === 'acp.agents') {
+              return {
+                antigravity: { label: 'Mock AGY', command: process.execPath, args: [agentScript], env: {} },
+              };
+            }
+            return undefined;
+          },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 'hist.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Execute real turn that writes sub/output.txt via fs/write_text_file
+  await listener({ type: 'sendPrompt', text: 'TRIGGER_FULL_FLOW' });
+  const changes = posted.find((m) => m.type === 'turnChanges' && m.files.length > 0);
+  assert.ok(changes, 'Expected turnChanges after TRIGGER_FULL_FLOW');
+  const outFile = path.join(workspace, 'sub', 'output.txt');
+  assert.equal(fs.existsSync(outFile), true);
+  const turnOutput = fs.readFileSync(outFile, 'utf8');
+
+  // Also add a second snapshotted existing file to verify atomic all-or-nothing abort
+  const map = provider.turnSnapshots.get(changes.turnId);
+  const secondFile = path.join(workspace, 'second.txt');
+  fs.writeFileSync(secondFile, 'AFTER_TURN_SECOND', 'utf8');
+  map.set(secondFile, {
+    absPath: secondFile,
+    relPath: 'second.txt',
+    existed: true,
+    beforeContent: 'BEFORE_TURN_SECOND',
+    afterContent: 'AFTER_TURN_SECOND',
+    created: false,
+    undone: false,
+  });
+
+  // 1. Undo while isPrompting === true must be rejected without mutating files
+  provider.isPrompting = true;
+  await listener({ type: 'undoTurnChanges', turnId: changes.turnId });
+  assert.equal(fs.readFileSync(secondFile, 'utf8'), 'AFTER_TURN_SECOND');
+  assert.equal(fs.readFileSync(outFile, 'utf8'), turnOutput);
+  assert.ok(posted.some((m) => m.type === 'error' && /応答中/.test(m.message)));
+  provider.isPrompting = false;
+
+  // 2. User edits sub/output.txt after turn end -> Undo must abort ALL files atomically!
+  fs.writeFileSync(outFile, 'USER_INTERVENING_EDIT', 'utf8');
+  await listener({ type: 'undoTurnChanges', turnId: changes.turnId });
+  assert.equal(fs.readFileSync(outFile, 'utf8'), 'USER_INTERVENING_EDIT', 'Intervening edit must not be deleted');
+  assert.equal(fs.readFileSync(secondFile, 'utf8'), 'AFTER_TURN_SECOND', 'No file in turn should be reverted on conflict');
+  assert.ok(posted.some((m) => m.type === 'error' && /編集されている/.test(m.message)));
+});
+
+test('AcpChatViewProvider auto permission mode only auto-selects allow_once and never falls back to allow_always', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-auto-once-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const posted = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: base } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 's.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  provider.permissionMode = 'auto';
+  let settled = false;
+  const permPromise = provider._handlePermissionFromAgent({
+    toolCall: { kind: 'edit', title: 'Edit app.js', rawInput: { path: 'app.js' } },
+    options: [
+      { optionId: 'always-1', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'reject-1', name: 'Reject', kind: 'reject_once' },
+    ],
+  }).then((res) => {
+    settled = true;
+    return res;
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(settled, false, 'auto mode must NOT auto-select allow_always when allow_once is absent');
+  const req = [...posted].reverse().find((m) => m.type === 'permissionRequest');
+  assert.ok(req, 'Expected permissionRequest to prompt user');
+
+  // Resolve manually so test cleans up
+  await listener({ type: 'permissionDecision', permId: req.permId, optionId: 'reject-1' });
+  assert.deepEqual(await permPromise, { outcome: { outcome: 'selected', optionId: 'reject-1' } });
+});
+
+
+
