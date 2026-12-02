@@ -667,10 +667,14 @@ class AcpChatViewProvider {
       );
       if (openDoc && typeof openDoc.getText === 'function') {
         fullText = String(openDoc.getText());
-      } else if (fs.existsSync(safePath)) {
-        const stat = fs.lstatSync(safePath);
-        if (!stat.isSymbolicLink() && stat.isFile() && stat.size <= 512 * 1024) {
-          fullText = fs.readFileSync(safePath, 'utf8');
+      } else {
+        try {
+          const stat = fs.lstatSync(safePath);
+          if (!stat.isSymbolicLink() && stat.isFile() && stat.size <= 512 * 1024) {
+            fullText = fs.readFileSync(safePath, 'utf8');
+          }
+        } catch (err) {
+          if (!err || err.code !== 'ENOENT') throw err;
         }
       }
       if (fullText !== null) {

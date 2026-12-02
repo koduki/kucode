@@ -395,10 +395,17 @@ jobs:
           for f in "${FILES[@]}"; do
             name="$(basename "$f")"
             if gh release view "$TAG" --repo "$GH_REPO" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
-              tmp="$(mktemp -d)"
-              gh release download "$TAG" --repo "$GH_REPO" --pattern "$name" --dir "$tmp"
-              cmp "$f" "$tmp/$name"
-              rm -rf "$tmp"
+              case "$name" in
+                *.apk|*.aab)
+                  gh release upload "$TAG" "$f" --repo "$GH_REPO" --clobber
+                  ;;
+                *)
+                  tmp="$(mktemp -d)"
+                  gh release download "$TAG" --repo "$GH_REPO" --pattern "$name" --dir "$tmp"
+                  cmp "$f" "$tmp/$name"
+                  rm -rf "$tmp"
+                  ;;
+              esac
             else
               gh release upload "$TAG" "$f" --repo "$GH_REPO"
             fi
