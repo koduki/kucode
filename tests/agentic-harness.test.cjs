@@ -969,6 +969,7 @@ test('wait-pr-gates conflict fail-fast and state.mjs post-merge fallback + globa
   const runCli = async (args) => {
     const env = { ...process.env };
     delete env.KUCODE_SHIP_STATE_FILE;
+    delete env.KUCODE_SHIP_BRANCH;
     try {
       const { stdout, stderr } = await execFileAsync(process.execPath, [stateCli, ...args], { cwd: tmpRepo, env });
       return { ok: true, code: 0, stdout, stderr };
@@ -1068,6 +1069,239 @@ test('Guard 12 catches inline style after an HTML comment containing an unclosed
     assert.equal(hits[0].file, 'android/app/src/main/assets/kucode-tools/view.html');
     assert.equal(hits[0].line, 6);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Guard 12 blocks fs.existsSync symlink bypass and WebView HTML sinks while ignoring comments and safe storage paths', async () => {
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+  const tmp = makeTempDir('kucode-guard12-test-');
+  try {
+    const write = (rel, content) => {
+      const full = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    // Required OSS files so only Guard 12 is evaluated
+    write('LICENSE', 'MIT\n');
+    write('THIRD_PARTY_NOTICES.md', 'notices\n');
+    write('LICENSES/MIT-OpenVSCode.txt', 'MIT\n');
+
+    // acp-client.js: any non-comment fs.existsSync( triggers 12a; comments do not
+    write('android/app/src/main/assets/kucode-tools/acp-client.js', [
+      '// Do not use fs.existsSync(foo) here',
+      '/* block comment fs.existsSync(bar) */',
+      '/**',
+      ' * multiline fs.existsSync(baz)',
+      ' */',
+      'const ok = fs.lstatSync(probe); // avoid fs.existsSync(probe)',
+      'const bad = fs.existsSync(anyPath);',
+    ].join('\n'));
+
+    // acp-webview.js: safe storage paths allowed; confined vars & HTML sinks blocked; URL + trailing comment handled
+    write('android/app/src/main/assets/kucode-tools/acp-webview.js', [
+      'if (fs.existsSync(this.storageFilePath)) {}',
+      'if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);',
+      'const docs = "https://example.com"; // never use el.innerHTML or fs.existsSync(safePath)',
+      'if (fs.existsSync(safePath)) {}',
+      'if (fs.existsSync(probe)) {}',
+      'if (fs.existsSync(targetPath)) {}',
+      'if (fs.existsSync(validated)) {}',
+      'const url = "https://example.com"; el.innerHTML = url;',
+      'el.outerHTML = "<span></span>";',
+      'el.insertAdjacentHTML("beforeend", text);',
+      'document.write("<p>x</p>");',
+    ].join('\n'));
+
+    const report = runGuards(tmp, { changedOnly: false });
+    assert.equal(report.passed, false);
+
+    const g12a = report.violations.filter((v) => v.ruleId === 'no-exists-sync-symlink-bypass');
+    const g12b = report.violations.filter((v) => v.ruleId === 'no-webview-innerhtml');
+
+    assert.equal(g12a.length, 5, `Expected 5 Guard 12a violations, got: ${JSON.stringify(g12a, null, 2)}`);
+    assert.deepEqual(
+      g12a.map((v) => `${path.basename(v.file)}:${v.line}`),
+      [
+        'acp-client.js:7',
+        'acp-webview.js:4',
+        'acp-webview.js:5',
+        'acp-webview.js:6',
+        'acp-webview.js:7',
+      ],
+    );
+
+    assert.equal(g12b.length, 4, `Expected 4 Guard 12b violations, got: ${JSON.stringify(g12b, null, 2)}`);
+    assert.deepEqual(
+      g12b.map((v) => `${path.basename(v.file)}:${v.line}`),
+      [
+        'acp-webview.js:8',
+        'acp-webview.js:9',
+        'acp-webview.js:10',
+        'acp-webview.js:11',
+      ],
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Guard 12 lexer preserves detection after /[/*]/, /\'/, regex char classes, and multi-line templates containing /*', async () => {
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+  const tmp = makeTempDir('kucode-guard12-lexer-');
+  try {
+    const write = (rel, content) => {
+      const full = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write('LICENSE', 'MIT\n');
+    write('THIRD_PARTY_NOTICES.md', 'notices\n');
+    write('LICENSES/MIT-OpenVSCode.txt', 'MIT\n');
+
+    write('android/app/src/main/assets/kucode-tools/acp-client.js', [
+      "const r1 = /[/*]/;",
+      "const r2 = /'/;",
+      "const r3 = /\\b(https?):\\/\\/([^:@\\s\"'/`]+)@/gi;",
+      "const tpl = `",
+      "/workspace/*",
+      "`;",
+      "const hit1 = fs.existsSync(probe);",
+      "const hit2 = fs.existsSync(anyPath);",
+    ].join('\n'));
+
+    write('android/app/src/main/assets/kucode-tools/acp-webview.js', [
+      "const r1 = /[/*]/;",
+      "const r2 = /'/; el.innerHTML = 'same-line-hit';",
+      "const html = `<script>",
+      "  // safe comment mentioning el.innerHTML",
+      "  const glob = '/workspace/*';",
+      "  el.innerHTML = 'inline-script-hit';",
+      "</script>`;",
+      "if (fs.existsSync(probe)) {}",
+    ].join('\n'));
+
+    const report = runGuards(tmp, { changedOnly: false });
+    assert.equal(report.passed, false);
+
+    const g12a = report.violations.filter((v) => v.ruleId === 'no-exists-sync-symlink-bypass');
+    const g12b = report.violations.filter((v) => v.ruleId === 'no-webview-innerhtml');
+
+    assert.deepEqual(
+      g12a.map((v) => `${path.basename(v.file)}:${v.line}`),
+      [
+        'acp-client.js:7',
+        'acp-client.js:8',
+        'acp-webview.js:8',
+      ],
+    );
+    assert.deepEqual(
+      g12b.map((v) => `${path.basename(v.file)}:${v.line}`),
+      [
+        'acp-webview.js:2',
+        'acp-webview.js:6',
+      ],
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('state.mjs supports normalizeBranchSlug, KUCODE_SHIP_BRANCH, and --branch CLI override across subcommands', async () => {
+  const { execFileSync } = require('node:child_process');
+  const stateMod = await import('../.agents/skills/ship/scripts/state.mjs');
+  const stateScript = path.join(REPO_ROOT, '.agents', 'skills', 'ship', 'scripts', 'state.mjs');
+  const tmp = makeTempDir('kucode-ship-branch-');
+
+  const prevStateFile = process.env.KUCODE_SHIP_STATE_FILE;
+  const prevBranchEnv = process.env.KUCODE_SHIP_BRANCH;
+  delete process.env.KUCODE_SHIP_STATE_FILE;
+  delete process.env.KUCODE_SHIP_BRANCH;
+
+  try {
+    // 1) normalizeBranchSlug
+    assert.equal(stateMod.normalizeBranchSlug('feat/harness-hardening-v2'), 'feat_harness-hardening-v2');
+    assert.equal(stateMod.normalizeBranchSlug('  fix/a b@c  '), 'fix_a_b_c');
+    assert.equal(stateMod.normalizeBranchSlug('   '), '');
+    assert.equal(stateMod.normalizeBranchSlug(''), '');
+
+    // 2) resolveStatePath precedence: KUCODE_SHIP_STATE_FILE > branchOverride > KUCODE_SHIP_BRANCH > git HEAD
+    assert.equal(
+      stateMod.resolveStatePath(tmp, 'feat/override-1'),
+      path.join(tmp, '.ship', 'runs', 'feat_override-1.json'),
+    );
+    process.env.KUCODE_SHIP_BRANCH = 'feat/env-branch';
+    assert.equal(
+      stateMod.resolveStatePath(tmp),
+      path.join(tmp, '.ship', 'runs', 'feat_env-branch.json'),
+    );
+    assert.equal(
+      stateMod.resolveStatePath(tmp, 'feat/cli-wins'),
+      path.join(tmp, '.ship', 'runs', 'feat_cli-wins.json'),
+    );
+    process.env.KUCODE_SHIP_STATE_FILE = path.join(tmp, 'custom-state.json');
+    assert.equal(
+      stateMod.resolveStatePath(tmp, 'feat/cli-wins'),
+      path.join(tmp, 'custom-state.json'),
+    );
+    delete process.env.KUCODE_SHIP_STATE_FILE;
+    delete process.env.KUCODE_SHIP_BRANCH;
+
+    // 3) CLI subcommands with --branch <val>, --branch=<val>, and KUCODE_SHIP_BRANCH preserve positional args
+    const runCli = (args, extraEnv = {}) => {
+      const env = { ...process.env, ...extraEnv };
+      delete env.KUCODE_SHIP_STATE_FILE;
+      if (!('KUCODE_SHIP_BRANCH' in extraEnv)) delete env.KUCODE_SHIP_BRANCH;
+      const out = execFileSync(process.execPath, [stateScript, ...args], {
+        cwd: tmp,
+        env,
+        encoding: 'utf8',
+      });
+      return JSON.parse(out);
+    };
+
+    const initOut = runCli(['init', '--branch', 'feat/post-merge', 'Ship hardening v2', '--lane', 'standard']);
+    assert.equal(initOut.goal, 'Ship hardening v2');
+    assert.equal(initOut.lane, 'standard');
+
+    const statusOut = runCli(['status', '--branch=feat/post-merge']);
+    assert.equal(statusOut.active, true);
+    assert.equal(statusOut.statePath, path.join(tmp, '.ship', 'runs', 'feat_post-merge.json'));
+
+    const grillOut = runCli(['record-grill', '--rounds', '1', '--questions', '2', '--branch', 'feat/post-merge']);
+    assert.equal(grillOut.grillSummary.rounds, 1);
+    assert.equal(grillOut.grillSummary.questionsAsked, 2);
+
+    runCli(['set-gate', 'WAITING_HUMAN', '--branch', 'feat/post-merge']);
+    runCli(['transition', 'S2_CONTRACT_LOCK', '--branch', 'feat/post-merge']);
+    runCli(['approve-contract', '--spec', 'docs/specs/demo/spec.md', '--branch=feat/post-merge']);
+    runCli(['lock-oracle', '--files', 'tests/oracle/demo.oracle.test.cjs', '--red-verified', '--branch', 'feat/post-merge']);
+
+    const retryOut = runCli(['record-retry', 'impl', '--branch', 'feat/post-merge']);
+    assert.equal(retryOut.bucket, 'impl');
+    assert.equal(retryOut.count, 1);
+
+    const escalated = runCli(['--branch', 'feat/post-merge', 'escalate', 'Need human check']);
+    assert.equal(escalated.currentState, 'ESCALATED');
+    assert.equal(escalated.escalationReason, 'Need human check');
+
+    const resumed = runCli(['resume', 'S3b_IMPL_WORKFLOW', '--reset-retries', 'impl', '--branch', 'feat/post-merge']);
+    assert.equal(resumed.currentState, 'S3b_IMPL_WORKFLOW');
+    assert.equal(resumed.retries.impl, 0);
+
+    // KUCODE_SHIP_BRANCH env var also works for post-merge transitions
+    const s5 = runCli(['transition', 'S5_PR_CI_HEAL_LOOP', '--oracle-passed', '--pr', '42'], {
+      KUCODE_SHIP_BRANCH: 'feat/post-merge',
+    });
+    assert.equal(s5.currentState, 'S5_PR_CI_HEAL_LOOP');
+    assert.equal(s5.prNumber, 42);
+  } finally {
+    if (prevStateFile === undefined) delete process.env.KUCODE_SHIP_STATE_FILE;
+    else process.env.KUCODE_SHIP_STATE_FILE = prevStateFile;
+    if (prevBranchEnv === undefined) delete process.env.KUCODE_SHIP_BRANCH;
+    else process.env.KUCODE_SHIP_BRANCH = prevBranchEnv;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

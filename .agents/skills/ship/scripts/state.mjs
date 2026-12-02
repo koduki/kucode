@@ -49,8 +49,14 @@ const POST_MERGE_FALLBACK_STATES = new Set([
   "S8_HARNESS_LEARN",
 ]);
 
+export function normalizeBranchSlug(branchName) {
+  const trimmed = String(branchName || "").trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
 export function sanitizeBranchSlug(branch) {
-  return String(branch || "").trim().replace(/[^a-zA-Z0-9._-]/g, "_") || "detached";
+  return normalizeBranchSlug(branch) || "detached";
 }
 
 export function getBranchSlug(cwd = process.cwd()) {
@@ -66,8 +72,20 @@ export function getBranchSlug(cwd = process.cwd()) {
   }
 }
 
-export function resolveStatePath(cwd = process.cwd(), options = {}) {
-  const opts = options || {};
+export function resolveStatePath(cwd = process.cwd(), optionsOrBranch = {}) {
+  // Backward-compatible PR #44 signature: resolveStatePath(cwd, branchOverrideString)
+  if (typeof optionsOrBranch === "string") {
+    if (process.env.KUCODE_SHIP_STATE_FILE) {
+      return path.resolve(process.env.KUCODE_SHIP_STATE_FILE);
+    }
+    const overrideSlug = normalizeBranchSlug(optionsOrBranch) || normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
+    if (overrideSlug) {
+      return path.join(cwd, ".ship", "runs", `${overrideSlug}.json`);
+    }
+    return path.join(cwd, ".ship", "runs", `${getBranchSlug(cwd)}.json`);
+  }
+
+  const opts = optionsOrBranch || {};
   const explicitStatePath = typeof opts.statePath === "string" ? opts.statePath.trim() : "";
   if (explicitStatePath) {
     return path.resolve(cwd, explicitStatePath);
@@ -78,6 +96,10 @@ export function resolveStatePath(cwd = process.cwd(), options = {}) {
   }
   if (process.env.KUCODE_SHIP_STATE_FILE) {
     return path.resolve(process.env.KUCODE_SHIP_STATE_FILE);
+  }
+  const envBranchSlug = normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
+  if (envBranchSlug) {
+    return path.join(cwd, ".ship", "runs", `${envBranchSlug}.json`);
   }
 
   const runsDir = path.join(cwd, ".ship", "runs");
