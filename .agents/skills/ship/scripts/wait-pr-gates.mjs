@@ -494,7 +494,15 @@ export function extractCodexFindings(reviews = [], lineComments = [], issueComme
   };
 }
 
-export function evaluateGateVerdict({ ciPassed, codex, timedOut }) {
+export function evaluateGateVerdict({ ciPassed, codex, timedOut, mergeConflict = false }) {
+  if (mergeConflict === true) {
+    return {
+      readyToAutoMerge: false,
+      exitCode: 2,
+      nextAction: "resolve_conflicts",
+      escalateReason: null,
+    };
+  }
   if (!ciPassed) {
     return {
       readyToAutoMerge: false,
@@ -649,6 +657,9 @@ export async function pollPr(prNumber, options = {}) {
 
   let checks = [];
   let ciDone = false;
+  let mergeable = null;
+  let mergeStateStatus = null;
+  let mergeConflict = false;
   let codex = {
     status: "pending",
     reviewPosted: false,
@@ -666,7 +677,14 @@ export async function pollPr(prNumber, options = {}) {
 
   while (nowFn() < ciDeadline) {
     const pr = JSON.parse(
-      await gh(["pr", "view", String(prNumber), ...repoArgs, "--json", "statusCheckRollup,reviews,comments,headRefOid,url"]),
+      await gh([
+        "pr",
+        "view",
+        String(prNumber),
+        ...repoArgs,
+        "--json",
+        "statusCheckRollup,reviews,comments,headRefOid,url,mergeable,mergeStateStatus",
+      ]),
     );
     if (!options.headRefOid && pr.headRefOid) {
       if (headRefOid && pr.headRefOid !== headRefOid) {
@@ -682,12 +700,27 @@ export async function pollPr(prNumber, options = {}) {
       headRefOid = pr.headRefOid;
     }
 
+    const rawMergeable = typeof pr.mergeable === "string" ? pr.mergeable.trim().toUpperCase() : "";
+    const rawMergeStateStatus =
+      typeof pr.mergeStateStatus === "string" ? pr.mergeStateStatus.trim().toUpperCase() : "";
+    mergeable = rawMergeable || null;
+    mergeStateStatus = rawMergeStateStatus || null;
+    mergeConflict = mergeable === "CONFLICTING" || mergeStateStatus === "DIRTY";
+
     checks = pr.statusCheckRollup || [];
     const pendingChecks = checks.filter((c) => {
       const s = String(c.status || c.state || "").toUpperCase();
       return s === "IN_PROGRESS" || s === "QUEUED" || s === "PENDING" || s === "WAITING";
     });
     ciDone = checks.length > 0 && pendingChecks.length === 0;
+
+    if (mergeConflict) {
+      const elapsedSec = (nowFn() - startMs) / 1000;
+      logFn(
+        `[wait-pr-gates] pr=#${prNumber} elapsed=${Math.floor(elapsedSec)}s mergeConflict=true mergeable=${mergeable} mergeStateStatus=${mergeStateStatus}`,
+      );
+      break;
+    }
 
     let lineComments = [];
     try {
@@ -794,7 +827,7 @@ export async function pollPr(prNumber, options = {}) {
   }
 
   const finalCodexFinished = (codex.reviewPosted && !codex.isRunning) || codex.quotaLimited;
-  if (!finalCodexFinished && nowFn() >= codexDeadline) {
+  if (!mergeConflict && !finalCodexFinished && nowFn() >= codexDeadline) {
     codexTimedOut = true;
   }
 
@@ -805,36 +838,41 @@ export async function pollPr(prNumber, options = {}) {
   const ciPassed = ciDone && failedChecks.length === 0;
 
   const failureReports = [];
-  for (const fc of failedChecks.slice(0, 3)) {
-    const url = fc.detailsUrl || "";
-    const runMatch = url.match(/\/actions\/runs\/(\d+)/);
-    if (runMatch) {
-      try {
-        const failedLog = await gh(["run", "view", runMatch[1], ...repoArgs, "--log-failed"]);
-        failureReports.push({
-          checkName: fc.name || fc.context,
-          runId: runMatch[1],
-          triage: compressCiLog(failedLog),
-        });
-      } catch (err) {
-        failureReports.push({
-          checkName: fc.name || fc.context,
-          runId: runMatch[1],
-          error: `Could not fetch failed logs: ${err.message}`,
-        });
+  if (!mergeConflict) {
+    for (const fc of failedChecks.slice(0, 3)) {
+      const url = fc.detailsUrl || "";
+      const runMatch = url.match(/\/actions\/runs\/(\d+)/);
+      if (runMatch) {
+        try {
+          const failedLog = await gh(["run", "view", runMatch[1], ...repoArgs, "--log-failed"]);
+          failureReports.push({
+            checkName: fc.name || fc.context,
+            runId: runMatch[1],
+            triage: compressCiLog(failedLog),
+          });
+        } catch (err) {
+          failureReports.push({
+            checkName: fc.name || fc.context,
+            runId: runMatch[1],
+            error: `Could not fetch failed logs: ${err.message}`,
+          });
+        }
+      } else {
+        failureReports.push({ checkName: fc.name || fc.context, conclusion: fc.conclusion || fc.state });
       }
-    } else {
-      failureReports.push({ checkName: fc.name || fc.context, conclusion: fc.conclusion || fc.state });
     }
   }
 
-  const verdict = evaluateGateVerdict({ ciPassed, codex, timedOut: codexTimedOut });
+  const verdict = evaluateGateVerdict({ ciPassed, codex, timedOut: codexTimedOut, mergeConflict });
   const effectiveTimeoutSeconds = Math.round((codexDeadline - startMs) / 1000);
 
   return {
     prNumber: Number(prNumber),
     url: initialPr.url,
     headRefOid,
+    mergeConflict,
+    mergeable,
+    mergeStateStatus,
     ciPassed,
     totalChecks: checks.length,
     failedChecks: failedChecks.map((c) => ({ name: c.name || c.context, conclusion: c.conclusion || c.state })),

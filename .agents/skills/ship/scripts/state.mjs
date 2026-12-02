@@ -43,10 +43,20 @@ export function loadShipConfig(cwd = process.cwd()) {
   }
 }
 
+const POST_MERGE_FALLBACK_STATES = new Set([
+  "S6_AUTO_MERGE_AND_DEPLOY",
+  "S7_POST_DEPLOY_VERIFY",
+  "S8_HARNESS_LEARN",
+]);
+
 export function normalizeBranchSlug(branchName) {
   const trimmed = String(branchName || "").trim();
   if (!trimmed) return "";
   return trimmed.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+export function sanitizeBranchSlug(branch) {
+  return normalizeBranchSlug(branch) || "detached";
 }
 
 export function getBranchSlug(cwd = process.cwd()) {
@@ -56,21 +66,90 @@ export function getBranchSlug(cwd = process.cwd()) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return normalizeBranchSlug(branch) || "detached";
+    return sanitizeBranchSlug(branch);
   } catch {
     return "local";
   }
 }
 
-export function resolveStatePath(cwd = process.cwd(), branchOverride = "") {
+export function resolveStatePath(cwd = process.cwd(), optionsOrBranch = {}) {
+  // Backward-compatible PR #44 signature: resolveStatePath(cwd, branchOverrideString)
+  if (typeof optionsOrBranch === "string") {
+    if (process.env.KUCODE_SHIP_STATE_FILE) {
+      return path.resolve(process.env.KUCODE_SHIP_STATE_FILE);
+    }
+    const overrideSlug = normalizeBranchSlug(optionsOrBranch) || normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
+    if (overrideSlug) {
+      return path.join(cwd, ".ship", "runs", `${overrideSlug}.json`);
+    }
+    return path.join(cwd, ".ship", "runs", `${getBranchSlug(cwd)}.json`);
+  }
+
+  const opts = optionsOrBranch || {};
+  const explicitStatePath = typeof opts.statePath === "string" ? opts.statePath.trim() : "";
+  if (explicitStatePath) {
+    return path.resolve(cwd, explicitStatePath);
+  }
+  const explicitBranch = typeof opts.branch === "string" ? opts.branch.trim() : "";
+  if (explicitBranch) {
+    return path.join(cwd, ".ship", "runs", `${sanitizeBranchSlug(explicitBranch)}.json`);
+  }
   if (process.env.KUCODE_SHIP_STATE_FILE) {
     return path.resolve(process.env.KUCODE_SHIP_STATE_FILE);
   }
-  const overrideSlug = normalizeBranchSlug(branchOverride) || normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
-  if (overrideSlug) {
-    return path.join(cwd, ".ship", "runs", `${overrideSlug}.json`);
+  const envBranchSlug = normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
+  if (envBranchSlug) {
+    return path.join(cwd, ".ship", "runs", `${envBranchSlug}.json`);
   }
-  return path.join(cwd, ".ship", "runs", `${getBranchSlug(cwd)}.json`);
+
+  const runsDir = path.join(cwd, ".ship", "runs");
+  const currentBranchSlug = getBranchSlug(cwd);
+  const defaultPath = path.join(runsDir, `${currentBranchSlug}.json`);
+
+  if (opts.allowPostMergeFallback === true) {
+    const cfg = loadShipConfig(cwd);
+    const defaultBranchSlug = sanitizeBranchSlug(cfg?.project?.defaultBranch || "main");
+    if (currentBranchSlug === defaultBranchSlug) {
+      const defaultFileExists = fs.existsSync(defaultPath);
+      let defaultState = null;
+      if (defaultFileExists) {
+        try {
+          defaultState = loadState(defaultPath);
+        } catch {
+          defaultState = null;
+        }
+      }
+      if ((!defaultFileExists || defaultState?.currentState === "DONE") && fs.existsSync(runsDir)) {
+        const resolvedDefaultPath = path.resolve(defaultPath);
+        const candidates = [];
+        for (const entry of fs.readdirSync(runsDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+          const candidatePath = path.resolve(runsDir, entry.name);
+          if (candidatePath === resolvedDefaultPath) continue;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(candidatePath, "utf8"));
+            if (parsed && typeof parsed === "object" && POST_MERGE_FALLBACK_STATES.has(parsed.currentState)) {
+              candidates.push({ name: entry.name, path: candidatePath, currentState: parsed.currentState });
+            }
+          } catch {
+            // Ignore malformed JSON files while scanning active post-merge runs.
+          }
+        }
+        candidates.sort((a, b) => a.name.localeCompare(b.name));
+        if (candidates.length === 1) {
+          return candidates[0].path;
+        }
+        if (candidates.length > 1) {
+          const list = candidates.map((c) => `${c.name} (${c.currentState})`).join(", ");
+          throw new Error(
+            `Ambiguous post-merge /ship state on '${defaultBranchSlug}': found ${candidates.length} active post-merge runs (${list}). Pass --state <path> or --branch <name> to disambiguate.`,
+          );
+        }
+      }
+    }
+  }
+
+  return defaultPath;
 }
 
 export function loadState(statePath) {
@@ -423,34 +502,62 @@ function parseFlag(args, name) {
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
 
-function extractBranchOption(rawArgs) {
-  let branchOverride = "";
-  const cleaned = [];
-  for (let i = 0; i < rawArgs.length; i++) {
-    const arg = rawArgs[i];
-    if (arg === "--branch") {
-      if (i + 1 >= rawArgs.length || rawArgs[i + 1].startsWith("--") || !rawArgs[i + 1].trim()) {
-        throw new Error("Missing value for --branch.");
+const POST_MERGE_FALLBACK_COMMANDS = new Set([
+  "status",
+  "transition",
+  "record-finding",
+  "escalate",
+  "resume",
+]);
+
+function extractGlobalCliFlags(argv) {
+  let statePath;
+  let branch;
+  const remaining = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--state") {
+      if (i + 1 >= argv.length || !argv[i + 1].trim() || argv[i + 1].startsWith("--")) {
+        throw new Error("Missing value for --state (expected a file path).");
       }
-      branchOverride = rawArgs[++i].trim();
+      statePath = argv[++i].trim();
+    } else if (arg.startsWith("--state=")) {
+      const val = arg.slice("--state=".length).trim();
+      if (!val) {
+        throw new Error("Missing value for --state (expected a file path).");
+      }
+      statePath = val;
+    } else if (arg === "--branch") {
+      if (i + 1 >= argv.length || !argv[i + 1].trim() || argv[i + 1].startsWith("--")) {
+        throw new Error("Missing value for --branch (expected a branch name).");
+      }
+      branch = argv[++i].trim();
     } else if (arg.startsWith("--branch=")) {
       const val = arg.slice("--branch=".length).trim();
       if (!val) {
-        throw new Error("Missing value for --branch.");
+        throw new Error("Missing value for --branch (expected a branch name).");
       }
-      branchOverride = val;
+      branch = val;
     } else {
-      cleaned.push(arg);
+      remaining.push(arg);
     }
   }
-  return { branchOverride, args: cleaned };
+  return { statePath, branch, remaining };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { branchOverride, args: cliArgs } = extractBranchOption(process.argv.slice(2));
-    const [cmd, ...rest] = cliArgs;
-    const statePath = resolveStatePath(process.cwd(), branchOverride);
+    const {
+      statePath: explicitStatePath,
+      branch: explicitBranch,
+      remaining,
+    } = extractGlobalCliFlags(process.argv.slice(2));
+    const [cmd, ...rest] = remaining;
+    const statePath = resolveStatePath(process.cwd(), {
+      statePath: explicitStatePath,
+      branch: explicitBranch,
+      allowPostMergeFallback: POST_MERGE_FALLBACK_COMMANDS.has(cmd),
+    });
 
     switch (cmd) {
       case "status": {
@@ -581,7 +688,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         break;
       }
       default:
-        console.error("Usage: state.mjs <status|init|set-gate|record-grill|approve-contract|lock-oracle|transition|record-retry|record-finding|escalate|resume|reset>");
+        console.error(
+          "Usage: state.mjs [--state <path> | --branch <name>] <status|init|set-gate|record-grill|approve-contract|lock-oracle|transition|record-retry|record-finding|escalate|resume|reset>",
+        );
         process.exit(1);
     }
   } catch (err) {

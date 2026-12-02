@@ -137,6 +137,83 @@ function parseAgentFrontmatter(content) {
   return { validDelimiters: true, fields, tools };
 }
 
+// Guard 12: strict nonce-CSP WebView inline style attribute scanner
+const WEBVIEW_CSP_TARGET_RE = /^android\/app\/src\/main\/assets\/.+\.(?:html|js|cjs|mjs|ts|tsx)$/;
+
+function stripHtmlScriptBlocksPreservingLines(content) {
+  return content.replace(
+    /<!--[\s\S]*?-->|<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/script\s*>/gi,
+    (match) => match.replace(/[^\n]/g, " "),
+  );
+}
+
+function hasStrictNonceStyleCsp(content) {
+  if (!/Content-Security-Policy/i.test(content)) {
+    return false;
+  }
+  const styleSrcRe = /(?<![A-Za-z0-9_-])style-src\s+([^;">`]+)/gi;
+  let match;
+  while ((match = styleSrcRe.exec(content)) !== null) {
+    const directiveValue = match[1];
+    if (/'nonce-/i.test(directiveValue) && !/'unsafe-(?:inline|hashes)\\?'/i.test(directiveValue)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function countLineNumberAtOffset(text, offset) {
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      line++;
+    }
+  }
+  return line;
+}
+
+function findStrictCspInlineStyleAttributes(content) {
+  const masked = stripHtmlScriptBlocksPreservingLines(content);
+  if (!hasStrictNonceStyleCsp(masked)) {
+    return [];
+  }
+
+  const findings = [];
+  const openTagRe = /<([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+  const attrRe = /([^\s="'<>/]+)(?:\s*=\s*(?:\\?"[^"]*"|\\?'[^']*'|[^\s"'=<>`]+))?/g;
+
+  let tagMatch;
+  while ((tagMatch = openTagRe.exec(masked)) !== null) {
+    const tagName = tagMatch[1];
+    const attrSection = tagMatch[2];
+    if (!attrSection || !/style/i.test(attrSection)) {
+      continue;
+    }
+    const attrSectionStart = tagMatch.index + 1 + tagName.length;
+    attrRe.lastIndex = 0;
+    let attrMatch;
+    while ((attrMatch = attrRe.exec(attrSection)) !== null) {
+      const attrName = attrMatch[1];
+      if (attrName.toLowerCase() !== "style") {
+        continue;
+      }
+      if (attrMatch.index === 0 || !/\s/.test(attrSection[attrMatch.index - 1])) {
+        continue;
+      }
+      if (!/^style\s*=\s*\\?["']/i.test(attrMatch[0])) {
+        continue;
+      }
+      const attrOffset = attrSectionStart + attrMatch.index;
+      findings.push({
+        tagName,
+        line: countLineNumberAtOffset(masked, attrOffset),
+      });
+    }
+  }
+
+  return findings;
+}
+
 function normalizeRel(filePath) {
   return filePath.replace(/\\/g, "/").replace(/^\.\//, "");
 }
@@ -772,6 +849,19 @@ export function runGuards(repoRoot, options = {}) {
           1,
           "Oracle test file contains no assertions",
           "Add behavioral contract assertions derived strictly from the specification so the oracle cannot trivially pass.",
+        );
+      }
+    }
+
+    // Guard 12: forbid inline HTML style="..." / style='...' attributes in strict nonce-CSP WebView assets
+    if (WEBVIEW_CSP_TARGET_RE.test(rel)) {
+      for (const finding of findStrictCspInlineStyleAttributes(content)) {
+        addViolation(
+          "webview-csp-no-inline-style",
+          rel,
+          finding.line,
+          `Inline HTML style attribute on <${finding.tagName}> violates strict nonce style-src Content-Security-Policy`,
+          'Move inline styles into CSS rules inside <style nonce="..."> and toggle CSS classes instead of using inline style="..." attributes.',
         );
       }
     }
