@@ -372,4 +372,33 @@ class SessionLogStoreTest {
             deleteTreeNoFollow(dir)
         }
     }
+
+    @Test
+    fun classifiesWebViewAndOpenVsCodeBenignPatternsAndKeepsRealAlerts() {
+        val benignMessages = listOf(
+            "Long running operations during shutdown are unsupported in the web",
+            "Error with Permissions-Policy header: Unrecognized feature: 'usb'.",
+            "Error with Permissions-Policy header: Unrecognized feature: 'serial'.",
+            "Error with Permissions-Policy header: Unrecognized feature: 'hid'.",
+            "Error with Permissions-Policy header: Unrecognized feature: 'local-network-access'.",
+            "An iframe which has both allow-scripts and allow-same-origin for its sandbox attribute can escape its sandboxing.",
+            "The web worker extension host is started in a same-origin iframe.",
+            "toggleFullScreen(): requestFullscreen failed: TypeError",
+        )
+        for (msg in benignMessages) {
+            val reason = SessionLogStore.classifyBenignReason(msg)
+            assertNotNull("Expected benign classification for: $msg", reason)
+            assertTrue("Expected 'benign: ' prefix, got: $reason", reason!!.startsWith("benign: "))
+        }
+
+        val realAlerts = listOf(
+            "[unhandledrejection] [object Event]",
+            "Error: Unable to read file 'vscode-remote://127.0.0.1:18766/workspace/.vscode/settings.json' (Canceled: Canceled)",
+            "Applying inline style violates the following Content Security Policy directive 'style-src'",
+            "An unknown error occurred. Please consult the log for more details.",
+        )
+        for (msg in realAlerts) {
+            assertNull("Expected null (alert) for: $msg", SessionLogStore.classifyBenignReason(msg))
+        }
+    }
 }

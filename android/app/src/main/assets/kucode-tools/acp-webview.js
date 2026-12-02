@@ -2343,6 +2343,14 @@ class AcpChatViewProvider {
   .composer-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
   .composer-left, .composer-right { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
   .composer select { max-width: 150px; }
+  #setupDesc { font-size: 12px; color: var(--muted); white-space: pre-wrap; }
+  #permTitle { color: var(--warn); font-weight: 600; }
+  #stopBtn { display: none; }
+  #stopBtn.visible { display: inline-block; }
+  #implicitChip { display: none; }
+  #implicitChip.visible { display: inline-flex; }
+  #modelSelect { display: none; }
+  #modelSelect.visible { display: inline-block; }
 </style>
 </head>
 <body>
@@ -2363,7 +2371,7 @@ class AcpChatViewProvider {
   <div id="historyPanel" class="history-panel"></div>
   <div id="setupBanner" class="banner">
     <div id="setupTitle"></div>
-    <div id="setupDesc" style="font-size:12px;color:#9ca3af;white-space:pre-wrap;"></div>
+    <div id="setupDesc"></div>
     <div class="banner-actions">
       <button id="installBtn" class="primary">ターミナルで自動導入 &amp; ログイン</button>
       <button id="loginBtn">ターミナルでログイン</button>
@@ -2375,7 +2383,7 @@ class AcpChatViewProvider {
     <button id="jumpLatestBtn" class="jump-latest">↓ 最新へ</button>
   </div>
   <div id="permBar" class="perm-bar">
-    <div id="permTitle" style="color:#fbbf24;font-weight:600;"></div>
+    <div id="permTitle"></div>
     <div id="permInput" class="perm-input"></div>
     <div id="permActions" class="perm-actions"></div>
   </div>
@@ -2383,7 +2391,7 @@ class AcpChatViewProvider {
   <div id="queueBar" class="queue-bar"></div>
   <div id="slashHints" class="slash-hints"></div>
   <div class="chips-row">
-    <button id="implicitChip" class="chip implicit" style="display:none;" title="アクティブエディタの自動コンテキスト切替"></button>
+    <button id="implicitChip" class="chip implicit" title="アクティブエディタの自動コンテキスト切替"></button>
     <div id="chips" class="chips"></div>
     <button id="attachBtn" class="icon-btn" title="コンテキストを追加 (#file / #selection / #problems / #tabs)">+ コンテキスト</button>
   </div>
@@ -2397,10 +2405,10 @@ class AcpChatViewProvider {
           <option value="allowAll">All</option>
         </select>
         <select id="agentSelect" title="ACP エージェント切替"></select>
-        <select id="modelSelect" title="モデル切替" style="display:none;"></select>
+        <select id="modelSelect" title="モデル切替"></select>
       </div>
       <div class="composer-right">
-        <button id="stopBtn" class="danger" style="display:none;" title="停止">■</button>
+        <button id="stopBtn" class="danger" title="停止">■</button>
         <button id="sendBtn" class="primary" title="送信 / キュー追加">↑</button>
       </div>
     </div>
@@ -2526,7 +2534,7 @@ class AcpChatViewProvider {
     configBar.textContent = '';
     primaryModelConfigId = null;
     modelSelect.textContent = '';
-    modelSelect.style.display = 'none';
+    modelSelect.classList.remove('visible');
 
     if (configOptionsCache.length === 0) {
       configBar.classList.remove('visible');
@@ -2540,7 +2548,7 @@ class AcpChatViewProvider {
       primaryModelConfigId = primaryModel.id;
       populateSelectFromConfig(modelSelect, primaryModel);
       modelSelect.title = primaryModel.name || primaryModel.id;
-      modelSelect.style.display = '';
+      modelSelect.classList.add('visible');
     }
 
     for (const opt of configOptionsCache) {
@@ -2871,12 +2879,11 @@ class AcpChatViewProvider {
 
   function renderImplicitContext(enabled, ctx) {
     if (!ctx || !ctx.label) {
-      implicitChip.style.display = 'none';
+      implicitChip.classList.remove('visible');
       implicitChip.textContent = '';
       return;
     }
-    implicitChip.style.display = 'inline-flex';
-    implicitChip.className = 'chip implicit' + (enabled ? '' : ' disabled');
+    implicitChip.className = 'chip implicit visible' + (enabled ? '' : ' disabled');
     implicitChip.textContent = '👁 ' + ctx.label;
   }
 
@@ -3152,7 +3159,7 @@ class AcpChatViewProvider {
 
   function setPromptingUi(active) {
     isPrompting = active;
-    stopBtn.style.display = active ? '' : 'none';
+    stopBtn.classList.toggle('visible', Boolean(active));
     sendBtn.title = active ? 'キューに追加' : '送信';
     const undoBtn = changesBar.querySelector('[data-role="undo-btn"]');
     if (undoBtn) {

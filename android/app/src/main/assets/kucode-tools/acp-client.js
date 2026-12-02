@@ -293,7 +293,7 @@ function redactSensitiveText(raw) {
   }
   out = out.replace(/-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}[\s\S]*?-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}/g, '[REDACTED_PRIVATE_KEY]');
   out = out.replace(/\b(https?|wss?|ftp|ssh|git):\/\/([^:@\s"'/]+):([^@\s"'/]+)@/gi, '$1://$2:[REDACTED]@');
-  out = out.replace(/([?&#])(tkn|token|access_token|refresh_token|id_token|client_secret|code|api_key|apikey|key|secret|password|passwd|x-amz-signature|x-amz-security-token)=([^&#\s"']+)/gi, '$1$2=[REDACTED]');
+  out = out.replace(/([?&#])(tkn|token|access_token|refresh_token|id_token|client_secret|code|api_key|apikey|key|secret|password|passwd|x-amz-signature|x-amz-security-token|code_challenge|code_verifier|nonce|login_hint|session_state|device_code|user_code|oauth_token|oauth_verifier)=([^&#\s"']+)/gi, '$1$2=[REDACTED]');
   out = out.replace(/(vscode-tkn)=([^;\s"']+)/gi, '$1=[REDACTED]');
   out = out.replace(/((?:X-KuCode-Token|X-API-Key|X-Goog-Api-Key|Anthropic-Api-Key|Proxy-Authorization)\s*:\s*)([^\r\n]+)/gim, '$1[REDACTED]');
   out = out.replace(/(Authorization\s*:\s*(?:(?:Bearer|Basic|Token|Digest|AWS4-HMAC-SHA256)\s+)?)([^\r\n"']+)/gim, '$1[REDACTED]');

@@ -550,12 +550,21 @@ test('AcpChatViewProvider defaults to antigravity, renders strict CSP OST webvie
 
   // Verify strict CSP nonce, OST pure-black palette, configBar, and syntactically valid inline JS
   assert.match(webviewView.webview.html, /Content-Security-Policy/);
+  assert.match(webviewView.webview.html, /style-src vscode-webview:\/\/kucode-test 'nonce-[A-Za-z0-9+/=]+'/);
   assert.match(webviewView.webview.html, /script-src 'nonce-[A-Za-z0-9+/=]+'/);
+  assert.doesNotMatch(webviewView.webview.html, /'unsafe-inline'|'unsafe-hashes'/);
+  const htmlWithoutScript = webviewView.webview.html.replace(/<script[\s\S]*?<\/script>/gi, '');
+  assert.doesNotMatch(htmlWithoutScript, /\bstyle\s*=\s*["']/i, 'HTML outside <script> must not contain inline style attributes');
+  assert.match(webviewView.webview.html, /#setupDesc\s*\{[^}]*font-size:\s*12px/);
+  assert.match(webviewView.webview.html, /#permTitle\s*\{[^}]*font-weight:\s*600/);
+  assert.match(webviewView.webview.html, /#stopBtn\s*\{[^}]*display:\s*none/);
+  assert.match(webviewView.webview.html, /#stopBtn\.visible\s*\{[^}]*display:\s*inline-block/);
   assert.match(webviewView.webview.html, /--bg:.*#000000/);
   assert.match(webviewView.webview.html, /id="configBar"/);
   const scriptMatch = webviewView.webview.html.match(/<script[^>]*>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, 'Expected inline <script> block in webview HTML');
   assert.doesNotThrow(() => new Function(scriptMatch[1]), 'Inline webview script must be syntactically valid JS');
+  assert.match(scriptMatch[1], /stopBtn\.classList\.toggle\('visible',\s*Boolean\(active\)\)/);
 
   // 1. Default agent is antigravity
   assert.equal(typeof messageListener, 'function');

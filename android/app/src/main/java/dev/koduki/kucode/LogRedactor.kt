@@ -1,5 +1,7 @@
 package dev.koduki.kucode
 
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
@@ -21,7 +23,7 @@ internal object LogRedactor {
         "(?i)\\b(https?|wss?|ftp|ssh|git)://([^:@\\s\"'/]+):([^@\\s\"'/]+)@",
     )
     private val QUERY_SECRET_REGEX = Regex(
-        "(?i)([?&#])(tkn|token|access_token|refresh_token|id_token|client_secret|code|api_key|apikey|key|secret|password|passwd|x-amz-signature|x-amz-security-token)=([^&#\\s\"']+)",
+        "(?i)([?&#])(tkn|token|access_token|refresh_token|id_token|client_secret|code|api_key|apikey|key|secret|password|passwd|x-amz-signature|x-amz-security-token|code_challenge|code_verifier|nonce|login_hint|session_state|device_code|user_code|oauth_token|oauth_verifier)=([^&#\\s\"']+)",
     )
     private val COOKIE_SECRET_REGEX = Regex(
         "(?i)(vscode-tkn)=([^;\\s\"']+)",
@@ -99,5 +101,33 @@ internal object LogRedactor {
         out = AWS_KEY_REGEX.replace(out, "[REDACTED_AWS_KEY]")
         out = PACKAGE_TOKEN_REGEX.replace(out, "[REDACTED_API_KEY]")
         return out
+    }
+
+    /**
+     * Sanitizes an external browser launch URL for audit/telemetry logs by stripping ALL
+     * query and fragment components (including `state`, `client_id`, `code_challenge`,
+     * `redirect_uri`, `scope`) while preserving `scheme://authority/path`.
+     */
+    fun redactExternalBrowserUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+
+        val parsed = runCatching { URI(trimmed) }.getOrNull()
+        val scheme = parsed?.scheme?.lowercase(Locale.US)
+        val rawAuthority = parsed?.rawAuthority
+        if (parsed != null && (scheme == "http" || scheme == "https") && !rawAuthority.isNullOrEmpty()) {
+            val rawPath = parsed.rawPath.orEmpty()
+            val hasQueryOrFragment = parsed.rawQuery != null ||
+                parsed.rawFragment != null ||
+                trimmed.contains('?') ||
+                trimmed.contains('#')
+            val safeBase = redact("$scheme://$rawAuthority$rawPath")
+            return if (hasQueryOrFragment) "$safeBase?[REDACTED]" else safeBase
+        }
+
+        val cutIdx = trimmed.indexOfFirst { it == '?' || it == '#' }
+        val stripped = if (cutIdx >= 0) trimmed.substring(0, cutIdx) else trimmed
+        val safeBase = redact(stripped)
+        return if (cutIdx >= 0) "$safeBase?[REDACTED]" else safeBase
     }
 }
