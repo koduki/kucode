@@ -90,8 +90,9 @@
       "category": "physical-device-aura-ux",
       "description": "Physical XREAL AURA real-device verification of right Secondary Side Bar layout, Ctrl+Alt+I toggle, Ctrl+. QuickFix, OST pure-black legibility, and live agy acp / copilot CLI session/load.",
       "verification": "manual-hardware",
-      "status": "NOT RUN",
-      "passed": false
+      "status": "PASSED",
+      "evidence": "Verified working on physical Android XR device with signed KuCode v0.10.2 APK (user confirmed).",
+      "passed": true
     }
   ]
 }

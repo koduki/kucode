@@ -189,6 +189,280 @@ function isTextCodeFile(rel) {
   return /\.(kt|kts|js|cjs|mjs|ts|tsx|py|sh|yml|yaml|json|xml|html|pro)$/.test(rel);
 }
 
+const JS_REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "instanceof",
+  "of",
+  "new",
+  "await",
+  "yield",
+]);
+
+const JS_REGEX_PREFIX_PUNCT = new Set([
+  "(", "[", "{", "}", ",", ";", ":", "=", "!", "?", "&", "|", "^", "~", "+", "-", "*", "%", "<", ">",
+]);
+
+function createJsCommentStripState() {
+  return {
+    inBlockComment: false,
+    canStartRegex: true,
+    templateStack: [],
+  };
+}
+
+function stripInlineTemplateSegmentComments(segment, atLineStart) {
+  if (!segment) return "";
+  if (atLineStart) {
+    const trimmed = segment.trimStart();
+    if (trimmed.startsWith("//") || trimmed.startsWith("*")) {
+      return "";
+    }
+  }
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    const next = segment[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < segment.length) {
+        out += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/" && segment[i - 1] !== "\\") {
+      break;
+    }
+    if (ch === "/" && next === "*" && segment[i - 1] !== "\\") {
+      const closeIdx = segment.indexOf("*/", i + 2);
+      if (closeIdx !== -1) {
+        out += " ";
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function stripJsCommentsForLine(lineText, state = createJsCommentStripState()) {
+  let out = "";
+  let quote = null;
+  let i = 0;
+
+  const topMode = () => state.templateStack[state.templateStack.length - 1];
+
+  while (i < lineText.length) {
+    const mode = topMode();
+
+    // Inside raw template literal text (not inside ${...}): never set persistent JS inBlockComment.
+    if (mode && mode.kind === "template") {
+      const segStart = i;
+      const atLineStart = segStart === 0;
+      let seg = "";
+      let closedOrExpr = false;
+
+      while (i < lineText.length) {
+        const ch = lineText[i];
+        const next = lineText[i + 1];
+        if (ch === "\\" && i + 1 < lineText.length) {
+          seg += ch + next;
+          i += 2;
+          continue;
+        }
+        if (ch === "`") {
+          state.templateStack.pop();
+          state.canStartRegex = false;
+          out += stripInlineTemplateSegmentComments(seg, atLineStart) + "`";
+          i += 1;
+          closedOrExpr = true;
+          break;
+        }
+        if (ch === "$" && next === "{") {
+          state.templateStack.push({ kind: "expr", braceDepth: 0 });
+          state.canStartRegex = true;
+          out += stripInlineTemplateSegmentComments(seg, atLineStart) + "${";
+          i += 2;
+          closedOrExpr = true;
+          break;
+        }
+        seg += ch;
+        i += 1;
+      }
+
+      if (!closedOrExpr) {
+        out += stripInlineTemplateSegmentComments(seg, atLineStart);
+      }
+      continue;
+    }
+
+    const ch = lineText[i];
+    const next = lineText[i + 1];
+
+    if (state.inBlockComment) {
+      if (ch === "*" && next === "/") {
+        state.inBlockComment = false;
+        out += " ";
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < lineText.length) {
+        out += next;
+        i += 2;
+      } else if (ch === quote) {
+        quote = null;
+        state.canStartRegex = false;
+        i += 1;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "`") {
+      state.templateStack.push({ kind: "template" });
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      break;
+    }
+
+    if (ch === "/" && next === "*") {
+      state.inBlockComment = true;
+      out += " ";
+      i += 2;
+      continue;
+    }
+
+    if (ch === "/" && state.canStartRegex) {
+      // Scan JS regex literal (/.../flags) respecting character classes [...] and \ escapes.
+      out += ch;
+      i += 1;
+      let inCharClass = false;
+      while (i < lineText.length) {
+        const rch = lineText[i];
+        out += rch;
+        i += 1;
+        if (rch === "\\" && i < lineText.length) {
+          out += lineText[i];
+          i += 1;
+          continue;
+        }
+        if (inCharClass) {
+          if (rch === "]") inCharClass = false;
+        } else if (rch === "[") {
+          inCharClass = true;
+        } else if (rch === "/") {
+          while (i < lineText.length && /[a-zA-Z]/.test(lineText[i])) {
+            out += lineText[i];
+            i += 1;
+          }
+          break;
+        }
+      }
+      state.canStartRegex = false;
+      continue;
+    }
+
+    if (mode && mode.kind === "expr") {
+      if (ch === "{") {
+        mode.braceDepth += 1;
+        state.canStartRegex = true;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "}") {
+        if (mode.braceDepth === 0) {
+          state.templateStack.pop();
+        } else {
+          mode.braceDepth -= 1;
+          state.canStartRegex = true;
+        }
+        out += ch;
+        i += 1;
+        continue;
+      }
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < lineText.length && /[A-Za-z0-9_$]/.test(lineText[end])) {
+        end += 1;
+      }
+      const word = lineText.slice(i, end);
+      out += word;
+      state.canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(word);
+      i = end;
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      out += ch;
+      state.canStartRegex = false;
+      i += 1;
+      continue;
+    }
+
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      out += ch + next;
+      state.canStartRegex = false;
+      i += 2;
+      continue;
+    }
+
+    if (JS_REGEX_PREFIX_PUNCT.has(ch) || ch === "/") {
+      out += ch;
+      state.canStartRegex = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === ")" || ch === "]" || ch === ".") {
+      out += ch;
+      state.canStartRegex = false;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 export function runGuards(repoRoot, options = {}) {
   const { changedOnly = false } = options;
   const files = listTrackedFiles(repoRoot, changedOnly);
@@ -331,6 +605,9 @@ export function runGuards(repoRoot, options = {}) {
     const lines = content.split("\n");
 
     const skipSelf = SELF_GUARD_FILES.has(rel);
+    const isKucodeToolsJs =
+      rel.startsWith("android/app/src/main/assets/kucode-tools/") && rel.endsWith(".js");
+    const jsCommentState = isKucodeToolsJs ? createJsCommentStripState() : null;
 
     lines.forEach((lineText, idx) => {
       const lineNo = idx + 1;
@@ -434,6 +711,42 @@ export function runGuards(repoRoot, options = {}) {
             );
             break;
           }
+        }
+      }
+
+      // Guard 12: ACP path confinement (no fs.existsSync dangling-symlink bypass) & WebView DOM-only XSS safety
+      if (isKucodeToolsJs) {
+        const codeLine = stripJsCommentsForLine(lineText, jsCommentState);
+
+        if (rel === "android/app/src/main/assets/kucode-tools/acp-client.js") {
+          if (/\bfs\.existsSync\s*\(/.test(codeLine)) {
+            addViolation(
+              "no-exists-sync-symlink-bypass",
+              rel,
+              lineNo,
+              "fs.existsSync() is forbidden in acp-client.js (dangling symlink confinement bypass)",
+              "Use fs.lstatSync (catching ENOENT) or fs.statSync instead of fs.existsSync so dangling symlinks cannot bypass path confinement.",
+            );
+          }
+        } else if (/\bfs\.existsSync\s*\(\s*(?:safePath|probe|targetPath|validated)\b/.test(codeLine)) {
+          addViolation(
+            "no-exists-sync-symlink-bypass",
+            rel,
+            lineNo,
+            "fs.existsSync() on workspace-confined path variable is forbidden (dangling symlink bypass)",
+            "Use fs.lstatSync (catching ENOENT) or fs.statSync instead of fs.existsSync so dangling symlinks cannot bypass path confinement.",
+          );
+        }
+
+        const xssMatch = codeLine.match(/(?:\.innerHTML\b|\.outerHTML\b|\.insertAdjacentHTML\s*\(|\bdocument\.write\s*\()/);
+        if (xssMatch) {
+          addViolation(
+            "no-webview-innerhtml",
+            rel,
+            lineNo,
+            `Unsafe HTML sink '${xssMatch[0]}' is forbidden in kucode-tools`,
+            "Use DOM-only createElement + textContent rendering instead of innerHTML/outerHTML/insertAdjacentHTML/document.write.",
+          );
         }
       }
     });

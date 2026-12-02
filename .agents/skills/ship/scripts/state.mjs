@@ -43,6 +43,12 @@ export function loadShipConfig(cwd = process.cwd()) {
   }
 }
 
+export function normalizeBranchSlug(branchName) {
+  const trimmed = String(branchName || "").trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
 export function getBranchSlug(cwd = process.cwd()) {
   try {
     const branch = execSync("git rev-parse --abbrev-ref HEAD", {
@@ -50,15 +56,19 @@ export function getBranchSlug(cwd = process.cwd()) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return branch.replace(/[^a-zA-Z0-9._-]/g, "_") || "detached";
+    return normalizeBranchSlug(branch) || "detached";
   } catch {
     return "local";
   }
 }
 
-export function resolveStatePath(cwd = process.cwd()) {
+export function resolveStatePath(cwd = process.cwd(), branchOverride = "") {
   if (process.env.KUCODE_SHIP_STATE_FILE) {
     return path.resolve(process.env.KUCODE_SHIP_STATE_FILE);
+  }
+  const overrideSlug = normalizeBranchSlug(branchOverride) || normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
+  if (overrideSlug) {
+    return path.join(cwd, ".ship", "runs", `${overrideSlug}.json`);
   }
   return path.join(cwd, ".ship", "runs", `${getBranchSlug(cwd)}.json`);
 }
@@ -413,11 +423,35 @@ function parseFlag(args, name) {
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [cmd, ...rest] = process.argv.slice(2);
-  const statePath = resolveStatePath();
+function extractBranchOption(rawArgs) {
+  let branchOverride = "";
+  const cleaned = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    if (arg === "--branch") {
+      if (i + 1 >= rawArgs.length || rawArgs[i + 1].startsWith("--") || !rawArgs[i + 1].trim()) {
+        throw new Error("Missing value for --branch.");
+      }
+      branchOverride = rawArgs[++i].trim();
+    } else if (arg.startsWith("--branch=")) {
+      const val = arg.slice("--branch=".length).trim();
+      if (!val) {
+        throw new Error("Missing value for --branch.");
+      }
+      branchOverride = val;
+    } else {
+      cleaned.push(arg);
+    }
+  }
+  return { branchOverride, args: cleaned };
+}
 
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
+    const { branchOverride, args: cliArgs } = extractBranchOption(process.argv.slice(2));
+    const [cmd, ...rest] = cliArgs;
+    const statePath = resolveStatePath(process.cwd(), branchOverride);
+
     switch (cmd) {
       case "status": {
         const state = loadState(statePath);

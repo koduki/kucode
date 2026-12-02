@@ -10,7 +10,8 @@
       "oracleFiles": [
         "tests/oracle/harness-hardening-v2.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/harness-hardening-v2.oracle.test.cjs ([AC-1]) + tests/agentic-harness.test.cjs + node scripts/guards/run-all-guards.mjs (185 files).",
+      "passed": true
     },
     {
       "id": "AC-2",
@@ -20,7 +21,8 @@
       "oracleFiles": [
         "tests/oracle/harness-hardening-v2.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/harness-hardening-v2.oracle.test.cjs ([AC-2]) + tests/agentic-harness.test.cjs.",
+      "passed": true
     },
     {
       "id": "AC-3",
@@ -30,7 +32,8 @@
       "oracleFiles": [
         "tests/oracle/harness-hardening-v2.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/harness-hardening-v2.oracle.test.cjs ([AC-3]).",
+      "passed": true
     },
     {
       "id": "AC-4",
@@ -41,7 +44,8 @@
         "tests/oracle/harness-hardening-v2.oracle.test.cjs",
         "tests/oracle/ship-harness-hardening.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/harness-hardening-v2.oracle.test.cjs ([AC-4]) + tests/oracle/ship-harness-hardening.oracle.test.cjs.",
+      "passed": true
     },
     {
       "id": "AC-5",
@@ -51,7 +55,8 @@
       "oracleFiles": [
         "tests/oracle/harness-hardening-v2.oracle.test.cjs"
       ],
-      "passed": false
+      "evidence": "PASS in tests/oracle/harness-hardening-v2.oracle.test.cjs ([AC-5]) + all 5 Node oracle suites.",
+      "passed": true
     }
   ]
 }
