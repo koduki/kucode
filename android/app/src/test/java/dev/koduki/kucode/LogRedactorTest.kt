@@ -79,4 +79,41 @@ class LogRedactorTest {
         assertTrue(sanitized.contains("https://alice:[REDACTED]@github.com/org/repo.git"))
         assertTrue(sanitized.contains("\"normal\": \"hello\""))
     }
+
+    @Test
+    fun redactsOAuthPkceParamsAndSanitizesExternalBrowserUrls() {
+        val raw = "https://accounts.google.com/o/oauth2/auth" +
+            "?state=ok&code_challenge=ch_123&code_verifier=ver_456&nonce=n_789" +
+            "&login_hint=user%40example.com&session_state=sess_1&device_code=dev_2" +
+            "&user_code=uc_3&oauth_token=ot_4&oauth_verifier=ov_5"
+        val redacted = LogRedactor.redact(raw)
+        for (secret in listOf("ch_123", "ver_456", "n_789", "user%40example.com", "sess_1", "dev_2", "uc_3", "ot_4", "ov_5")) {
+            assertFalse("Expected $secret to be redacted", redacted.contains(secret))
+        }
+        assertTrue("Generic redact must preserve state=ok", redacted.contains("state=ok"))
+
+        org.junit.Assert.assertEquals(
+            "https://accounts.google.com/o/oauth2/auth?[REDACTED]",
+            LogRedactor.redactExternalBrowserUrl(
+                "https://accounts.google.com/o/oauth2/auth?client_id=cid&code_challenge=abc&state=xyz#frag",
+            ),
+        )
+        org.junit.Assert.assertEquals(
+            "https://github.com/login/device",
+            LogRedactor.redactExternalBrowserUrl("https://github.com/login/device"),
+        )
+        org.junit.Assert.assertEquals(
+            "https://example.com:8443/auth?[REDACTED]",
+            LogRedactor.redactExternalBrowserUrl("https://example.com:8443/auth?state=secret"),
+        )
+        org.junit.Assert.assertEquals(
+            "https://alice:[REDACTED]@github.com/login/device",
+            LogRedactor.redactExternalBrowserUrl("https://alice:pw123@github.com/login/device"),
+        )
+        org.junit.Assert.assertEquals(
+            "not a valid url?[REDACTED]",
+            LogRedactor.redactExternalBrowserUrl("not a valid url?state=secret&token=abc"),
+        )
+        org.junit.Assert.assertEquals("", LogRedactor.redactExternalBrowserUrl("   "))
+    }
 }

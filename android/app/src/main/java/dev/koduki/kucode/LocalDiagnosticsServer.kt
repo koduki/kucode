@@ -402,8 +402,8 @@ class LocalDiagnosticsServer(
                         } else {
                             val launched = onOpenExternalUrl(targetUrl)
                             val code = if (launched) 200 else 500
+                            audit(code, LogRedactor.redactExternalBrowserUrl(targetUrl))
                             respond(code, if (launched) "ok" else "failed to launch external browser")
-                            audit(code, LogRedactor.redact(targetUrl))
                         }
                     }
 

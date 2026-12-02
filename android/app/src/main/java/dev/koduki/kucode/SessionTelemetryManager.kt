@@ -279,7 +279,7 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
         launched: Boolean,
         detail: String = "",
     ) {
-        val safeUri = LogRedactor.redact(rawUri)
+        val safeUri = LogRedactor.redactExternalBrowserUrl(rawUri)
         val suffix = if (detail.isNotBlank()) " ($detail)" else ""
         enqueueWrite {
             if (launched) {

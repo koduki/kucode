@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "feature": "diagnostics-csp-redactor-triage",
+  "specPath": "docs/specs/diagnostics-csp-redactor-triage/spec.md",
+  "deployTarget": "merge-only",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "title": "AcpChatViewProvider.buildWebviewHtml keeps strict nonce-based CSP (no unsafe-inline/unsafe-hashes), emits zero inline style attributes in HTML markup, defines CSS rules for #setupDesc/#permTitle/#stopBtn, and toggles #stopBtn visibility via class/explicit display without reverting to display:none",
+      "verificationType": "oracle-node-e2e",
+      "oracleFile": "tests/oracle/diagnostics-csp-redactor-triage.oracle.test.cjs",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-2",
+      "title": "acp-webview.js error redaction masks OAuth/PKCE query parameters (code_challenge, code_verifier, nonce, login_hint, session_state, device_code, user_code, oauth_token, oauth_verifier) before reporting acp.turn error spans",
+      "verificationType": "oracle-node-e2e",
+      "oracleFile": "tests/oracle/diagnostics-csp-redactor-triage.oracle.test.cjs",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-3",
+      "title": "LogRedactor.redact masks new OAuth/PKCE query parameters while preserving benign state=ok, and LogRedactor.redactExternalBrowserUrl strips all query/fragment parameters to origin+path?[REDACTED] while preserving queryless URLs and ports",
+      "verificationType": "oracle-kotlin-jvm",
+      "oracleFile": "android/app/src/test/java/dev/koduki/kucode/oracle/DiagnosticsTriageOracleTest.kt",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-4",
+      "title": "LocalDiagnosticsServer POST /open-url passes the full unredacted OAuth URL to onOpenExternalUrl while recording only the query-stripped redacted URL in host.api audit logs",
+      "verificationType": "oracle-kotlin-jvm",
+      "oracleFile": "android/app/src/test/java/dev/koduki/kucode/oracle/DiagnosticsTriageOracleTest.kt",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-5",
+      "title": "SessionLogStore classifies the 4 confirmed harmless WebView/OpenVSCode Web patterns as benign (downgrading to INFO and excluding from alerts) while keeping unhandledrejection, Canceled file read errors, and CSP violations as alerts",
+      "verificationType": "oracle-kotlin-jvm",
+      "oracleFile": "android/app/src/test/java/dev/koduki/kucode/oracle/DiagnosticsTriageOracleTest.kt",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-6",
+      "title": "Physical XREAL AURA device confirms zero ACP WebView CSP errors, query-stripped /open-url logs, and clean Flight Recorder alert triage",
+      "verificationType": "physical-device-aura",
+      "oracleFile": null,
+      "status": "NOT RUN",
+      "passed": false
+    }
+  ]
+}

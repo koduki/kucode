@@ -71,7 +71,7 @@ function redactErrorMessage(raw) {
   }
   out = out.replace(/-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}[\s\S]*?-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}/g, '[REDACTED_PRIVATE_KEY]');
   out = out.replace(/\b(https?|wss?|ftp|ssh|git):\/\/([^:@\s"'/]+):([^@\s"'/]+)@/gi, '$1://$2:[REDACTED]@');
-  out = out.replace(/([?&#])(tkn|token|access_token|refresh_token|id_token|client_secret|code|api_key|apikey|key|secret|password|passwd|x-amz-signature|x-amz-security-token)=([^&#\s"']+)/gi, '$1$2=[REDACTED]');
+  out = out.replace(/([?&#])(tkn|token|access_token|refresh_token|id_token|client_secret|code|api_key|apikey|key|secret|password|passwd|x-amz-signature|x-amz-security-token|code_challenge|code_verifier|nonce|login_hint|session_state|device_code|user_code|oauth_token|oauth_verifier)=([^&#\s"']+)/gi, '$1$2=[REDACTED]');
   out = out.replace(/(vscode-tkn)=([^;\s"']+)/gi, '$1=[REDACTED]');
   out = out.replace(/((?:X-KuCode-Token|X-API-Key|X-Goog-Api-Key|Anthropic-Api-Key|Proxy-Authorization)\s*:\s*)([^\r\n]+)/gim, '$1[REDACTED]');
   out = out.replace(/(Authorization\s*:\s*(?:(?:Bearer|Basic|Token|Digest|AWS4-HMAC-SHA256)\s+)?)([^\r\n"']+)/gim, '$1[REDACTED]');
@@ -765,6 +765,10 @@ class AcpChatViewProvider {
   .composer textarea:focus { outline: none; border-color: var(--accent); }
   .composer-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
   .composer-left, .composer-right { display: flex; gap: 6px; align-items: center; }
+  #setupDesc { font-size: 12px; color: var(--muted); white-space: pre-wrap; }
+  #permTitle { color: var(--warn); font-weight: 600; }
+  #stopBtn { display: none; }
+  #stopBtn.visible { display: inline-block; }
 </style>
 </head>
 <body>
@@ -785,7 +789,7 @@ class AcpChatViewProvider {
   </div>
   <div id="setupBanner" class="banner">
     <div id="setupTitle"></div>
-    <div id="setupDesc" style="font-size:12px;color:#9ca3af;white-space:pre-wrap;"></div>
+    <div id="setupDesc"></div>
     <div class="banner-actions">
       <button id="installBtn" class="primary">ターミナルで自動導入 &amp; ログイン</button>
       <button id="loginBtn">ターミナルでログイン</button>
@@ -794,7 +798,7 @@ class AcpChatViewProvider {
   </div>
   <div id="messages" class="messages"></div>
   <div id="permBar" class="perm-bar">
-    <div id="permTitle" style="color:#fbbf24;font-weight:600;"></div>
+    <div id="permTitle"></div>
     <div id="permInput" class="perm-input"></div>
     <div id="permActions" class="perm-actions"></div>
   </div>
@@ -807,7 +811,7 @@ class AcpChatViewProvider {
         <button id="attachBtn" title="アクティブエディタの選択範囲を添付 (Ctrl+Shift+I)">+ 選択範囲</button>
       </div>
       <div class="composer-right">
-        <button id="stopBtn" class="danger" style="display:none;">停止</button>
+        <button id="stopBtn" class="danger">停止</button>
         <button id="sendBtn" class="primary">送信</button>
       </div>
     </div>
@@ -1166,7 +1170,7 @@ class AcpChatViewProvider {
   function setPromptingUi(active) {
     isPrompting = active;
     sendBtn.disabled = active;
-    stopBtn.style.display = active ? '' : 'none';
+    stopBtn.classList.toggle('visible', Boolean(active));
   }
 
   function doSend() {

@@ -2081,6 +2081,10 @@ class SessionLogStore(
             return byId.values.sortedBy { it.startMs }
         }
 
+        private val UNRECOGNIZED_FEATURE_REGEX = Regex(
+            "(?i)Unrecognized feature:\\s*'(?:usb|serial|hid|local-network-access)'",
+        )
+
         internal fun classifyBenignReason(message: String): String? = when {
             message.contains("Unable to retrieve mac address", ignoreCase = true) ->
                 "benign: Android SELinux blocks MAC address read for untrusted_app"
@@ -2101,6 +2105,20 @@ class SessionLogStore(
             message.contains("[DEP0040]", ignoreCase = true) ||
                 (message.contains("punycode", ignoreCase = true) && message.contains("deprecated", ignoreCase = true)) ->
                 "benign: Node.js DEP0040 punycode deprecation notice"
+            message.contains("Long running operations during shutdown are unsupported in the web", ignoreCase = true) ->
+                "benign: OpenVSCode Web shutdown lifecycle notice"
+            UNRECOGNIZED_FEATURE_REGEX.containsMatchIn(message) ->
+                "benign: Chromium WebView unsupported Permissions-Policy feature"
+            message.contains(
+                "An iframe which has both allow-scripts and allow-same-origin for its sandbox attribute can escape its sandboxing",
+                ignoreCase = true,
+            ) || message.contains(
+                "The web worker extension host is started in a same-origin iframe",
+                ignoreCase = true,
+            ) ->
+                "benign: OpenVSCode Web same-origin extension host iframe sandbox notice"
+            message.contains("toggleFullScreen(): requestFullscreen failed", ignoreCase = true) ->
+                "benign: WebView requestFullscreen unsupported in XR panel mode"
             else -> null
         }
 
