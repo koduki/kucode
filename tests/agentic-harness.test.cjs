@@ -893,4 +893,181 @@ test('follow-up edge cases: state.mjs resumeRun oracleStatus gate, check-staged-
   assert.equal(compressCiLog(logWithOkAlignmentAndSha).category, 'gradle_test');
 });
 
+test('wait-pr-gates conflict fail-fast and state.mjs post-merge fallback + global --state/--branch CLI flags', async () => {
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const execFileAsync = promisify(execFile);
 
+  const { evaluateGateVerdict, pollPr } = await import('../.agents/skills/ship/scripts/wait-pr-gates.mjs');
+  const stateMod = await import('../.agents/skills/ship/scripts/state.mjs');
+
+  // 1) evaluateGateVerdict mergeConflict precedence
+  assert.deepEqual(
+    evaluateGateVerdict({ ciPassed: false, codex: { blockingCount: 2, quotaLimited: true }, timedOut: true, mergeConflict: true }),
+    { readyToAutoMerge: false, exitCode: 2, nextAction: 'resolve_conflicts', escalateReason: null },
+  );
+
+  // 2) pollPr fails fast on DIRTY without sleeping or posting @codex review
+  let sleepCount = 0;
+  let commentCount = 0;
+  let requestedJsonFields = '';
+  const sha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const dirtyReport = await pollPr(43, {
+    repo: 'koduki/kucode',
+    autoMentionAfterSec: 0,
+    pollSeconds: 15,
+    nowFn: () => Date.parse('2026-12-01T00:00:00.000Z'),
+    sleepFn: async () => {
+      sleepCount += 1;
+    },
+    logFn: () => {},
+    ghRunner: (args) => {
+      if (args[0] === 'pr' && args[1] === 'comment') {
+        commentCount += 1;
+        return '';
+      }
+      if (args[0] === 'pr' && args[1] === 'view' && args.includes('commits,headRefOid,url')) {
+        return JSON.stringify({
+          url: 'https://github.com/koduki/kucode/pull/43',
+          headRefOid: sha,
+          commits: [{ oid: sha, committedDate: '2026-11-30T23:59:00.000Z' }],
+        });
+      }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        requestedJsonFields = args[args.indexOf('--json') + 1] || '';
+        return JSON.stringify({
+          url: 'https://github.com/koduki/kucode/pull/43',
+          headRefOid: sha,
+          mergeable: 'UNKNOWN',
+          mergeStateStatus: 'DIRTY',
+          statusCheckRollup: [],
+          reviews: [],
+          comments: [],
+        });
+      }
+      return '[]';
+    },
+  });
+  assert.match(requestedJsonFields, /\bmergeable\b/);
+  assert.match(requestedJsonFields, /\bmergeStateStatus\b/);
+  assert.equal(sleepCount, 0);
+  assert.equal(commentCount, 0);
+  assert.equal(dirtyReport.mergeConflict, true);
+  assert.equal(dirtyReport.mergeable, 'UNKNOWN');
+  assert.equal(dirtyReport.mergeStateStatus, 'DIRTY');
+  assert.equal(dirtyReport.readyToAutoMerge, false);
+  assert.equal(dirtyReport.exitCode, 2);
+  assert.equal(dirtyReport.nextAction, 'resolve_conflicts');
+  assert.equal(dirtyReport.escalateReason, null);
+
+  // 3) state.mjs sanitizeBranchSlug, resolveStatePath, post-merge fallback, and CLI flags
+  assert.equal(stateMod.sanitizeBranchSlug('feat/foo-bar'), 'feat_foo-bar');
+  assert.equal(stateMod.sanitizeBranchSlug('   '), 'detached');
+
+  const tmpRepo = makeTempDir('kucode-postmerge-state-');
+  const stateCli = path.join(REPO_ROOT, '.agents', 'skills', 'ship', 'scripts', 'state.mjs');
+  const runCli = async (args) => {
+    const env = { ...process.env };
+    delete env.KUCODE_SHIP_STATE_FILE;
+    try {
+      const { stdout, stderr } = await execFileAsync(process.execPath, [stateCli, ...args], { cwd: tmpRepo, env });
+      return { ok: true, code: 0, stdout, stderr };
+    } catch (err) {
+      return { ok: false, code: err.code ?? 1, stdout: err.stdout || '', stderr: err.stderr || '' };
+    }
+  };
+
+  try {
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: tmpRepo });
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo });
+    fs.writeFileSync(path.join(tmpRepo, 'README.md'), 'test\n', 'utf8');
+    await execFileAsync('git', ['add', 'README.md'], { cwd: tmpRepo });
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: tmpRepo });
+
+    const featAPath = path.join(tmpRepo, '.ship', 'runs', 'feat_a.json');
+    stateMod.initRun(featAPath, 'Feature A', { cwd: tmpRepo });
+    stateMod.transitionState(featAPath, 'S2_CONTRACT_LOCK');
+    stateMod.approveContract(featAPath, { specPath: 'docs/specs/a/spec.md' });
+    stateMod.lockOracle(featAPath, { files: ['tests/oracle/a.oracle.test.cjs'], preImplRedVerified: true });
+    stateMod.transitionState(featAPath, 'S5_PR_CI_HEAL_LOOP', { oraclePassed: true, prNumber: 10 });
+    stateMod.transitionState(featAPath, 'S6_AUTO_MERGE_AND_DEPLOY', { ciPassed: true, codexPassed: true });
+
+    // Auto-resolve unique S6 run on main via CLI status and transition through S7 -> S8 -> DONE
+    const st = await runCli(['status']);
+    assert.equal(st.ok, true, st.stderr);
+    const stJson = JSON.parse(st.stdout);
+    assert.equal(stJson.active, true);
+    assert.equal(stJson.statePath, featAPath);
+    assert.equal(stJson.state.goal, 'Feature A');
+    assert.equal(stJson.state.currentState, 'S6_AUTO_MERGE_AND_DEPLOY');
+
+    const tr7 = await runCli(['transition', 'S7_POST_DEPLOY_VERIFY']);
+    assert.equal(tr7.ok, true, tr7.stderr);
+    assert.equal(JSON.parse(tr7.stdout).currentState, 'S7_POST_DEPLOY_VERIFY');
+
+    // Second active post-merge run causes ambiguity error without mutating files
+    const featBPath = path.join(tmpRepo, '.ship', 'runs', 'feat_b.json');
+    stateMod.initRun(featBPath, 'Feature B', { cwd: tmpRepo });
+    stateMod.transitionState(featBPath, 'S2_CONTRACT_LOCK');
+    stateMod.approveContract(featBPath, { specPath: 'docs/specs/b/spec.md' });
+    stateMod.lockOracle(featBPath, { files: ['tests/oracle/b.oracle.test.cjs'], preImplRedVerified: true });
+    stateMod.transitionState(featBPath, 'S5_PR_CI_HEAL_LOOP', { oraclePassed: true, prNumber: 11 });
+    stateMod.transitionState(featBPath, 'S6_AUTO_MERGE_AND_DEPLOY', { ciPassed: true, codexPassed: true });
+
+    const ambig = await runCli(['status']);
+    assert.equal(ambig.ok, false);
+    const ambigErr = JSON.parse(ambig.stderr);
+    assert.match(ambigErr.error, /Ambiguous/i);
+    assert.match(ambigErr.error, /--state/);
+    assert.match(ambigErr.error, /--branch/);
+
+    // Explicit --branch and --state disambiguate cleanly
+    const byBranch = await runCli(['status', '--branch', 'feat/b']);
+    assert.equal(byBranch.ok, true, byBranch.stderr);
+    assert.equal(JSON.parse(byBranch.stdout).state.goal, 'Feature B');
+
+    const byStateEq = await runCli(['transition', 'S8_HARNESS_LEARN', `--state=${featAPath}`]);
+    assert.equal(byStateEq.ok, true, byStateEq.stderr);
+    assert.equal(JSON.parse(byStateEq.stdout).currentState, 'S8_HARNESS_LEARN');
+
+    // Missing value for --state or --branch returns JSON error
+    const missingVal = await runCli(['status', '--branch']);
+    assert.equal(missingVal.ok, false);
+    assert.match(JSON.parse(missingVal.stderr).error, /Missing value for --branch/);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('Guard 12 catches inline style after an HTML comment containing an unclosed <script> tag', async () => {
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-guard12-comment-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'LICENSES'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'LICENSE'), 'MIT\n');
+    fs.writeFileSync(path.join(tmp, 'THIRD_PARTY_NOTICES.md'), 'Notices\n');
+    fs.writeFileSync(path.join(tmp, 'LICENSES/MIT-OpenVSCode.txt'), 'MIT\n');
+    const assetDir = path.join(tmp, 'android/app/src/main/assets/kucode-tools');
+    fs.mkdirSync(assetDir, { recursive: true });
+    const fixture = [
+      '<!DOCTYPE html>',
+      '<html><head>',
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src https://example.com \'nonce-abc\'; script-src \'nonce-abc\';">',
+      '</head><body>',
+      '<!-- <script> disabled -->',
+      '<div id="leaked" style="display:none;"></div>',
+      '<script nonce="abc">document.getElementById("leaked").style.display = "block";</script>',
+      '</body></html>',
+    ].join('\n');
+    fs.writeFileSync(path.join(assetDir, 'view.html'), fixture);
+
+    const report = runGuards(tmp, { changedOnly: false });
+    const hits = report.violations.filter((v) => v.ruleId === 'webview-csp-no-inline-style');
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].file, 'android/app/src/main/assets/kucode-tools/view.html');
+    assert.equal(hits[0].line, 6);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

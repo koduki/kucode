@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "feature": "harness-csp-guard-and-gate-fixes",
+  "specPath": "docs/specs/harness-csp-guard-and-gate-fixes/spec.md",
+  "deployTarget": "merge-only",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "title": "Guard 12 (webview-csp-no-inline-style) in scripts/guards/run-all-guards.mjs detects inline HTML style attributes (including multi-line tags) in strict nonce-CSP assets under android/app/src/main/assets/ with exact line numbers, avoids false positives on <script> CSSOM, <style nonce>, data-style, boot.html, and unsafe-inline, and passes on the live repo",
+      "verificationType": "oracle-node-e2e",
+      "oracleFile": "tests/oracle/harness-csp-guard-and-gate-fixes.oracle.test.cjs",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-2",
+      "title": "wait-pr-gates.mjs evaluateGateVerdict and pollPr fail fast with nextAction='resolve_conflicts', exitCode=2, and mergeConflict=true on CONFLICTING/DIRTY PRs without sleeping or posting @codex review, while ignoring transient UNKNOWN mergeability and preserving existing verdicts",
+      "verificationType": "oracle-node-e2e",
+      "oracleFile": "tests/oracle/harness-csp-guard-and-gate-fixes.oracle.test.cjs",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-3",
+      "title": "state.mjs supports global --state and --branch flags across CLI commands and auto-resolves a unique active S6/S7/S8 post-merge run on defaultBranch (erroring clearly on multiple ambiguous runs and never falling back on init)",
+      "verificationType": "oracle-node-e2e",
+      "oracleFile": "tests/oracle/harness-csp-guard-and-gate-fixes.oracle.test.cjs",
+      "status": "PASS",
+      "passed": true
+    },
+    {
+      "id": "AC-4",
+      "title": ".agents/skills/ship/SKILL.md documents resolve_conflicts handling in S5 and post-merge state lookup (--state/--branch) in S6-S8",
+      "verificationType": "oracle-node-e2e",
+      "oracleFile": "tests/oracle/harness-csp-guard-and-gate-fixes.oracle.test.cjs",
+      "status": "PASS",
+      "passed": true
+    }
+  ]
+}

@@ -153,11 +153,14 @@ Execution sequence:
 1. Commit changes cleanly — `.githooks/pre-commit` enforces the secondary boundary lock via `node .agents/skills/ship/scripts/check-staged-boundaries.mjs` (blocking secrets, unapproved protected edits, and locked oracle/contract `M`/`D`/`R` tampering even where `PreToolUse` hooks do not fire) before `node scripts/guards/run-all-guards.mjs --changed-only`. Push branch to `origin`, and open/update PR via `gh pr create` with: Spec map, Clean-Room Oracle test list (`S3a`), Changed files, Verification results, and explicit hardware `NOT RUN` note.
 2. Record PR number via `state.mjs transition S5_PR_CI_HEAL_LOOP --pr <num>`.
 3. Launch `node .agents/skills/ship/scripts/wait-pr-gates.mjs <pr-number>` (use background execution on Remote Agents so waiting consumes zero turns/tokens until completion).
-   - Waits for all GitHub Actions checks (including locked oracle suites) AND ChatGPT Codex Connector PR review (deduplicating `@codex review` via fresh PR comments, nudging once after 90s if silent, waiting up to **10 minutes** plus up to `+300s` `runningGraceSeconds` capped at `900s` `maxTotalTimeoutSeconds` while Codex is actively running).
+   - Waits for all GitHub Actions checks (including locked oracle suites) AND ChatGPT Codex Connector PR review (deduplicating `@codex review` via fresh PR comments, nudging once after 90s if silent, failing fast with `resolve_conflicts` on `CONFLICTING`/`DIRTY` PRs, and waiting up to **10 minutes** plus up to `+300s` `runningGraceSeconds` capped at `900s` `maxTotalTimeoutSeconds` while Codex is actively running).
 4. **Micro-Fix Policy (`ciSelfHeal.microFixMaxLines: 50`)**:
    - When a CI failure or Codex P0/P1 finding is strictly a single-file, `< 50`-line targeted fix already pinpointed by the orchestrator, the orchestrator may patch that single file directly instead of spawning a new implementer subagent, then verify serially via `ship-verifier` (`Model: "flash"`).
    - Micro-fixes MUST NEVER touch locked oracle test files, locked contracts, or unapproved protected files. Larger or multi-file fixes must be routed to `ship-implementer`.
 5. Act strictly on the structured JSON verdict:
+   - **`nextAction === "resolve_conflicts"`** (`mergeConflict === true`, `exitCode: 2`):
+     - `wait-pr-gates.mjs` exits immediately on `CONFLICTING`/`DIRTY` PRs without sleeping or posting `@codex review`.
+     - Fetch and merge `origin/<defaultBranch>` into the PR branch (`git fetch origin && git merge origin/<defaultBranch>`), resolve conflicts cleanly without touching locked contracts, locked oracle tests, or unapproved protected files, verify serially via `ship-verifier`, commit, push, and re-run `wait-pr-gates.mjs`.
    - **`nextAction === "heal_ci"`**:
      - Call `state.mjs record-retry ci`. If exceeded (>2) -> `state.mjs escalate` and stop.
      - Read ONLY `failureReports[].triage` (LogSage compressed JSON). Fix production code (via `ship-implementer` or Micro-Fix Policy if single-file `< 50` lines) without modifying locked contracts/oracles/guards or weakening tests, verify serially via `ship-verifier`, commit, push, and re-run `wait-pr-gates.mjs`.
@@ -174,21 +177,22 @@ Execution sequence:
 
 ### `S6_AUTO_MERGE_AND_DEPLOY` — Autonomous Merge & Contract-Approved Delivery
 1. Merge the green, oracle-verified, Codex-verified PR: `gh pr merge <pr-number> --squash --delete-branch`.
+   - **Post-Merge State Resolution on `main`**: After `--delete-branch` switches local `HEAD` back to `main` (`<defaultBranch>`), `state.mjs` (`status`, `transition`, `record-finding`, `escalate`, `resume`) automatically resolves the unique active post-merge run (`S6`/`S7`/`S8`) under `.ship/runs/*.json`. If multiple post-merge runs exist concurrently, `state.mjs` fails fast with an ambiguity error; pass `--state <path>` or `--branch <name>` to disambiguate.
 2. Verify `main` branch `CI / CD` workflow run starts cleanly via `gh run list --branch main --limit 3`.
 3. If and ONLY if the S2-approved contract specified `deployTarget === "release-tag"`:
    - Confirm version bump is merged on `main`, create and push annotated tag `v<version>`, and wait for the `Publish GitHub Release` job to publish APK/AAB/notices.
-4. Transition to `S7_POST_DEPLOY_VERIFY`.
+4. Transition to `S7_POST_DEPLOY_VERIFY` (`node .agents/skills/ship/scripts/state.mjs transition S7_POST_DEPLOY_VERIFY`, passing `--state <path>` or `--branch <name>` if multiple post-merge runs exist).
 
 ---
 
 ### `S7_POST_DEPLOY_VERIFY` — Post-Merge / Release Artifact Verification
 1. Poll the `main` (or `v*` tag) `CI / CD` workflow completion via `gh run view` and confirm APK artifacts / GitHub Release assets published cleanly.
 2. If the post-merge/release build fails, open a high-priority GitHub Issue with compressed LogSage triage and escalate to the human.
-3. Transition to `S8_HARNESS_LEARN`.
+3. Transition to `S8_HARNESS_LEARN` (`node .agents/skills/ship/scripts/state.mjs transition S8_HARNESS_LEARN`; auto-resolves the active post-merge run on `main`, or pass `--state <path>` / `--branch <name>` if multiple runs exist).
 
 ---
 
 ### `S8_HARNESS_LEARN` — "2 Strikes -> Guard" & Final Report
-1. Review `findingsHistory` via `state.mjs`. For any defect pattern occurring **2+ times**, propose adding a deterministic guard in `scripts/guards/run-all-guards.mjs` or a rule in `.agents/rules/` / `AGENTS.md`.
-2. Transition to `DONE`: `node .agents/skills/ship/scripts/state.mjs transition DONE`.
+1. Review `findingsHistory` via `state.mjs` (auto-resolves the active post-merge run on `main`, or pass `--state <path>` / `--branch <name>`). For any defect pattern occurring **2+ times**, propose adding a deterministic guard in `scripts/guards/run-all-guards.mjs` or a rule in `.agents/rules/` / `AGENTS.md`.
+2. Transition to `DONE`: `node .agents/skills/ship/scripts/state.mjs transition DONE` (or pass `--state <path>` / `--branch <name>` to disambiguate).
 3. Output a concise delivery report (PR URL, merge commit / Release URL, Clean-Room Oracle evidence, Acceptance checklist status, APK artifact link, and any 2-strikes guard proposals).
