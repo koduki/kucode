@@ -1,0 +1,57 @@
+{
+  "slug": "harness-hardening-v2",
+  "deployTarget": "merge-only",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "category": "guard-12-symlink-and-xss",
+      "description": "scripts/guards/run-all-guards.mjs enforces Guard 12a (no-exists-sync-symlink-bypass in acp-client.js and on confined paths in kucode-tools/*.js) and Guard 12b (no-webview-innerhtml across kucode-tools/*.js); live repository passes runGuards with zero violations including acp-webview.js using lstatSync directly.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-hardening-v2.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-2",
+      "category": "state-branch-override",
+      "description": ".agents/skills/ship/scripts/state.mjs exports normalizeBranchSlug and resolves state paths via --branch <name> CLI flag and KUCODE_SHIP_BRANCH env var across all subcommands (status, transition, etc.) while preserving KUCODE_SHIP_STATE_FILE precedence.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-hardening-v2.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-3",
+      "category": "ci-release-rerun-clobber",
+      "description": ".github/workflows/ci.yml uses --clobber for *.apk and *.aab uploads on v* tag reruns in Publish GitHub Release on v* tag while strictly preserving byte-identical cmp (never-clobber) for notices and Publish pinned runtime assets (never clobber).",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-hardening-v2.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-4",
+      "category": "subagent-checklist-hardening",
+      "description": ".agents/agents/ship-implementer.md and .agents/agents/ship-reviewer.md remain Guard-11 compliant and explicitly include the v0.10.2 2-strikes checklists (lstatSync symlink safety, dynamic dummy secret fixtures, in-flight lock preservation, intervening-edit undo guard, allow_once-only auto approval).",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-hardening-v2.oracle.test.cjs",
+        "tests/oracle/ship-harness-hardening.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-5",
+      "category": "v0102-device-acceptance-record",
+      "description": "docs/specs/acp-copilot-ux/acceptance.json records AC-8 as passed: true after user real-device verification, while preserving 0.10.2 version parity and all existing oracle suites.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-hardening-v2.oracle.test.cjs"
+      ],
+      "passed": false
+    }
+  ]
+}
