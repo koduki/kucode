@@ -1,15 +1,14 @@
 #!/usr/bin/env node
 /**
- * Generic Antigravity PreToolUse boundary lock hook.
+ * Generic Antigravity PreToolUse boundary lock hook (karakuri-harness Core).
  * Loads boundary regexes from `.agents/ship.config.json` (with safe fallbacks):
- * - `neverUnlockablePatterns` (.env, .keystore, etc.): ALWAYS denied, never unlockable.
- * - `protectedPatterns` (CI, guards, hooks, locks, licenses): denied by default,
+ * - `neverUnlockablePatterns` (.env, .keystore, etc.): ALWAYS unioned with defaults and denied.
+ * - `protectedPatterns` (CI, guards, hooks, lockfile, agents, licenses): denied by default,
  *   unlockable ONLY for exact paths explicitly approved in S2 (`state.allowedProtectedPaths`).
  * - `contractPatterns` (spec.md, docs/adr, docs/specs/<slug>/spec.md): locked automatically
  *   after `state.contractLocked === true` unless explicitly in `allowedProtectedPaths`.
  * - `oraclePatterns` & `state.oracleTestFiles`: editable ONLY during `S3a_ORACLE_TEST_GEN`
- *   by the clean-room oracle author, then hard-locked once `state.oracleLocked === true`
- *   so coding agents can never weaken or adapt oracle tests to match implementation bugs.
+ *   by the clean-room oracle author, then hard-locked once `state.oracleLocked === true`.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -23,18 +22,16 @@ const DEFAULT_NEVER_UNLOCKABLE = [
 
 const DEFAULT_PROTECTED = [
   /(^|\/)\.github\/workflows\//,
+  /(^|\/)\.githooks\//,
   /(^|\/)scripts\/guards\//,
   /(^|\/)\.agents\/hooks\.json$/,
   /(^|\/)\.agents\/ship\.config\.json$/,
+  /(^|\/)\.agents\/karakuri\.lock\.json$/,
   /(^|\/)\.agents\/agents\//,
-  /(^|\/)runtime-assets\.lock\.json$/,
-  /(^|\/)scripts\/build-proot-android\.sh$/,
-  /(^|\/)scripts\/fetch-runtime-assets\.sh$/,
+  /(^|\/)\.agents\/agent-overlays\//,
+  /(^|\/)\.agents\/skills\/ship\//,
   /(^|\/)(LICENSE|THIRD_PARTY_NOTICES\.md)$/,
   /(^|\/)LICENSES\//,
-  /(^|\/)android\/gradle\/wrapper\/gradle-wrapper\.properties$/,
-  /(^|\/)android\/app\/proguard-rules\.pro$/,
-  /(^|\/)android\/app\/src\/main\/res\/xml\/network_security_config\.xml$/,
 ];
 
 const DEFAULT_CONTRACT = [
@@ -46,13 +43,20 @@ const DEFAULT_CONTRACT = [
 const DEFAULT_ORACLE = [
   /(^|\/)tests\/oracle\//,
   /\.oracle\.test\.cjs$/,
-  /OracleTest\.kt$/,
+  /OracleTest\.(?:java|kt)$/,
   /_oracle\.py$/,
 ];
 
 function compilePatterns(list, fallback) {
   if (!Array.isArray(list) || list.length === 0) return fallback;
-  return list.map((p) => new RegExp(p));
+  return list.map((p) => (p instanceof RegExp ? p : new RegExp(p)));
+}
+
+function unionPatterns(defaults, customList) {
+  const compiledCustom = Array.isArray(customList)
+    ? customList.map((p) => (p instanceof RegExp ? p : new RegExp(p)))
+    : [];
+  return [...defaults, ...compiledCustom];
 }
 
 function matchesPathList(normalizedTarget, pathList = []) {
@@ -75,14 +79,16 @@ export function evaluateBoundaryWrite(targetPath, options = {}) {
     oracleTestFiles = [],
     allowedProtectedPaths = [],
     config = {},
-    overrideEnv = process.env.KUCODE_ALLOW_BOUNDARY_EDIT === "1",
+    overrideEnv = process.env.SHIP_ALLOW_BOUNDARY_EDIT === "1" ||
+      process.env.KUCODE_ALLOW_BOUNDARY_EDIT === "1" ||
+      process.env.YAME_ALLOW_BOUNDARY_EDIT === "1",
   } = options;
 
   if (!normalized) {
     return { decision: "allow" };
   }
 
-  const neverUnlockable = compilePatterns(config?.boundaries?.neverUnlockablePatterns, DEFAULT_NEVER_UNLOCKABLE);
+  const neverUnlockable = unionPatterns(DEFAULT_NEVER_UNLOCKABLE, config?.boundaries?.neverUnlockablePatterns);
   if (neverUnlockable.some((re) => re.test(normalized))) {
     return {
       decision: "deny",
@@ -106,7 +112,6 @@ export function evaluateBoundaryWrite(targetPath, options = {}) {
   const isOracleTarget =
     oraclePatterns.some((re) => re.test(normalized)) || matchesPathList(normalized, oracleTestFiles);
 
-  // During S3a_ORACLE_TEST_GEN, ONLY oracle test files (and fixtures under tests/oracle) may be written — never production code!
   if (currentState === "S3a_ORACLE_TEST_GEN" && !isOracleTarget) {
     return {
       decision: "deny",
@@ -114,7 +119,6 @@ export function evaluateBoundaryWrite(targetPath, options = {}) {
     };
   }
 
-  // Once oracle tests are locked (S3b onward), coding agents cannot alter oracle tests to match implementation bugs!
   if (oracleLocked && isOracleTarget) {
     return {
       decision: "deny",

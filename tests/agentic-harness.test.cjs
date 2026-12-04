@@ -331,17 +331,19 @@ test('guard-boundaries enforces two-way Clean-Room Oracle isolation, S2 allowedP
 
 test('guard-commands blocks hook bypass, force push, secret prints, and Stable KuCode tampering', async () => {
   const { evaluateCommand } = await import('../.agents/skills/ship/scripts/guard-commands.mjs');
+  const { loadShipConfig } = await import('../.agents/skills/ship/scripts/state.mjs');
+  const config = loadShipConfig(REPO_ROOT);
 
-  assert.equal(evaluateCommand('git commit -m "x" --no-verify').decision, 'deny');
-  assert.equal(evaluateCommand('git push --force origin feat/x').decision, 'deny');
-  assert.equal(evaluateCommand('git reset --hard HEAD~1').decision, 'deny');
-  assert.equal(evaluateCommand('adb uninstall dev.koduki.kucode').decision, 'deny');
-  assert.equal(evaluateCommand('kucode android install app.apk dev.koduki.kucode').decision, 'deny');
-  assert.equal(evaluateCommand('gh auth token').decision, 'deny');
+  assert.equal(evaluateCommand('git commit -m "x" --no-verify', { config }).decision, 'deny');
+  assert.equal(evaluateCommand('git push --force origin feat/x', { config }).decision, 'deny');
+  assert.equal(evaluateCommand('git reset --hard HEAD~1', { config }).decision, 'deny');
+  assert.equal(evaluateCommand('adb uninstall dev.koduki.kucode', { config }).decision, 'deny');
+  assert.equal(evaluateCommand('kucode android install app.apk dev.koduki.kucode', { config }).decision, 'deny');
+  assert.equal(evaluateCommand('gh auth token', { config }).decision, 'deny');
 
-  assert.equal(evaluateCommand('adb install -r app-debug.apk').decision, 'allow');
-  assert.equal(evaluateCommand('kucode android install app-debug.apk dev.koduki.kucode.debug').decision, 'allow');
-  assert.equal(evaluateCommand('node --test tests/agentic-harness.test.cjs').decision, 'allow');
+  assert.equal(evaluateCommand('adb install -r app-debug.apk', { config }).decision, 'allow');
+  assert.equal(evaluateCommand('kucode android install app-debug.apk dev.koduki.kucode.debug', { config }).decision, 'allow');
+  assert.equal(evaluateCommand('node --test tests/agentic-harness.test.cjs', { config }).decision, 'allow');
 });
 
 test('/ship state machine enforces S3a oracle-before-impl lock, --oracle-passed, CI+Codex preconditions, retry caps, and Stop hook', async () => {
@@ -1302,6 +1304,66 @@ test('state.mjs supports normalizeBranchSlug, KUCODE_SHIP_BRANCH, and --branch C
     else process.env.KUCODE_SHIP_STATE_FILE = prevStateFile;
     if (prevBranchEnv === undefined) delete process.env.KUCODE_SHIP_BRANCH;
     else process.env.KUCODE_SHIP_BRANCH = prevBranchEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('karakuri.lock.json locks Core and agent-overlays at v0.2.0 and flags tampering via karakuri-core-integrity', async () => {
+  const crypto = require('node:crypto');
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+
+  const lockAbs = path.join(REPO_ROOT, '.agents', 'karakuri.lock.json');
+  assert.equal(fs.existsSync(lockAbs), true, '.agents/karakuri.lock.json must exist');
+  const lockData = JSON.parse(fs.readFileSync(lockAbs, 'utf8'));
+  assert.equal(lockData.harness, 'koduki/karakuri-harness');
+  assert.equal(lockData.version, '0.2.0');
+  assert.equal(lockData.sourceRef, 'v0.2.0');
+
+  for (const agentFile of [
+    '.agents/agents/ship-recon.md',
+    '.agents/agents/oracle-test-author.md',
+    '.agents/agents/ship-architect.md',
+    '.agents/agents/ship-implementer.md',
+    '.agents/agents/ship-reviewer.md',
+    '.agents/agents/ship-verifier.md',
+  ]) {
+    const meta = lockData.files[agentFile];
+    assert.ok(meta, `Missing ${agentFile} in karakuri.lock.json`);
+    assert.ok(meta.overlay && meta.overlaySha256, `${agentFile} must record overlay and overlaySha256`);
+    const actualSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(REPO_ROOT, agentFile))).digest('hex');
+    assert.equal(actualSha, meta.sha256);
+    const actualOverlaySha = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(path.join(REPO_ROOT, meta.overlay)))
+      .digest('hex');
+    assert.equal(actualOverlaySha, meta.overlaySha256);
+  }
+
+  const tmp = makeTempDir('kucode-karakuri-tamper-');
+  try {
+    const copyFile = (rel) => {
+      const src = path.join(REPO_ROOT, rel);
+      const dst = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    };
+
+    copyFile('.agents/karakuri.lock.json');
+    for (const [rel, meta] of Object.entries(lockData.files)) {
+      copyFile(rel);
+      if (meta?.overlay) copyFile(meta.overlay);
+    }
+
+    const cleanRes = runGuards(tmp, { changedOnly: false, skipRepoGuards: true });
+    assert.equal(cleanRes.passed, true, JSON.stringify(cleanRes.violations, null, 2));
+
+    fs.appendFileSync(path.join(tmp, '.agents', 'skills', 'ship', 'scripts', 'state.mjs'), '\n// tampered\n', 'utf8');
+    const tamperedRes = runGuards(tmp, { changedOnly: false, skipRepoGuards: true });
+    assert.equal(tamperedRes.passed, false);
+    assert.ok(
+      tamperedRes.violations.some((v) => v.ruleId === 'karakuri-core-integrity' && v.file.endsWith('state.mjs')),
+    );
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

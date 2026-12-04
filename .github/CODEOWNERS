@@ -1,9 +1,13 @@
 # Protected architectural, supply-chain, legal, and harness boundaries
 /.github/ @koduki
+/.githooks/ @koduki
 /scripts/guards/ @koduki
 /.agents/hooks.json @koduki
 /.agents/ship.config.json @koduki
+/.agents/karakuri.lock.json @koduki
 /.agents/agents/ @koduki
+/.agents/agent-overlays/ @koduki
+/.agents/skills/ship/ @koduki
 /runtime-assets.lock.json @koduki
 /scripts/build-proot-android.sh @koduki
 /scripts/fetch-runtime-assets.sh @koduki

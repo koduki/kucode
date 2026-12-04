@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Antigravity SessionStart hook:
+ * Antigravity SessionStart hook (karakuri-harness Core):
  * - Automatically enables repository-managed `.githooks` on fresh Remote Agent VMs
  *   so pre-commit guards work with zero manual setup.
- * - Surfaces a compact resume hint if an unfinished `/ship` checkpoint exists.
+ * - Surfaces a compact resume hint if an unfinished `/ship` checkpoint exists
+ *   (including post-merge fallback on defaultBranch).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -24,11 +25,15 @@ export function runSessionInit(cwd = process.cwd()) {
     }
   }
 
-  const state = loadState(resolveStatePath(cwd));
-  if (state && state.currentState !== "DONE") {
-    notices.push(
-      `Active /ship run detected on branch checkpoint: state=${state.currentState}, gate=${state.gate}, contractLocked=${state.contractLocked}, pr=${state.prNumber ?? "none"}.`,
-    );
+  try {
+    const state = loadState(resolveStatePath(cwd, { allowPostMergeFallback: true }));
+    if (state && state.currentState !== "DONE") {
+      notices.push(
+        `Active /ship run detected on branch checkpoint: state=${state.currentState}, gate=${state.gate}, contractLocked=${state.contractLocked}, pr=${state.prNumber ?? "none"}.`,
+      );
+    }
+  } catch (err) {
+    notices.push(err.message);
   }
 
   if (notices.length === 0) {

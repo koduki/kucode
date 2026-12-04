@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "harness": "koduki/karakuri-harness",
+  "version": "0.2.0",
+  "sourceRef": "v0.2.0",
+  "files": {
+    ".agents/agents/oracle-test-author.md": {
+      "sha256": "5a126839d498d6ba035c467f8175dd9cadf39ef4967cf30df6f97b647a97c5d8",
+      "mode": "0644",
+      "overlay": ".agents/agent-overlays/oracle-test-author.md",
+      "overlaySha256": "151354c1942c6b4555b66719009f0800fa02a2ffa9c9457dfdf83453c92ff426"
+    },
+    ".agents/agents/ship-architect.md": {
+      "sha256": "5e58e81a82b4730639ae058d4adcbd491d67fdb8f1005de8feb9f2631f1217fb",
+      "mode": "0644",
+      "overlay": ".agents/agent-overlays/ship-architect.md",
+      "overlaySha256": "06bf9d6172604b146d6373a36e86618d9b587b918de345407daf2363b1133937"
+    },
+    ".agents/agents/ship-implementer.md": {
+      "sha256": "be0e6843dfda69fe524f6d95d444063f1673e345702de1123ec813d407c8969b",
+      "mode": "0644",
+      "overlay": ".agents/agent-overlays/ship-implementer.md",
+      "overlaySha256": "1485f6a542f81309b8375e4a35e192daccd8ee4ec7df5ec10ae138798b879e73"
+    },
+    ".agents/agents/ship-recon.md": {
+      "sha256": "2b4beabe8a6bfb570f4c97da7d0554527ef9e2857a03924da975c2f79fd37a2d",
+      "mode": "0644",
+      "overlay": ".agents/agent-overlays/ship-recon.md",
+      "overlaySha256": "933e06e224912e1dffafd9644604d039b2de5529e23eef38afe96dc144da0ec7"
+    },
+    ".agents/agents/ship-reviewer.md": {
+      "sha256": "47e95edfda410c118edb412b723d51507e7890763368e9ba6c13429a72673fcf",
+      "mode": "0644",
+      "overlay": ".agents/agent-overlays/ship-reviewer.md",
+      "overlaySha256": "de269c59c2af46c3da252ef61895e713a4a9543f39c47723b78f12fbee1450a6"
+    },
+    ".agents/agents/ship-verifier.md": {
+      "sha256": "3f398d0e96996adc864ad5057b9dd17112ab717a0c5641ca0f127c8a41fc441c",
+      "mode": "0644",
+      "overlay": ".agents/agent-overlays/ship-verifier.md",
+      "overlaySha256": "a30fc1feef5cc3aef8dcf97a0ec0ddfbfbc3b2abef6335072bc6abbda38a3534"
+    },
+    ".agents/hooks.json": {
+      "sha256": "209856f231d10f0f5c90bbe575fd371b2895e8615b0c3698597b9025c4b7338a",
+      "mode": "0644"
+    },
+    ".agents/skills/ship/SKILL.md": {
+      "sha256": "9ad12cd2e7ff7edafac04ffe92ce256bc021cfdcb93ec5163a66290cf5be4715",
+      "mode": "0644"
+    },
+    ".agents/skills/ship/scripts/check-staged-boundaries.mjs": {
+      "sha256": "73a3bee502f3b5bd7c4b2361e06c93ee3f3a2ef8b63c5855434c5994f15e686b",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/scripts/guard-boundaries.mjs": {
+      "sha256": "3a9dbce055489ab49222ddcce1129b8255b1baa99adaf3dd912d322c5c1a7a09",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/scripts/guard-commands.mjs": {
+      "sha256": "fb2e0ff4f4bafcba5cf0f7b552e05eb2d9e421cf07b80b597154c9fdeccae955",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/scripts/run-codex-review.mjs": {
+      "sha256": "f84ba34432ee4a8eb66d053547c4980cb2981e1250bbb5c02dd573241411c929",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/scripts/session-init.mjs": {
+      "sha256": "5d2c1472b40dad86f44ef0e9e5b26696e36ab840994390de4e0e7ee55060f555",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/scripts/state.mjs": {
+      "sha256": "3fb9e743d750cf4e1be3e395fb71e3ebfb033af8d03c8eeede6aa2690e243b56",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/scripts/stop-driver.mjs": {
+      "sha256": "866fe2c8d62192784091aec04706dc1742a67305ccade8d44a2932d92ea4fcaa",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/scripts/wait-pr-gates.mjs": {
+      "sha256": "68d1a643bde7304de662563486ec804183a54b0761a418c57371d40d1e51ad0c",
+      "mode": "0755"
+    },
+    ".agents/skills/ship/workflows/build_and_verify.py": {
+      "sha256": "d8f486c670a9a5f8707ae3964b27218ce3acd8b7b5fd538632df1bd59cf63144",
+      "mode": "0644"
+    },
+    ".githooks/pre-commit": {
+      "sha256": "bdcae1ba9ff3738731621cb36950a4961b3b93e247de48e53ff3e45cfeb3776f",
+      "mode": "0755"
+    },
+    "scripts/guards/ci-log-compressor.mjs": {
+      "sha256": "5727e247a4b7479bbd472d6c81df90e9771401cf8274ed11725206358de4ff71",
+      "mode": "0755"
+    },
+    "scripts/guards/core-guards.mjs": {
+      "sha256": "66ddb4d92e45e528613bb7327ae446b0fbcfac06919dfe9cc86ab3d853355445",
+      "mode": "0644"
+    },
+    "scripts/guards/run-all-guards.mjs": {
+      "sha256": "9d5340fdfbaa78a565111f378f1ac8f0a376d109d5aa32d8f69defabd90dfdc7",
+      "mode": "0755"
+    },
+    "scripts/guards/run-oracle-tests.mjs": {
+      "sha256": "b41931d4f7b464779c1906127a008bde87e0b8f60da6206e197d7125e51f7e52",
+      "mode": "0755"
+    },
+    "scripts/install-git-hooks.sh": {
+      "sha256": "6ffb81faac3e97d6806338302b4cfb25e015ff36d617a97f27108d0524ab254c",
+      "mode": "0755"
+    }
+  }
+}

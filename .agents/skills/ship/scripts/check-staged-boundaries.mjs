@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Secondary git pre-commit boundary lock guard for /ship.
+ * Secondary git pre-commit boundary lock guard for /ship (karakuri-harness Core).
  * Enforces boundary locks on staged git changes (`git diff --cached --name-status -z`)
  * for surfaces where `.agents/hooks.json` PreToolUse hooks do not fire:
  * - `neverUnlockablePatterns` (.env*, *.keystore, *.jks, *.p12): ALWAYS denied regardless
- *   of status, active /ship state, allowedProtectedPaths, or KUCODE_ALLOW_BOUNDARY_EDIT.
+ *   of status, active /ship state, allowedProtectedPaths, or SHIP_ALLOW_BOUNDARY_EDIT.
  * - `protectedPatterns`: denied for any status during an active /ship run unless matched
- *   in `state.allowedProtectedPaths` (or overridden via KUCODE_ALLOW_BOUNDARY_EDIT=1).
+ *   in `state.allowedProtectedPaths` (or overridden via SHIP_ALLOW_BOUNDARY_EDIT=1).
  * - `oraclePatterns` / `oracleTestFiles`: when `oracleLocked === true`, allows initial `A`
  *   addition on a feature branch and denies `M`, `D`, `T`, `R` (evaluating rename oldPath
  *   as `D` and new path as `A`).
@@ -25,18 +25,16 @@ const DEFAULT_NEVER_UNLOCKABLE = [
 
 const DEFAULT_PROTECTED = [
   /(^|\/)\.github\/workflows\//,
+  /(^|\/)\.githooks\//,
   /(^|\/)scripts\/guards\//,
   /(^|\/)\.agents\/hooks\.json$/,
   /(^|\/)\.agents\/ship\.config\.json$/,
+  /(^|\/)\.agents\/karakuri\.lock\.json$/,
   /(^|\/)\.agents\/agents\//,
-  /(^|\/)runtime-assets\.lock\.json$/,
-  /(^|\/)scripts\/build-proot-android\.sh$/,
-  /(^|\/)scripts\/fetch-runtime-assets\.sh$/,
+  /(^|\/)\.agents\/agent-overlays\//,
+  /(^|\/)\.agents\/skills\/ship\//,
   /(^|\/)(LICENSE|THIRD_PARTY_NOTICES\.md)$/,
   /(^|\/)LICENSES\//,
-  /(^|\/)android\/gradle\/wrapper\/gradle-wrapper\.properties$/,
-  /(^|\/)android\/app\/proguard-rules\.pro$/,
-  /(^|\/)android\/app\/src\/main\/res\/xml\/network_security_config\.xml$/,
 ];
 
 const DEFAULT_CONTRACT = [
@@ -48,13 +46,20 @@ const DEFAULT_CONTRACT = [
 const DEFAULT_ORACLE = [
   /(^|\/)tests\/oracle\//,
   /\.oracle\.test\.cjs$/,
-  /OracleTest\.kt$/,
+  /OracleTest\.(?:java|kt)$/,
   /_oracle\.py$/,
 ];
 
 function compilePatterns(list, fallback) {
   if (!Array.isArray(list) || list.length === 0) return fallback;
   return list.map((p) => (p instanceof RegExp ? p : new RegExp(p)));
+}
+
+function unionPatterns(defaults, customList) {
+  const compiledCustom = Array.isArray(customList)
+    ? customList.map((p) => (p instanceof RegExp ? p : new RegExp(p)))
+    : [];
+  return [...defaults, ...compiledCustom];
 }
 
 function normalizePath(p) {
@@ -208,7 +213,9 @@ export function evaluateStagedEntries(entries = [], options = {}) {
     oracleTestFiles = [],
     allowedProtectedPaths = [],
     config = {},
-    overrideEnv = process.env.KUCODE_ALLOW_BOUNDARY_EDIT === "1",
+    overrideEnv = process.env.SHIP_ALLOW_BOUNDARY_EDIT === "1" ||
+      process.env.KUCODE_ALLOW_BOUNDARY_EDIT === "1" ||
+      process.env.YAME_ALLOW_BOUNDARY_EDIT === "1",
   } = options;
 
   const ctx = {
@@ -219,7 +226,7 @@ export function evaluateStagedEntries(entries = [], options = {}) {
     oracleTestFiles,
     allowedProtectedPaths,
     overrideEnv: Boolean(overrideEnv),
-    neverUnlockable: compilePatterns(config?.boundaries?.neverUnlockablePatterns, DEFAULT_NEVER_UNLOCKABLE),
+    neverUnlockable: unionPatterns(DEFAULT_NEVER_UNLOCKABLE, config?.boundaries?.neverUnlockablePatterns),
     protectedPatterns: compilePatterns(config?.boundaries?.protectedPatterns, DEFAULT_PROTECTED),
     oraclePatterns: compilePatterns(config?.boundaries?.oraclePatterns, DEFAULT_ORACLE),
     contractPatterns: compilePatterns(config?.boundaries?.contractPatterns, DEFAULT_CONTRACT),
@@ -240,7 +247,6 @@ export function evaluateStagedEntries(entries = [], options = {}) {
         evaluateSinglePath("R", entryPath, ctx, violations);
       }
     } else if (statusCode === "C") {
-      // Copy creates a new destination path; check destination as addition (`A`).
       evaluateSinglePath("A", entryPath, ctx, violations);
     } else {
       evaluateSinglePath(statusCode, entryPath, ctx, violations);
@@ -304,7 +310,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         console.error(`  - [${v.rule}] ${v.status} ${v.path}: ${v.reason}`);
       }
       console.error(
-        "Remediation: unstage the restricted file(s), request S2 allowedProtectedPaths approval, or (for human-approved non-secret edits only) re-run with KUCODE_ALLOW_BOUNDARY_EDIT=1.",
+        "Remediation: unstage the restricted file(s), request S2 allowedProtectedPaths approval, or (for human-approved non-secret edits only) re-run with SHIP_ALLOW_BOUNDARY_EDIT=1.",
       );
       process.exit(1);
     }
