@@ -496,7 +496,7 @@ class AcpSessionClient extends EventEmitter {
     this.onBeforeWriteTextFile = options.onBeforeWriteTextFile || null;
     this.initTimeoutMs = options.initTimeoutMs || DEFAULT_INIT_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs || DEFAULT_REQUEST_TIMEOUT_MS;
-    this.clientVersion = options.clientVersion || '0.10.2';
+    this.clientVersion = options.clientVersion || '0.10.3';
 
     this.proc = null;
     this.connected = false;

@@ -1035,7 +1035,7 @@ function activate(context) {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.10.2',
+    extensionVersion: '0.10.3',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
   });
