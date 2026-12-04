@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /**
- * Generic deterministic state machine CLI & library for /ship.
+ * Generic deterministic state machine CLI & library for /ship (karakuri-harness Core).
  * Reads project policies from `.agents/ship.config.json` and persists per-branch
  * checkpoints under `.ship/runs/<branch-slug>.json`.
  *
- * Enforces Clean-Room Spec-Derived Oracle Testing:
+ * Enforces Clean-Room Spec-Derived Oracle Testing & Cross-Pass Sweep:
  *   S2_CONTRACT_LOCK (human approval) -> S3a_ORACLE_TEST_GEN (separate agent process,
  *   spec-only, pre-impl Red) -> lock-oracle -> S3b_IMPL_WORKFLOW (oracle files locked
- *   by PreToolUse hook) -> S5_PR_CI_HEAL_LOOP (requires oraclePassed) -> S6_AUTO_MERGE_AND_DEPLOY
- *   (requires ciPassed + codexPassed).
+ *   by PreToolUse hook) -> S5_PR_CI_HEAL_LOOP (requires oraclePassed; tracks
+ *   findingsHistory & 2-strikes Cross-Pass Sweep) -> S6_AUTO_MERGE_AND_DEPLOY
+ *   (requires ciPassed + codexPassed) -> S7_POST_DEPLOY_VERIFY -> S8_HARNESS_LEARN -> DONE.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -33,6 +34,22 @@ export const VALID_STATES = [
 export const VALID_GATES = ["AUTO_PROCEED", "WAITING_HUMAN", "DONE"];
 export const DEFAULT_MAX_RETRIES = 2;
 
+const POST_MERGE_FALLBACK_STATES = new Set([
+  "S6_AUTO_MERGE_AND_DEPLOY",
+  "S7_POST_DEPLOY_VERIFY",
+  "S8_HARNESS_LEARN",
+]);
+
+const POST_MERGE_FALLBACK_COMMANDS = new Set([
+  "status",
+  "transition",
+  "record-finding",
+  "clear-sweep",
+  "finding-summary",
+  "escalate",
+  "resume",
+]);
+
 export function loadShipConfig(cwd = process.cwd()) {
   const cfgPath = path.join(cwd, ".agents", "ship.config.json");
   if (!fs.existsSync(cfgPath)) return {};
@@ -42,12 +59,6 @@ export function loadShipConfig(cwd = process.cwd()) {
     return {};
   }
 }
-
-const POST_MERGE_FALLBACK_STATES = new Set([
-  "S6_AUTO_MERGE_AND_DEPLOY",
-  "S7_POST_DEPLOY_VERIFY",
-  "S8_HARNESS_LEARN",
-]);
 
 export function normalizeBranchSlug(branchName) {
   const trimmed = String(branchName || "").trim();
@@ -72,13 +83,33 @@ export function getBranchSlug(cwd = process.cwd()) {
   }
 }
 
+function getEnvStateFile() {
+  return (
+    process.env.SHIP_STATE_FILE ||
+    process.env.KUCODE_SHIP_STATE_FILE ||
+    process.env.YAME_SHIP_STATE_FILE ||
+    ""
+  );
+}
+
+function getEnvBranch() {
+  return (
+    process.env.SHIP_BRANCH ||
+    process.env.KUCODE_SHIP_BRANCH ||
+    process.env.YAME_SHIP_BRANCH ||
+    ""
+  );
+}
+
 export function resolveStatePath(cwd = process.cwd(), optionsOrBranch = {}) {
-  // Backward-compatible PR #44 signature: resolveStatePath(cwd, branchOverrideString)
+  const envStateFile = getEnvStateFile();
+  const envBranch = getEnvBranch();
+
   if (typeof optionsOrBranch === "string") {
-    if (process.env.KUCODE_SHIP_STATE_FILE) {
-      return path.resolve(process.env.KUCODE_SHIP_STATE_FILE);
+    if (envStateFile) {
+      return path.resolve(envStateFile);
     }
-    const overrideSlug = normalizeBranchSlug(optionsOrBranch) || normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
+    const overrideSlug = normalizeBranchSlug(optionsOrBranch) || normalizeBranchSlug(envBranch);
     if (overrideSlug) {
       return path.join(cwd, ".ship", "runs", `${overrideSlug}.json`);
     }
@@ -94,10 +125,10 @@ export function resolveStatePath(cwd = process.cwd(), optionsOrBranch = {}) {
   if (explicitBranch) {
     return path.join(cwd, ".ship", "runs", `${sanitizeBranchSlug(explicitBranch)}.json`);
   }
-  if (process.env.KUCODE_SHIP_STATE_FILE) {
-    return path.resolve(process.env.KUCODE_SHIP_STATE_FILE);
+  if (envStateFile) {
+    return path.resolve(envStateFile);
   }
-  const envBranchSlug = normalizeBranchSlug(process.env.KUCODE_SHIP_BRANCH);
+  const envBranchSlug = normalizeBranchSlug(envBranch);
   if (envBranchSlug) {
     return path.join(cwd, ".ship", "runs", `${envBranchSlug}.json`);
   }
@@ -201,6 +232,8 @@ export function initRun(statePath, goal, options = {}) {
     stallsInState: 0,
     escalationReason: null,
     findingsHistory: [],
+    requiredCrossPassSweep: null,
+    completedSweeps: [],
     createdAt: now,
     updatedAt: now,
   };
@@ -481,12 +514,25 @@ export function resumeRun(statePath, options = {}) {
 export function recordFinding(statePath, patternId, detail) {
   const state = loadState(statePath);
   if (!state) throw new Error("No active /ship state found.");
+  if (!Array.isArray(state.findingsHistory)) state.findingsHistory = [];
+  const now = new Date().toISOString();
   state.findingsHistory.push({
     patternId,
     detail,
     state: state.currentState,
-    timestamp: new Date().toISOString(),
+    timestamp: now,
   });
+
+  const runOccurrences = state.findingsHistory.filter((f) => f.patternId === patternId).length;
+  const triggerCrossPassSweep = runOccurrences >= 2;
+  if (triggerCrossPassSweep) {
+    state.requiredCrossPassSweep = {
+      patternId,
+      runOccurrences,
+      triggeredAt: now,
+      cleared: false,
+    };
+  }
   saveState(statePath, state);
 
   const historyPath = path.join(path.dirname(path.dirname(statePath)), "history.json");
@@ -494,21 +540,54 @@ export function recordFinding(statePath, patternId, detail) {
   history.counts[patternId] = (history.counts[patternId] || 0) + 1;
   fs.mkdirSync(path.dirname(historyPath), { recursive: true });
   fs.writeFileSync(historyPath, JSON.stringify(history, null, 2) + "\n", "utf8");
-  return { patternId, totalOccurrences: history.counts[patternId], promoteToGuard: history.counts[patternId] >= 2 };
+  return {
+    patternId,
+    runOccurrences,
+    totalOccurrences: history.counts[patternId],
+    triggerCrossPassSweep,
+    promoteToGuard: history.counts[patternId] >= 2,
+  };
+}
+
+export function clearCrossPassSweep(statePath, summary) {
+  const state = loadState(statePath);
+  if (!state) throw new Error("No active /ship state found.");
+  if (!Array.isArray(state.completedSweeps)) state.completedSweeps = [];
+  const now = new Date().toISOString();
+  const prev = state.requiredCrossPassSweep;
+  state.completedSweeps.push({
+    patternId: prev?.patternId || "manual",
+    summary: String(summary || "Cross-pass sweep completed"),
+    clearedAt: now,
+  });
+  state.requiredCrossPassSweep = null;
+  return saveState(statePath, state);
+}
+
+export function summarizeFindings(statePath) {
+  const state = loadState(statePath);
+  if (!state) throw new Error("No active /ship state found.");
+  const counts = {};
+  for (const item of state.findingsHistory || []) {
+    counts[item.patternId] = (counts[item.patternId] || 0) + 1;
+  }
+  const repeatedCategories = Object.entries(counts)
+    .filter(([, count]) => count >= 2)
+    .map(([patternId, count]) => ({ patternId, count }))
+    .sort((a, b) => b.count - a.count);
+  return {
+    totalInRun: (state.findingsHistory || []).length,
+    counts,
+    repeatedCategories,
+    requiredCrossPassSweep: state.requiredCrossPassSweep || null,
+    completedSweeps: state.completedSweeps || [],
+  };
 }
 
 function parseFlag(args, name) {
   const idx = args.indexOf(name);
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
-
-const POST_MERGE_FALLBACK_COMMANDS = new Set([
-  "status",
-  "transition",
-  "record-finding",
-  "escalate",
-  "resume",
-]);
 
 function extractGlobalCliFlags(argv) {
   let statePath;
@@ -649,6 +728,15 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         console.log(JSON.stringify(res, null, 2));
         break;
       }
+      case "clear-sweep": {
+        const state = clearCrossPassSweep(statePath, rest.join(" "));
+        console.log(JSON.stringify(state, null, 2));
+        break;
+      }
+      case "finding-summary": {
+        console.log(JSON.stringify(summarizeFindings(statePath), null, 2));
+        break;
+      }
       case "escalate": {
         const reason = rest.join(" ") || "Escalated to human";
         const state = escalateRun(statePath, reason);
@@ -689,7 +777,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       }
       default:
         console.error(
-          "Usage: state.mjs [--state <path> | --branch <name>] <status|init|set-gate|record-grill|approve-contract|lock-oracle|transition|record-retry|record-finding|escalate|resume|reset>",
+          "Usage: state.mjs [--state <path> | --branch <name>] <status|init|set-gate|record-grill|approve-contract|lock-oracle|transition|record-retry|record-finding|clear-sweep|finding-summary|escalate|resume|reset>",
         );
         process.exit(1);
     }

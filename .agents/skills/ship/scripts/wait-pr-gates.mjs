@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /**
  * Polls GitHub PR CI checks and ChatGPT Codex Connector PR review status until
- * both finish (or timeout), following `.agents/ship.config.json`:
+ * both finish (or timeout), following `.agents/ship.config.json` (karakuri-harness Core):
  * - Parses real GitHub Codex Connector `<!-- codex-review-state:v1 {...} -->`
  *   metadata (both nested `code_review.*` and flat schemas), checks `updatedAt`/
  *   `updated_at` and `headRefOid`, and never treats `running` or `eyes`-only state
  *   as `clean`.
+ * - Fails fast with `nextAction: "resolve_conflicts"` on `CONFLICTING`/`DIRTY` PRs.
  * - Grants up to `+runningGraceSeconds` (default 300s, capped at
  *   `maxTotalTimeoutSeconds`, default 900s) while Codex is actively running.
- * - Retries transient `gh` HTTP 5xx / network / 429 failures with exponential
+ * - Retries transient `gh` HTTP 5xx / network / 429 / rate-limit failures with exponential
  *   backoff (`runGhWithRetry`, max 4 retries), failing fast on deterministic 4xx.
  * - Deduplicates `@codex review` across invocations via fresh PR comments and
  *   emits periodic single-line heartbeats to `stderr` (keeping `stdout` strict JSON).
@@ -647,7 +648,6 @@ export async function pollPr(prNumber, options = {}) {
   let autoMentionHandled = false;
   let lastHeartbeatMs = startMs;
 
-  // Determine the timestamp & HEAD SHA of the latest commit on the PR so we wait for fresh Codex review
   const initialPr = JSON.parse(
     await gh(["pr", "view", String(prNumber), ...repoArgs, "--json", "commits,headRefOid,url"]),
   );
@@ -745,7 +745,6 @@ export async function pollPr(prNumber, options = {}) {
     const nowMs = nowFn();
     const elapsedSec = (nowMs - startMs) / 1000;
 
-    // Deduplicate `@codex review` across invocations via fresh PR comments
     const freshMentionPresent = hasFreshCodexMention(pr.comments, { sinceIso, autoMentionComment });
     if (freshMentionPresent) {
       autoMentionHandled = true;
@@ -807,11 +806,9 @@ export async function pollPr(prNumber, options = {}) {
       lastHeartbeatMs = nowMs;
     }
 
-    // Exit loop once CI has finished AND (Codex finished OR Codex timed out)
     if (ciDone && (codexFinished || codexTimedOut)) {
       break;
     }
-    // If CI failed fast, don't block 10 minutes on Codex before starting CI repair
     const anyCiFailed =
       ciDone &&
       checks.some((c) =>

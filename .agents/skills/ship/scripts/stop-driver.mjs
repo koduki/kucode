@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Antigravity Stop hook: drives continuous end-to-end execution of /ship without
- * premature stopping during AUTO_PROCEED states, while respecting human gates and
- * enforcing a strict stall breaker (max 3 consecutive stops in the same state).
+ * Antigravity Stop hook (karakuri-harness Core): drives continuous end-to-end execution
+ * of /ship without premature stopping during AUTO_PROCEED states, while respecting
+ * human gates and enforcing a strict stall breaker (max 3 consecutive stops per state).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -46,6 +46,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const raw = fs.readFileSync(0, "utf8").trim();
   const hookInput = raw ? JSON.parse(raw) : { fullyIdle: true };
   const cwd = hookInput?.workspacePaths?.[0] || process.cwd();
-  const statePath = resolveStatePath(cwd);
-  console.log(JSON.stringify(evaluateStop(hookInput, statePath)));
+  try {
+    const statePath = resolveStatePath(cwd, { allowPostMergeFallback: true });
+    console.log(JSON.stringify(evaluateStop(hookInput, statePath)));
+  } catch {
+    console.log(JSON.stringify({ decision: "allow" }));
+  }
 }
