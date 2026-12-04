@@ -230,7 +230,7 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.10.2');
+  assert.equal(pkg.version, '0.10.3');
   assert.equal(pkg.main, './extension.js');
   assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 19);
 
@@ -725,7 +725,7 @@ test('createSnapshotContentProvider stores, serves, and clears snapshots and reg
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
 
   const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
-  assert.equal(webviewProvider.extensionVersion, '0.10.2');
+  assert.equal(webviewProvider.extensionVersion, '0.10.3');
 
   ext.deactivate();
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
