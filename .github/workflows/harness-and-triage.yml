@@ -14,7 +14,7 @@ permissions:
 jobs:
   harness:
     if: github.event_name != 'workflow_run'
-    uses: koduki/karakuri-harness/.github/workflows/reusable-harness.yml@v0.2.0
+    uses: koduki/karakuri-harness/.github/workflows/reusable-harness.yml@v0.2.1
 
   ci-failure-triage:
     if: >-
@@ -22,7 +22,7 @@ jobs:
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    uses: koduki/karakuri-harness/.github/workflows/reusable-triage.yml@v0.2.0
+    uses: koduki/karakuri-harness/.github/workflows/reusable-triage.yml@v0.2.1
     permissions:
       contents: read
       actions: read

@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "harness": "koduki/karakuri-harness",
-  "version": "0.2.0",
-  "sourceRef": "v0.2.0",
+  "version": "0.2.1",
+  "sourceRef": "v0.2.1",
   "files": {
     ".agents/agents/oracle-test-author.md": {
       "sha256": "5a126839d498d6ba035c467f8175dd9cadf39ef4967cf30df6f97b647a97c5d8",
