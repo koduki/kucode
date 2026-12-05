@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "slug": "harness-guards-and-overlays-hardening",
+  "specPath": "docs/specs/harness-guards-and-overlays-hardening/spec.md",
+  "deployTarget": "merge-only",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "area": "KuCode Overlay Guards (repo-guards.mjs)",
+      "description": "scripts/guards/repo-guards.mjs enforces no-android-unsupported-process-handle on Android Kotlin production files (ignoring comments/safe code) and no-hardcoded-exact-oracle-version on tests/oracle/*.oracle.test.cjs (ignoring comments and dynamic >= / parity assertions) with actionable remediation messages.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-guards-and-overlays-hardening.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-2",
+      "area": "KuCode Domain Rules (.agents/rules/)",
+      "description": ".agents/rules/vscode-extensions-and-cli.md documents kucode sdk doctor cross-architecture exit codes (0 on arm64 vs 1 on x64), and .agents/rules/kotlin-android-host.md documents ProcessHandle prohibition, !process.isAlive PID-reuse TOCTOU checks, Thread.interrupted() preservation/restoration, and Process 3-stream closure + destroyForcibly on timeout.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-guards-and-overlays-hardening.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-3",
+      "area": "KuCode Agent Overlays, Exact v0.2.1 Recomposition & Lock Integrity",
+      "description": "4 overlays (.agents/agent-overlays/{oracle-test-author,ship-verifier,ship-implementer,ship-reviewer}.md) record sdk-doctor cross-arch, dynamic >= version parity, serial verification, and subprocess/PID-reuse/interrupt hygiene; corresponding .agents/agents/*.md files are exact karakuri v0.2.1 recompositions; .agents/karakuri.lock.json updates only those 4 sha256/overlaySha256 pairs so core-guards karakuri-core-integrity and custom-subagent-frontmatter pass.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-guards-and-overlays-hardening.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-4",
+      "area": "Deterministic ACP Test Polling & Guard Unit Tests",
+      "description": "tests/kucode-acp.test.cjs replaces fragile fixed 120-300ms sleeps in AcpChatViewProvider connect/config/prompt/needsLogin test with deterministic waitFor() polling, and tests/agentic-harness.test.cjs covers both new repo-guards rules and karakuri.lock.json integrity.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-guards-and-overlays-hardening.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-5",
+      "area": "Full Harness & Guard Serial Verification",
+      "description": "run-all-guards.mjs, run-oracle-tests.mjs --require-non-empty, syntax checks, Python tests, and Node tests all pass cleanly in serial execution with zero violations.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/harness-guards-and-overlays-hardening.oracle.test.cjs"
+      ],
+      "passed": true
+    }
+  ]
+}

@@ -23,3 +23,7 @@ description: "Architectural, security, and testability rules for KuCode's Androi
 6. **`@JavascriptInterface` Sync-Read vs I/O-Lock Separation**:
    - UI thread and `@JavascriptInterface` synchronous readers must NEVER acquire blocking disk or network I/O locks.
    - Keep fast in-memory state/snapshot locks strictly separate from blocking I/O locks in an acyclic lock DAG (never hold a UI/bridge state lock across disk/network I/O, and prefer atomic/immutable snapshots or CAS/monotonic ordering for cross-thread reads).
+7. **Subprocess, Process-Tree & Thread-Interrupt Hygiene**:
+   - **No `java.lang.ProcessHandle` in Android Kotlin**: Android API 34–36 (`targetSdk = 35`) lacks `java.lang.ProcessHandle`; never reference it in `android/app/src/main/**/*.kt`. Use pure-JVM `/proc/<pid>/stat` parsing plus `Process` PID reflection/signal helpers instead.
+   - **Eliminate PID-Reuse TOCTOU Races**: Always check `if (!process.isAlive) return` before querying a `Process` PID or walking `/proc/<pid>/stat` (and verify `startTimeTicks` matches) so an already-reaped process's recycled PID cannot match an unrelated process.
+   - **Thread Interrupts & `Process` Stream/Timeout Cleanup**: Save and clear `Thread.interrupted()` around ALL signaling and waiting phases and restore the interrupt state in `finally`. Close all three `Process` streams (`outputStream`, `inputStream`, `errorStream`) in `finally`, and call `destroyForcibly()` on helper `waitFor` timeout.

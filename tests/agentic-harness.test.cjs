@@ -1367,3 +1367,167 @@ test('karakuri.lock.json locks Core and agent-overlays at v0.2.1 and flags tampe
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('repo-guards no-android-unsupported-process-handle catches ProcessHandle in Android main Kotlin and allows comments, strings, and test sources', async () => {
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+  const tmp = makeTempDir('kucode-guard-ph-');
+  try {
+    const write = (rel, content) => {
+      const full = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+    write('LICENSE', 'MIT\n');
+    write('THIRD_PARTY_NOTICES.md', 'notices\n');
+    write('LICENSES/MIT-OpenVSCode.txt', 'MIT\n');
+
+    write('android/app/src/main/java/dev/koduki/kucode/BadProcess.kt', [
+      'package dev.koduki.kucode',
+      'import java.lang.ProcessHandle',
+      'class BadProcess {',
+      '  val c = \'"\'; fun pid(): Long = ProcessHandle.current().pid()',
+      '}',
+    ].join('\n'));
+
+    write('android/app/src/main/java/dev/koduki/kucode/SafeProcess.kt', [
+      'package dev.koduki.kucode',
+      '// ProcessHandle is unavailable on Android API 34-36',
+      '/* outer /* inner ProcessHandle */ outer ProcessHandle */',
+      'class SafeProcess {',
+      '  val str = "ProcessHandle /* nested */" // ProcessHandle',
+      '  val raw = """',
+      '    multiline ProcessHandle',
+      '  """',
+      '  val inline = 1 /* ProcessHandle */ + 2',
+      '  fun statPath(pid: Long) = "/proc/$pid/stat"',
+      '}',
+    ].join('\n'));
+
+    write('android/app/src/test/java/dev/koduki/kucode/HostOnlyTest.kt', [
+      'package dev.koduki.kucode',
+      'class HostOnlyTest { fun pid(): Long = ProcessHandle.current().pid() }',
+    ].join('\n'));
+
+    const report = runGuards(tmp, { changedOnly: false });
+    assert.equal(report.passed, false);
+    const hits = report.violations.filter((v) => v.ruleId === 'no-android-unsupported-process-handle');
+    assert.deepEqual(
+      hits.map((v) => `${path.basename(v.file)}:${v.line}`),
+      ['BadProcess.kt:2', 'BadProcess.kt:4'],
+    );
+    assert.ok(hits.every((v) => v.remediation && /ProcessHandle|\/proc/i.test(v.remediation)));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('repo-guards no-hardcoded-exact-oracle-version catches exact release assertions and allows dynamic parity checks and comments', async () => {
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+  const tmp = makeTempDir('kucode-guard-oracle-ver-');
+  try {
+    const write = (rel, content) => {
+      const full = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+    write('LICENSE', 'MIT\n');
+    write('THIRD_PARTY_NOTICES.md', 'notices\n');
+    write('LICENSES/MIT-OpenVSCode.txt', 'MIT\n');
+
+    const semverPlain = ['0', '10', '4'].join('.');
+    const semverEscaped = ['0', '10', '4'].join('\\.');
+    const nextSemver = ['0', '10', '5'].join('.');
+    const ovscEscaped = ['1', '109', '5'].join('\\.');
+
+    write('tests/oracle/bad-exact.oracle.test.cjs', [
+      "'use strict';",
+      "const test = require('node:test');",
+      "const assert = require('node:assert/strict');",
+      "test('[AC-1] bad exact checks', () => {",
+      ['  assert.ok(buildGradle.includes(', "'", 'versionCode', ' = ', '15', "'", '));'].join(''),
+      ['  assert.match(buildGradle, /\\b', 'versionCode', '\\s*=\\s*', '15', '\\b/);'].join(''),
+      ['  assert.ok(buildGradle.includes(', "'", 'versionName', ' = "', semverPlain, '"', "'", '));'].join(''),
+      ['  assert.match(buildGradle, /\\b', 'versionName', '\\s*=\\s*"', semverEscaped, '"\\b/);'].join(''),
+      ['  assert.ok(script.includes(', "'", 'RUNTIME_VERSION', ' = "', semverPlain, '-debian12-openvscode-1.0.0"', "'", '));'].join(''),
+      ['  assert.match(script, /', 'RUNTIME_VERSION', '\\s*=\\s*"', semverEscaped, '-debian12-openvscode-/);'].join(''),
+      ['  assert.equal(', 'toolsPkg', '.version, "', semverPlain, '");'].join(''),
+      ['  assert.strictEqual(', 'manifest', '.version, ', "'", semverPlain, "'", ');'].join(''),
+      '  assert.match(',
+      '    posixKt,',
+      ['    /const val ', 'RUNTIME_VERSION', '\\s*=\\s*"', semverEscaped, '-debian12-openvscode-', ovscEscaped, '"/'].join(''),
+      '  );',
+      ['  const exactRe = /\\b', 'versionCode', '\\s*=\\s*', '15', '\\b/;'].join(''),
+      ['  assert.match(posixKt, new RegExp(', "'", 'RUNTIME_VERSION', '\\\\s*=\\\\s*"', semverEscaped.replace(/\\/g, '\\\\'), '-debian12-openvscode-', ovscEscaped.replace(/\\/g, '\\\\'), '"', "'", '));'].join(''),
+      ['  const charClassRe = /[/*]', 'versionCode', '\\s*=\\s*', '15', '/;'].join(''),
+      '  assert.match(`',
+      '    foo',
+      ['  `, /', 'versionCode', '\\s*=\\s*', '15', '/);'].join(''),
+      '});',
+    ].join('\n'));
+
+    write('tests/oracle/good-dynamic.oracle.test.cjs', [
+      "'use strict';",
+      "const test = require('node:test');",
+      "const assert = require('node:assert/strict');",
+      ['// ', 'versionCode', ' = ', '15', ' in line comment'].join(''),
+      '/*',
+      [' * ', 'versionName', ' = "', semverPlain, '" in block comment'].join(''),
+      ' */',
+      "test('[AC-1] dynamic forward-compatible parity', () => {",
+      ['  const buildGradle = ', "'", 'versionCode', ' = ', '16', '\\n', 'versionName', ' = "', nextSemver, '"', "'", ';'].join(''),
+      '  const multilineFixture = `',
+      '    /usr/bin/env',
+      ['    /', 'versionCode', ' = ', '16', '/'].join(''),
+      ['    ', 'versionName', ' = "', nextSemver, '"'].join(''),
+      ['    ', 'RUNTIME_VERSION', ' = "', nextSemver, '-debian12-openvscode-1.109.5"'].join(''),
+      '  `;',
+      ['  const ratio = 100 / 2; const sample = ', "'/", 'versionCode', ' = ', '16', "/'", ';'].join(''),
+      '  const vcMatch = buildGradle.match(/\\bversionCode\\s*=\\s*(\\d+)\\b/);',
+      '  const vnMatch = buildGradle.match(/\\bversionName\\s*=\\s*"(\\d+)\\.(\\d+)\\.(\\d+)"/);',
+      '  assert.ok(vcMatch && Number(vcMatch[1]) >= 15);',
+      '  assert.ok(vnMatch);',
+      '  const versionName = `${vnMatch[1]}.${vnMatch[2]}.${vnMatch[3]}`;',
+      '  const escapedVersion = versionName.replace(/\\./g, "\\\\.");',
+      '  assert.match(rt, new RegExp(`RUNTIME_VERSION\\\\s*=\\\\s*"${escapedVersion}-debian12-openvscode-[^"]+"`));',
+      '  assert.equal(toolsPkg.version, versionName);',
+      '  assert.ok(multilineFixture.length > 0 && ratio > 0 && sample.length > 0);',
+      '});',
+    ].join('\n'));
+
+    write('tests/regular-unit.test.cjs', [
+      "const assert = require('node:assert/strict');",
+      "test('non-oracle ignored', () => {",
+      ['  assert.equal(', 'pkg', '.version, "', semverPlain, '");'].join(''),
+      '});',
+    ].join('\n'));
+
+    const report = runGuards(tmp, { changedOnly: false });
+    assert.equal(report.passed, false);
+    const hits = report.violations.filter((v) => v.ruleId === 'no-hardcoded-exact-oracle-version');
+    assert.deepEqual(
+      hits.filter((v) => v.file === 'tests/oracle/good-dynamic.oracle.test.cjs'),
+      [],
+    );
+    assert.deepEqual(
+      hits.map((v) => `${path.basename(v.file)}:${v.line}`),
+      [
+        'bad-exact.oracle.test.cjs:5',
+        'bad-exact.oracle.test.cjs:6',
+        'bad-exact.oracle.test.cjs:7',
+        'bad-exact.oracle.test.cjs:8',
+        'bad-exact.oracle.test.cjs:9',
+        'bad-exact.oracle.test.cjs:10',
+        'bad-exact.oracle.test.cjs:11',
+        'bad-exact.oracle.test.cjs:12',
+        'bad-exact.oracle.test.cjs:15',
+        'bad-exact.oracle.test.cjs:17',
+        'bad-exact.oracle.test.cjs:18',
+        'bad-exact.oracle.test.cjs:19',
+        'bad-exact.oracle.test.cjs:22',
+      ],
+    );
+    assert.ok(hits.every((v) => v.remediation && /versionCode|versionName|>=|parity/i.test(v.remediation)));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

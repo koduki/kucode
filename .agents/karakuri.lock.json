@@ -5,10 +5,10 @@
   "sourceRef": "v0.2.1",
   "files": {
     ".agents/agents/oracle-test-author.md": {
-      "sha256": "5a126839d498d6ba035c467f8175dd9cadf39ef4967cf30df6f97b647a97c5d8",
+      "sha256": "c4e8a123a04b69637fb9e05c0a291cf842f0b1032fe9912d5bc53f4348dfdd9d",
       "mode": "0644",
       "overlay": ".agents/agent-overlays/oracle-test-author.md",
-      "overlaySha256": "151354c1942c6b4555b66719009f0800fa02a2ffa9c9457dfdf83453c92ff426"
+      "overlaySha256": "7f14b551791fd3bf34084a727d5ab87012776d94e95caaafdafd51ec9ce5c58a"
     },
     ".agents/agents/ship-architect.md": {
       "sha256": "5e58e81a82b4730639ae058d4adcbd491d67fdb8f1005de8feb9f2631f1217fb",
@@ -17,10 +17,10 @@
       "overlaySha256": "06bf9d6172604b146d6373a36e86618d9b587b918de345407daf2363b1133937"
     },
     ".agents/agents/ship-implementer.md": {
-      "sha256": "be0e6843dfda69fe524f6d95d444063f1673e345702de1123ec813d407c8969b",
+      "sha256": "a6f87112732eacc12974e0bbccc70022335371c2c8f53f60a061e01cef65d60a",
       "mode": "0644",
       "overlay": ".agents/agent-overlays/ship-implementer.md",
-      "overlaySha256": "1485f6a542f81309b8375e4a35e192daccd8ee4ec7df5ec10ae138798b879e73"
+      "overlaySha256": "5920402a0d07de8c6302469eb33191d9c8f8bd5c550ec5164082f891c90f9c68"
     },
     ".agents/agents/ship-recon.md": {
       "sha256": "2b4beabe8a6bfb570f4c97da7d0554527ef9e2857a03924da975c2f79fd37a2d",
@@ -29,16 +29,16 @@
       "overlaySha256": "933e06e224912e1dffafd9644604d039b2de5529e23eef38afe96dc144da0ec7"
     },
     ".agents/agents/ship-reviewer.md": {
-      "sha256": "47e95edfda410c118edb412b723d51507e7890763368e9ba6c13429a72673fcf",
+      "sha256": "18cee03e48f4d33ed7b2868f51bf2756d965a8814cbbc598b23491596561c6ba",
       "mode": "0644",
       "overlay": ".agents/agent-overlays/ship-reviewer.md",
-      "overlaySha256": "de269c59c2af46c3da252ef61895e713a4a9543f39c47723b78f12fbee1450a6"
+      "overlaySha256": "94cdad0161275f6be0ec62b8fb808ed951a1b28f928be760a7cbaa9634240593"
     },
     ".agents/agents/ship-verifier.md": {
-      "sha256": "3f398d0e96996adc864ad5057b9dd17112ab717a0c5641ca0f127c8a41fc441c",
+      "sha256": "0cc1e94e4780892ef20fca5e8b9b0dae3a89826e5f25c6dbf49d8b7bdf58de17",
       "mode": "0644",
       "overlay": ".agents/agent-overlays/ship-verifier.md",
-      "overlaySha256": "a30fc1feef5cc3aef8dcf97a0ec0ddfbfbc3b2abef6335072bc6abbda38a3534"
+      "overlaySha256": "f78422f87025bb2ce9d1799adb381e3de48f8a1c1d306898807252896deb75db"
     },
     ".agents/hooks.json": {
       "sha256": "209856f231d10f0f5c90bbe575fd371b2895e8615b0c3698597b9025c4b7338a",
