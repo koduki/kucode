@@ -1,10 +1,12 @@
 package dev.koduki.kucode
 
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Environment
+import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,6 +48,8 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         val prootReady: Boolean,
         val appName: String = "KuCode",
         val packageName: String = "dev.koduki.kucode",
+        val batteryOptIgnored: Boolean = false,
+        val notificationsEnabled: Boolean = false,
     ) {
         fun toJsonString(): String = JSONObject()
             .put("state", state.name)
@@ -58,6 +62,8 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
             .put("prootReady", prootReady)
             .put("appName", appName)
             .put("packageName", packageName)
+            .put("batteryOptIgnored", batteryOptIgnored)
+            .put("notificationsEnabled", notificationsEnabled)
             .toString()
     }
 
@@ -78,6 +84,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         val onReadFromClipboard: () -> String? = { null },
         val onOpenExternalUrl: ((String) -> Boolean)? = null,
         val onLaunchAndroidApp: (String) -> Boolean = { false },
+        val onOpenBatterySettings: (() -> Unit)? = null,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -86,6 +93,15 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
     private var activeShellCommands = 0
     private var resettingDebian = false
     private val telemetry = SessionTelemetryManager.getInstance(appContext)
+    private val powerManager by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    }
+    private val notificationManager by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    }
+    private val hostPrefs by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        appContext.getSharedPreferences(HOST_PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     private val statusStore = RuntimeStatusStore(
         initialWorkspacePath = File(appContext.filesDir, "workspace").absolutePath,
@@ -125,7 +141,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         querySystemDnsServers = ::querySystemDnsServers,
         loadHostCaCertificates = CaTrustSync::loadAndroidTrustStoreCertificates,
         onProgress = { message, pct ->
-            statusStore.update(hasAllFilesAccess()) {
+            updateStatus {
                 it.copy(state = State.EXTRACTING, message = message, progress = pct)
             }
         },
@@ -208,6 +224,8 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         onFlushOtlp = { selector ->
             telemetry.flushOtlpOutboxSync(selector = selector, ignoreBackoff = true)
         },
+        onGetHostStatus = { getStatus().toJsonString() },
+        onOpenBatterySettings = { hostActions?.onOpenBatterySettings?.invoke() },
     )
 
     fun getAdminPort(): Int = diagnosticsServer.port
@@ -217,6 +235,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         telemetry.bindRuntimeProviders(
             isServerAlive = ::isServerProcessAlive,
             currentRuntimeState = { statusStore.currentState().state.name },
+            guestRootPidProvider = { serverProcess?.takeIf { it.isAlive }?.let(::extractProcessPidSafe) },
         )
     }
 
@@ -285,6 +304,25 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
 
     fun hasAllFilesAccess(): Boolean = Environment.isExternalStorageManager()
 
+    fun isBatteryOptimizationIgnored(): Boolean = runCatching {
+        powerManager?.isIgnoringBatteryOptimizations(appContext.packageName) ?: false
+    }.getOrDefault(false)
+
+    fun areNotificationsEnabled(): Boolean = runCatching {
+        notificationManager?.areNotificationsEnabled() ?: false
+    }.getOrDefault(false)
+
+    private fun updateStatus(
+        notify: Boolean = true,
+        transform: (RuntimeStatusStore.RuntimeState) -> RuntimeStatusStore.RuntimeState,
+    ): StatusSnapshot = statusStore.update(
+        hasAllFilesAccess = hasAllFilesAccess(),
+        batteryOptIgnored = isBatteryOptimizationIgnored(),
+        notificationsEnabled = areNotificationsEnabled(),
+        notify = notify,
+        transform = transform,
+    )
+
     fun querySystemDnsServers(): List<String> {
         return runCatching {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -295,7 +333,19 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun getStatus(): StatusSnapshot = statusStore.snapshot(hasAllFilesAccess())
+    fun getStatus(): StatusSnapshot = statusStore.snapshot(
+        hasAllFilesAccess = hasAllFilesAccess(),
+        batteryOptIgnored = isBatteryOptimizationIgnored(),
+        notificationsEnabled = areNotificationsEnabled(),
+    )
+
+    fun updatePersistedWorkspace(rawQuery: String?) {
+        val sanitized = PosixRuntimeConfig.sanitizeEditorWorkspaceQuery(rawQuery) ?: return
+        statusStore.setEditorWorkspaceQuery(sanitized)
+        if (hostPrefs.getString(PREF_LAST_EDITOR_WORKSPACE_QUERY, null) != sanitized) {
+            hostPrefs.edit().putString(PREF_LAST_EDITOR_WORKSPACE_QUERY, sanitized).apply()
+        }
+    }
 
     fun editorLaunchUrl(): String? = statusStore.editorLaunchUrl()
 
@@ -310,7 +360,11 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         scope.launch {
             lifecycleMutex.withLock {
                 if (statusStore.currentState().state == State.READY && isServerProcessAlive()) {
-                    statusStore.emitCurrent(hasAllFilesAccess())
+                    statusStore.emitCurrent(
+                        hasAllFilesAccess = hasAllFilesAccess(),
+                        batteryOptIgnored = isBatteryOptimizationIgnored(),
+                        notificationsEnabled = areNotificationsEnabled(),
+                    )
                     return@withLock
                 }
                 if (serverProcess != null) stopInternal(emitIdleStatus = true)
@@ -336,7 +390,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                 if (restoreLatest && !installer.hasDebianBackup(paths)) {
                     val msg = "復元可能な Debian バックアップが見つかりません。"
                     appendUnifiedLog("[warn] $msg")
-                    statusStore.update(hasAllFilesAccess()) { it.copy(message = msg) }
+                    updateStatus { it.copy(message = msg) }
                     return@withLock
                 }
                 val allowed = synchronized(shellActivityLock) {
@@ -349,7 +403,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                 if (!allowed) {
                     val msg = "実行中の診断/CLI コマンド完了後に Debian 初期化・復元を再実行してください。"
                     appendUnifiedLog("[warn] Finish active diagnostic/CLI commands before resetting Debian.")
-                    statusStore.update(hasAllFilesAccess()) { it.copy(message = msg) }
+                    updateStatus { it.copy(message = msg) }
                     return@withLock
                 }
                 try {
@@ -367,7 +421,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                     throw cancel
                 } catch (e: Exception) {
                     appendUnifiedLog("[error] Debian reset failed: ${e.message}")
-                    statusStore.update(hasAllFilesAccess()) {
+                    updateStatus {
                         it.copy(state = State.ERROR, message = "Debian 初期化/復元失敗: ${e.message}")
                     }
                 } finally {
@@ -441,14 +495,14 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
     private suspend fun startInternal() {
         val paths = getPaths()
         val prootReady = paths.prootBin.exists() && paths.prootLoader.exists()
-        statusStore.update(hasAllFilesAccess(), notify = false) {
+        updateStatus(notify = false) {
             it.copy(
                 workspacePath = paths.workspaceDir.absolutePath,
                 prootReady = prootReady,
             )
         }
         if (!prootReady) {
-            val snap = statusStore.update(hasAllFilesAccess()) {
+            val snap = updateStatus {
                 it.copy(
                     state = State.ERROR,
                     message = "PRoot バイナリが見つかりません (${paths.nativeLibDir.absolutePath})",
@@ -506,7 +560,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                     allowSeccompRetry = true,
                     traceparent = telemetry.currentTraceParent().orEmpty(),
                     onStarting = { port ->
-                        val snap = statusStore.update(hasAllFilesAccess()) {
+                        val snap = updateStatus {
                             it.copy(
                                 state = State.STARTING,
                                 message = "内蔵 openvscode-server を起動中 (127.0.0.1:$port)...",
@@ -521,7 +575,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                     onUnexpectedExit = { proc, code ->
                         if (serverProcess === proc && statusStore.currentState().state == State.READY) {
                             serverProcess = null
-                            val snap = statusStore.update(hasAllFilesAccess()) {
+                            val snap = updateStatus {
                                 it.copy(
                                     state = State.ERROR,
                                     message = "サーバーが終了しました (exit=$code)",
@@ -586,7 +640,19 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                     serverProcess = result.process
                     LogRedactor.registerSecret(result.token)
                     installer.commitInstallation(paths)
-                    val snap = statusStore.update(hasAllFilesAccess()) {
+
+                    val savedWorkspaceQuery = hostPrefs.getString(PREF_LAST_EDITOR_WORKSPACE_QUERY, null)
+                    val validatedWorkspaceQuery = PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery(
+                        savedWorkspaceQuery,
+                        paths,
+                    )
+                    statusStore.setEditorWorkspaceQuery(validatedWorkspaceQuery)
+                    if (savedWorkspaceQuery != null && validatedWorkspaceQuery != savedWorkspaceQuery) {
+                        hostPrefs.edit().putString(PREF_LAST_EDITOR_WORKSPACE_QUERY, validatedWorkspaceQuery).apply()
+                        appendUnifiedLog("[runtime] Persisted workspace unavailable; falling back to $validatedWorkspaceQuery")
+                    }
+
+                    val snap = updateStatus {
                         it.copy(
                             state = State.READY,
                             message = "起動完了 (127.0.0.1:${result.port})",
@@ -607,7 +673,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                     }
                     telemetry.harvestOpenVsCodeLogsNow()
                     stopInternal(emitIdleStatus = false)
-                    val snap = statusStore.update(hasAllFilesAccess()) {
+                    val snap = updateStatus {
                         it.copy(
                             state = State.ERROR,
                             message = "openvscode-server の起動に失敗しました (exit=${result.exitCode})",
@@ -628,7 +694,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                     }
                     telemetry.harvestOpenVsCodeLogsNow()
                     stopInternal(emitIdleStatus = false)
-                    val snap = statusStore.update(hasAllFilesAccess()) {
+                    val snap = updateStatus {
                         it.copy(
                             state = State.ERROR,
                             message = "openvscode-server 応答タイムアウト (${result.timeoutMs / 1000}s)",
@@ -655,7 +721,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
             val lastProgress = statusStore.currentState().progress
             stopInternal(emitIdleStatus = false)
             appendUnifiedLog("[error] Startup failed: ${e.stackTraceToString()}")
-            val snap = statusStore.update(hasAllFilesAccess()) {
+            val snap = updateStatus {
                 it.copy(
                     state = State.ERROR,
                     message = "起動失敗: ${e.message}",
@@ -680,7 +746,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
             terminateServer(proc)
         }
         diagnosticsServer.stop()
-        val snap = statusStore.update(hasAllFilesAccess(), notify = emitIdleStatus) {
+        val snap = updateStatus(notify = emitIdleStatus) {
             it.copy(
                 state = State.IDLE,
                 message = "停止しました",
@@ -694,7 +760,18 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
 
     private fun isServerProcessAlive(): Boolean = serverProcess?.isAlive == true
 
+    private fun extractProcessPidSafe(proc: Process): Long? {
+        runCatching {
+            val value = Process::class.java.getMethod("pid").invoke(proc) as? Long
+            if (value != null && value > 0L) return value
+        }
+        return extractProcessPid(proc)
+    }
+
     companion object {
+        private const val HOST_PREFS_NAME = "kucode_host_prefs"
+        private const val PREF_LAST_EDITOR_WORKSPACE_QUERY = "last_editor_workspace_query"
+
         @Volatile
         private var instance: PosixRuntimeManager? = null
 

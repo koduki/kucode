@@ -58,6 +58,10 @@ class LocalDiagnosticsServer(
     private val maxQueuedConnections: Int = DEFAULT_MAX_QUEUED_CONNECTIONS,
     private val preAuthTimeoutMs: Int = DEFAULT_PRE_AUTH_TIMEOUT_MS,
     private val postAuthTimeoutMs: Int = DEFAULT_POST_AUTH_TIMEOUT_MS,
+    private val onGetHostStatus: () -> String = {
+        """{"state":"IDLE","batteryOptIgnored":true,"notificationsEnabled":true,"hasAllFilesAccess":true}"""
+    },
+    private val onOpenBatterySettings: () -> Unit = {},
 ) {
     val authToken: String = generateConnectionToken()
     private val authTokenBytes: ByteArray = authToken.toByteArray(Charsets.US_ASCII)
@@ -693,6 +697,18 @@ class LocalDiagnosticsServer(
 
                     method == "POST" && path == "/restart" -> {
                         onRestartServer()
+                        respond(200, "ok")
+                        audit(200)
+                    }
+
+                    method == "GET" && path == "/host-status" -> {
+                        val statusJson = onGetHostStatus()
+                        respond(200, statusJson, contentType = "application/json; charset=utf-8")
+                        audit(200)
+                    }
+
+                    method == "POST" && path == "/battery-settings" -> {
+                        onOpenBatterySettings()
                         respond(200, "ok")
                         audit(200)
                     }

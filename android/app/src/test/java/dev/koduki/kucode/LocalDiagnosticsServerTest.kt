@@ -586,6 +586,73 @@ class LocalDiagnosticsServerTest {
         }
     }
 
+    @Test
+    fun hostStatusAndBatterySettingsEnforceGuardsAndInvokeCallbacks() {
+        val batteryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val audits = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = LocalDiagnosticsServer(
+            onRunDiagnostics = { "ok" },
+            onGetLogs = { "ok" },
+            onCopyToClipboard = { true },
+            onAuditRequest = { method, path, status, _, _ -> audits.add("$method $path $status") },
+            onOpenBootPage = {},
+            onRequestStoragePermission = {},
+            onRestartServer = {},
+            onGetHostStatus = {
+                """{"state":"READY","batteryOptIgnored":false,"notificationsEnabled":true,"hasAllFilesAccess":true}"""
+            },
+            onOpenBatterySettings = {
+                batteryCalls.incrementAndGet()
+            },
+        )
+        val port = server.start()
+        try {
+            assertEquals(403, sendRawHttpStatus(port, "GET /host-status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))
+            assertEquals(403, sendRawHttpStatus(port, "POST /battery-settings HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))
+            assertEquals(
+                403,
+                sendRawHttpStatus(
+                    port,
+                    "GET /host-status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://evil.example\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
+                ),
+            )
+            assertEquals(
+                403,
+                sendRawHttpStatus(
+                    port,
+                    "POST /battery-settings HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nSec-Fetch-Site: cross-site\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
+                ),
+            )
+            assertEquals(0, batteryCalls.get())
+
+            val statusConn = (URL("http://127.0.0.1:$port/host-status").openConnection() as HttpURLConnection).apply {
+                setRequestProperty("X-KuCode-Token", server.authToken)
+            }
+            assertEquals(200, statusConn.responseCode)
+            assertTrue(statusConn.contentType.startsWith("application/json"))
+            val statusJson = org.json.JSONObject(statusConn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+            assertEquals("READY", statusJson.getString("state"))
+            assertEquals(false, statusJson.getBoolean("batteryOptIgnored"))
+            assertEquals(true, statusJson.getBoolean("notificationsEnabled"))
+            assertEquals(true, statusJson.getBoolean("hasAllFilesAccess"))
+            statusConn.disconnect()
+
+            val batConn = (URL("http://127.0.0.1:$port/battery-settings").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("X-KuCode-Token", server.authToken)
+            }
+            assertEquals(200, batConn.responseCode)
+            assertEquals("ok", batConn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+            assertEquals(1, batteryCalls.get())
+            batConn.disconnect()
+
+            assertTrue(audits.contains("GET /host-status 200"))
+            assertTrue(audits.contains("POST /battery-settings 200"))
+        } finally {
+            server.stop()
+        }
+    }
+
     private fun sendRawHttpStatus(port: Int, rawRequest: String): Int {
         Socket("127.0.0.1", port).use { socket ->
             socket.soTimeout = 3_000

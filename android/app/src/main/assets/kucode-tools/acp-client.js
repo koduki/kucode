@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { spawn } = require('node:child_process');
+const { URL, fileURLToPath } = require('node:url');
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_INIT_TIMEOUT_MS = 45_000;
@@ -272,17 +273,103 @@ const FORBIDDEN_INPUT_KEYS = new Set(['command', 'cmd', 'script', 'shell', 'url'
 const PATH_INPUT_KEYS = new Set([
   'path',
   'filepath',
+  'file_path',
+  'paths',
+  'filepaths',
+  'file_paths',
   'file',
+  'files',
+  'filename',
+  'file_name',
   'target',
+  'targetpath',
+  'target_path',
+  'targetfile',
+  'target_file',
   'source',
+  'sourcepath',
+  'source_path',
+  'sourcefile',
+  'source_file',
   'dest',
+  'destpath',
+  'dest_path',
   'destination',
+  'destinationpath',
+  'destination_path',
+  'oldpath',
+  'old_path',
+  'newpath',
+  'new_path',
+  'absolutepath',
+  'absolute_path',
   'cwd',
   'dir',
   'directory',
-  'paths',
-  'files',
+  'directorypath',
+  'directory_path',
+  'searchpath',
+  'search_path',
+  'searchdirectory',
+  'search_directory',
+  'workdir',
+  'working_directory',
+  'workingdirectory',
+  'basedir',
+  'base_dir',
+  'folder',
+  'folderpath',
+  'folder_path',
+  'root',
+  'rootpath',
+  'root_path',
+  'location',
+  'locations',
 ]);
+
+/**
+ * Normalizes a tool candidate path, safely decoding local `file://` URIs while
+ * rejecting null bytes, remote file URIs, query/fragment smuggling, and any
+ * other URI schemes so they can never be interpreted as relative workspace paths.
+ */
+function normalizeToolCandidatePath(rawValue) {
+  if (typeof rawValue !== 'string') {
+    throw new Error('Invalid file path');
+  }
+  const trimmed = rawValue.trim();
+  if (!trimmed || trimmed.includes('\0') || /%00/i.test(trimmed)) {
+    throw new Error('Invalid file path');
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol.toLowerCase() !== 'file:') {
+      throw new Error('Unsupported URI scheme: ' + parsed.protocol);
+    }
+    const host = parsed.hostname ? parsed.hostname.toLowerCase() : '';
+    if (host !== '' && host !== 'localhost') {
+      throw new Error('Remote file URI is not allowed: ' + trimmed);
+    }
+    if (
+      parsed.search !== '' ||
+      parsed.hash !== '' ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      trimmed.includes('?') ||
+      trimmed.includes('#')
+    ) {
+      throw new Error('File URI with query, fragment, or userinfo is not allowed');
+    }
+    const decoded = fileURLToPath(parsed);
+    if (!decoded || decoded.includes('\0')) {
+      throw new Error('Invalid file path');
+    }
+    return decoded;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    throw new Error('Unsupported URI scheme in tool path: ' + trimmed);
+  }
+  return trimmed;
+}
 
 function redactSensitiveText(raw) {
   if (raw === undefined || raw === null) return '';
@@ -319,6 +406,37 @@ function isNonEmptyValue(val) {
   if (Array.isArray(val)) return val.length > 0;
   if (typeof val === 'object') return Object.keys(val).length > 0;
   return true;
+}
+
+const MAX_JSON_UNWRAP_DEPTH = 2;
+
+function unwrapRawInputValue(rawInput) {
+  let current = rawInput;
+  let unwrapDepth = 0;
+  while (typeof current === 'string') {
+    const trimmed = current.trim();
+    if (trimmed.length === 0) break;
+    const looksJson = trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"');
+    if (looksJson) {
+      if (unwrapDepth >= MAX_JSON_UNWRAP_DEPTH) {
+        return { malformedOrForbidden: true, value: current };
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (_) {
+        return { malformedOrForbidden: true, value: current };
+      }
+      unwrapDepth += 1;
+      current = parsed;
+      continue;
+    }
+    if (/(?:^|[\s,&;])(?:command|cmd|script|shell|url|uri)\s*[:=]\s*\S/i.test(trimmed)) {
+      return { malformedOrForbidden: true, value: current };
+    }
+    break;
+  }
+  return { malformedOrForbidden: false, value: current };
 }
 
 function inspectToolRawInput(rawInput) {
@@ -378,27 +496,295 @@ function inspectToolRawInput(rawInput) {
   };
 
   if (typeof rawInput === 'string') {
-    const trimmed = rawInput.trim();
-    if (trimmed.length > 0) {
-      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        let parsed = null;
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch (_) {
-          hasForbiddenField = true;
-        }
-        if (!hasForbiddenField && parsed && typeof parsed === 'object') {
-          visit(parsed, 0);
-        }
-      } else if (/(?:^|[\s,&;])(?:command|cmd|script|shell|url|uri)\s*[:=]\s*\S/i.test(trimmed)) {
-        hasForbiddenField = true;
-      }
+    const unwrapped = unwrapRawInputValue(rawInput);
+    if (unwrapped.malformedOrForbidden) {
+      hasForbiddenField = true;
+    } else if (unwrapped.value && typeof unwrapped.value === 'object') {
+      visit(unwrapped.value, 0);
     }
   } else if (rawInput && typeof rawInput === 'object') {
     visit(rawInput, 0);
   }
 
   return { hasForbiddenField, paths };
+}
+
+function deepCloneSafe(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  try {
+    return JSON.parse(JSON.stringify(val));
+  } catch (_) {
+    return Array.isArray(val) ? [...val] : { ...val };
+  }
+}
+
+const MAX_RAW_INPUT_DEPTH = 16;
+
+function isPlainObject(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function isObjectOrArray(val) {
+  return Boolean(val && typeof val === 'object');
+}
+
+function stableSerializeForDedupe(val, seen = new WeakSet()) {
+  if (val === null || val === undefined || typeof val !== 'object') {
+    return JSON.stringify(val);
+  }
+  if (seen.has(val)) {
+    return '"[Circular]"';
+  }
+  seen.add(val);
+  if (Array.isArray(val)) {
+    return '[' + val.map((item) => stableSerializeForDedupe(item, seen)).join(',') + ']';
+  }
+  const keys = Object.keys(val).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableSerializeForDedupe(val[k], seen)).join(',') + '}';
+}
+
+function combineUniqueItems(firstVal, secondVal) {
+  const combined = [];
+  const seen = new Set();
+  const pushUnique = (v) => {
+    if (Array.isArray(v)) {
+      for (const sub of v) pushUnique(sub);
+    } else if (v !== undefined && v !== null) {
+      const sig = stableSerializeForDedupe(v);
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        combined.push(deepCloneSafe(v));
+      }
+    }
+  };
+  pushUnique(firstVal);
+  pushUnique(secondVal);
+  return combined;
+}
+
+function mergeRawInputs(cachedRaw, incomingRaw, depth = 0) {
+  if (depth > MAX_RAW_INPUT_DEPTH) {
+    return { command: '[max_merge_depth_exceeded]' };
+  }
+  if (incomingRaw === undefined) return deepCloneSafe(cachedRaw);
+  if (cachedRaw === undefined) return deepCloneSafe(incomingRaw);
+  if (!isNonEmptyValue(incomingRaw) && isNonEmptyValue(cachedRaw)) {
+    return deepCloneSafe(cachedRaw);
+  }
+
+  let cachedVal = cachedRaw;
+  let incomingVal = incomingRaw;
+  let cachedMalformedOrForbidden = false;
+  let incomingMalformedOrForbidden = false;
+
+  if (depth === 0) {
+    const cachedInspected = inspectToolRawInput(cachedRaw);
+    const incomingInspected = inspectToolRawInput(incomingRaw);
+    if (typeof cachedRaw === 'string') {
+      const cu = unwrapRawInputValue(cachedRaw);
+      if (cu.malformedOrForbidden) {
+        cachedMalformedOrForbidden = true;
+      } else {
+        cachedVal = cu.value;
+      }
+    }
+    if (typeof incomingRaw === 'string') {
+      const iu = unwrapRawInputValue(incomingRaw);
+      if (iu.malformedOrForbidden) {
+        incomingMalformedOrForbidden = true;
+      } else {
+        incomingVal = iu.value;
+      }
+    }
+    if (cachedMalformedOrForbidden && !incomingMalformedOrForbidden) {
+      return deepCloneSafe(cachedRaw);
+    }
+    if (incomingMalformedOrForbidden && !cachedMalformedOrForbidden) {
+      return deepCloneSafe(incomingRaw);
+    }
+    if (cachedMalformedOrForbidden && incomingMalformedOrForbidden) {
+      return deepCloneSafe(cachedRaw);
+    }
+    if (cachedInspected.hasForbiddenField && !incomingInspected.hasForbiddenField && !isObjectOrArray(cachedVal)) {
+      return deepCloneSafe(cachedRaw);
+    }
+  }
+
+  if (isPlainObject(cachedVal) && isPlainObject(incomingVal)) {
+    const out = deepCloneSafe(cachedVal);
+    for (const [key, incVal] of Object.entries(incomingVal)) {
+      const lowerKey = key.toLowerCase();
+      const existingKey = Object.keys(out).find((ek) => ek.toLowerCase() === lowerKey);
+      const targetKey = existingKey || key;
+      const hasCached = existingKey !== undefined;
+      const cachedFieldVal = hasCached ? out[existingKey] : undefined;
+
+      if (FORBIDDEN_INPUT_KEYS.has(lowerKey)) {
+        if (hasCached && isNonEmptyValue(cachedFieldVal) && !isNonEmptyValue(incVal)) {
+          continue;
+        }
+        if (hasCached && isObjectOrArray(cachedFieldVal) && isObjectOrArray(incVal) && isNonEmptyValue(incVal)) {
+          out[targetKey] = mergeRawInputs(cachedFieldVal, incVal, depth + 1);
+        } else if (isNonEmptyValue(incVal)) {
+          out[targetKey] = deepCloneSafe(incVal);
+        } else if (!hasCached) {
+          out[targetKey] = deepCloneSafe(incVal);
+        }
+      } else if (PATH_INPUT_KEYS.has(lowerKey)) {
+        if (hasCached && isNonEmptyValue(cachedFieldVal) && isNonEmptyValue(incVal)) {
+          if (isPlainObject(cachedFieldVal) && isPlainObject(incVal)) {
+            out[targetKey] = mergeRawInputs(cachedFieldVal, incVal, depth + 1);
+          } else if (stableSerializeForDedupe(cachedFieldVal) !== stableSerializeForDedupe(incVal)) {
+            out[targetKey] = combineUniqueItems(cachedFieldVal, incVal);
+          }
+        } else if (isNonEmptyValue(incVal)) {
+          out[targetKey] = deepCloneSafe(incVal);
+        } else if (!hasCached) {
+          out[targetKey] = deepCloneSafe(incVal);
+        }
+      } else if (hasCached && isObjectOrArray(cachedFieldVal)) {
+        if (!isNonEmptyValue(incVal) && isNonEmptyValue(cachedFieldVal)) {
+          continue;
+        }
+        if (isObjectOrArray(incVal)) {
+          out[targetKey] = mergeRawInputs(cachedFieldVal, incVal, depth + 1);
+        } else if (isNonEmptyValue(cachedFieldVal)) {
+          out[targetKey] = combineUniqueItems(cachedFieldVal, incVal);
+        } else {
+          out[targetKey] = deepCloneSafe(incVal);
+        }
+      } else if (isNonEmptyValue(incVal) || !hasCached) {
+        out[targetKey] = deepCloneSafe(incVal);
+      }
+    }
+    return out;
+  }
+
+  if (Array.isArray(cachedVal) && Array.isArray(incomingVal)) {
+    return combineUniqueItems(cachedVal, incomingVal);
+  }
+  if (isObjectOrArray(cachedVal) && isObjectOrArray(incomingVal)) {
+    return combineUniqueItems(cachedVal, incomingVal);
+  }
+  if (isObjectOrArray(cachedVal) && !isObjectOrArray(incomingVal)) {
+    return isNonEmptyValue(incomingVal) && depth > 0
+      ? combineUniqueItems(cachedVal, incomingVal)
+      : deepCloneSafe(cachedVal);
+  }
+  if (!isObjectOrArray(cachedVal) && isObjectOrArray(incomingVal)) {
+    return isNonEmptyValue(cachedVal) && depth > 0
+      ? combineUniqueItems(cachedVal, incomingVal)
+      : deepCloneSafe(incomingVal);
+  }
+
+  return deepCloneSafe(incomingVal);
+}
+
+/**
+ * Monotonically and tamper-proofly merges cached toolCall metadata with an incoming
+ * `tool_call` / `tool_call_update` / `session/request_permission.toolCall` payload.
+ */
+function mergeToolCallMetadata(cachedMeta, incomingToolCall) {
+  const cached = cachedMeta && typeof cachedMeta === 'object' ? cachedMeta : {};
+  const incoming = incomingToolCall && typeof incomingToolCall === 'object' ? incomingToolCall : {};
+
+  const cachedKindRaw = typeof cached.kind === 'string' ? cached.kind.trim() : '';
+  const incomingKindRaw = typeof incoming.kind === 'string' ? incoming.kind.trim() : '';
+  const cachedKindLower = cachedKindRaw.toLowerCase();
+
+  let mergedKind = '';
+  if (cachedKindLower && !SAFE_AUTO_KINDS.includes(cachedKindLower)) {
+    mergedKind = cachedKindRaw;
+  } else if (incomingKindRaw) {
+    mergedKind = incomingKindRaw;
+  } else {
+    mergedKind = cachedKindRaw;
+  }
+
+  const MAX_LOCATIONS = 64;
+  const cachedLocs = Array.isArray(cached.locations) ? cached.locations : [];
+  const incomingLocs = Array.isArray(incoming.locations) ? incoming.locations : [];
+  const dedupeList = (list) => {
+    const out = [];
+    const seen = new Set();
+    for (const loc of list) {
+      if (loc === null || loc === undefined) continue;
+      const sig = stableSerializeForDedupe(loc);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      out.push(loc);
+    }
+    return out;
+  };
+  const uniqCached = dedupeList(cachedLocs);
+  const uniqIncoming = dedupeList(incomingLocs);
+  const mergedLocations = [];
+  const seenLocations = new Set();
+  const pushLoc = (loc) => {
+    if (mergedLocations.length >= MAX_LOCATIONS) return;
+    const sig = stableSerializeForDedupe(loc);
+    if (seenLocations.has(sig)) return;
+    seenLocations.add(sig);
+    mergedLocations.push(deepCloneSafe(loc));
+  };
+  if (uniqCached.length + uniqIncoming.length <= MAX_LOCATIONS) {
+    for (const loc of uniqCached) pushLoc(loc);
+    for (const loc of uniqIncoming) pushLoc(loc);
+  } else {
+    const maxLen = Math.max(uniqCached.length, uniqIncoming.length);
+    for (let i = 0; i < maxLen && mergedLocations.length < MAX_LOCATIONS; i++) {
+      if (i < uniqIncoming.length) pushLoc(uniqIncoming[i]);
+      if (i < uniqCached.length) pushLoc(uniqCached[i]);
+    }
+  }
+
+  const merged = {
+    ...deepCloneSafe(cached),
+    ...deepCloneSafe(incoming),
+  };
+
+  const mergedId = incoming.toolCallId || cached.toolCallId;
+  if (mergedId !== undefined && mergedId !== null && String(mergedId).length > 0) {
+    merged.toolCallId = String(mergedId);
+  }
+
+  const incomingTitle = incoming.title || incoming.name;
+  const cachedTitle = cached.title || cached.name;
+  if (incomingTitle) {
+    merged.title = String(incomingTitle);
+  } else if (cachedTitle) {
+    merged.title = String(cachedTitle);
+  }
+
+  if (mergedKind) {
+    merged.kind = mergedKind;
+  } else if (merged.kind !== undefined) {
+    merged.kind = '';
+  }
+
+  if (mergedLocations.length > 0 || Array.isArray(cached.locations) || Array.isArray(incoming.locations)) {
+    merged.locations = mergedLocations;
+  }
+
+  if (cached.rawInput !== undefined || incoming.rawInput !== undefined) {
+    merged.rawInput = mergeRawInputs(cached.rawInput, incoming.rawInput);
+  }
+
+  return merged;
+}
+
+function mergeToolCallParams(incomingParams, cachedMeta) {
+  const baseParams = incomingParams && typeof incomingParams === 'object' ? incomingParams : {};
+  if (!cachedMeta || typeof cachedMeta !== 'object') {
+    return baseParams;
+  }
+  const incomingToolCall = baseParams.toolCall && typeof baseParams.toolCall === 'object'
+    ? baseParams.toolCall
+    : {};
+  return {
+    ...baseParams,
+    toolCall: mergeToolCallMetadata(cachedMeta, incomingToolCall),
+  };
 }
 
 /**
@@ -423,14 +809,24 @@ function classifyAutoApprove(params, workspaceRoot) {
   const candidatePaths = [...inspected.paths];
   if (Array.isArray(toolCall.locations)) {
     for (const loc of toolCall.locations) {
-      if (typeof loc === 'string' && loc.trim().length > 0) {
-        candidatePaths.push(loc);
+      if (typeof loc === 'string') {
+        if (loc.trim().length > 0) candidatePaths.push(loc);
       } else if (loc && typeof loc === 'object') {
-        if (typeof loc.path === 'string' && loc.path.trim().length > 0) {
-          candidatePaths.push(loc.path);
-        } else if (typeof loc.filePath === 'string' && loc.filePath.trim().length > 0) {
-          candidatePaths.push(loc.filePath);
+        if (isNonEmptyValue(loc.url)) {
+          return { allowed: false, reason: 'forbidden_input_field' };
         }
+        for (const field of ['path', 'filePath', 'file_path', 'file', 'uri']) {
+          const val = loc[field];
+          if (typeof val === 'string') {
+            if (val.trim().length > 0) {
+              candidatePaths.push(val);
+            }
+          } else if (isNonEmptyValue(val)) {
+            candidatePaths.push(val);
+          }
+        }
+      } else if (isNonEmptyValue(loc)) {
+        candidatePaths.push(loc);
       }
     }
   }
@@ -450,7 +846,8 @@ function classifyAutoApprove(params, workspaceRoot) {
       if (canonicalRoot === null) {
         canonicalRoot = fs.realpathSync(workspaceRoot);
       }
-      safePath = resolveSafeWorkspacePath(workspaceRoot, p);
+      const normalizedPath = normalizeToolCandidatePath(p);
+      safePath = resolveSafeWorkspacePath(workspaceRoot, normalizedPath);
     } catch (_) {
       return { allowed: false, reason: 'path_outside_workspace' };
     }
@@ -496,7 +893,7 @@ class AcpSessionClient extends EventEmitter {
     this.onBeforeWriteTextFile = options.onBeforeWriteTextFile || null;
     this.initTimeoutMs = options.initTimeoutMs || DEFAULT_INIT_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs || DEFAULT_REQUEST_TIMEOUT_MS;
-    this.clientVersion = options.clientVersion || '0.10.3';
+    this.clientVersion = options.clientVersion || '0.10.4';
 
     this.proc = null;
     this.connected = false;
@@ -746,10 +1143,24 @@ class AcpSessionClient extends EventEmitter {
     if (!this.connected || !this.sessionId) {
       throw new Error('ACP session is not connected');
     }
-    return await this.sendRequest('session/set_mode', {
+    const nextId = String(modeId);
+    const resp = await this.sendRequest('session/set_mode', {
       sessionId: this.sessionId,
-      modeId: String(modeId),
+      modeId: nextId,
     });
+    if (resp && resp.modes && typeof resp.modes === 'object') {
+      this.modes = resp.modes;
+    } else if (resp && typeof resp.currentModeId === 'string') {
+      this.modes = {
+        ...(this.modes && typeof this.modes === 'object' ? this.modes : { availableModes: [] }),
+        currentModeId: resp.currentModeId,
+      };
+    } else if (this.modes && typeof this.modes === 'object') {
+      this.modes = { ...this.modes, currentModeId: nextId };
+    } else {
+      this.modes = { currentModeId: nextId, availableModes: [] };
+    }
+    return this.modes;
   }
 
   async setConfigOption(configId, value, optionType) {
@@ -826,6 +1237,7 @@ class AcpSessionClient extends EventEmitter {
   async disconnect() {
     this.connected = false;
     this.sessionId = null;
+    this.modes = null;
     this.configOptions = [];
     this.sessionTitle = null;
     this._cleanupAllTerminals();
@@ -918,6 +1330,15 @@ class AcpSessionClient extends EventEmitter {
           this.configOptions = update.configOptions;
         } else if (update && update.sessionUpdate === 'session_info_update' && update.title) {
           this.sessionTitle = String(update.title);
+        } else if (update && update.sessionUpdate === 'current_mode_update') {
+          const nextModeId = update.currentModeId !== undefined ? update.currentModeId : update.modeId;
+          if (nextModeId !== undefined && nextModeId !== null) {
+            if (!this.modes || typeof this.modes !== 'object') {
+              this.modes = { currentModeId: String(nextModeId), availableModes: [] };
+            } else {
+              this.modes = { ...this.modes, currentModeId: String(nextModeId) };
+            }
+          }
         }
         this.emit('sessionUpdate', msg.params);
       } else {
@@ -1198,9 +1619,14 @@ module.exports = {
   DEFAULT_AGENT_PRESETS,
   SAFE_AUTO_KINDS,
   FORBIDDEN_AUTO_KINDS,
+  FORBIDDEN_INPUT_KEYS,
+  PATH_INPUT_KEYS,
   buildAugmentedPath,
   resolveExecutableOnPath,
   resolveSafeWorkspacePath,
+  normalizeToolCandidatePath,
+  mergeToolCallMetadata,
+  mergeToolCallParams,
   sliceLines,
   isAuthRequiredError,
   redactSensitiveText,

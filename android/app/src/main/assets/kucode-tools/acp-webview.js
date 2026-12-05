@@ -12,6 +12,8 @@ const {
   resolveSafeWorkspacePath,
   isAuthRequiredError,
   classifyAutoApprove,
+  mergeToolCallMetadata,
+  mergeToolCallParams,
   redactSensitiveText,
   redactErrorMessage,
   AcpSessionClient,
@@ -20,6 +22,7 @@ const {
 const VALID_PERMISSION_MODES = new Set(['ask', 'auto', 'allowAll']);
 const MAX_QUEUE = 20;
 const MAX_SNAPSHOT_TURNS = 50;
+const MAX_TOOL_CALL_CACHE = 256;
 const WORKSPACE_STATE_KEY = 'kucode.acp.sessions.v1';
 
 function createNonce() {
@@ -36,6 +39,85 @@ function getWorkspaceRoot() {
 
 function normalizePermissionMode(raw) {
   return VALID_PERMISSION_MODES.has(raw) ? raw : 'ask';
+}
+
+function normalizePermissionOptionKind(kind) {
+  if (typeof kind !== 'string') return '';
+  return kind.trim().toLowerCase().replace(/-/g, '_');
+}
+
+const APPROVAL_TEXT_RE = /\b(?:allow(?:[_-](?:once|always))?|approve|yes|accept|proceed|confirm|run)\b/i;
+const REJECT_TEXT_RE = /\b(?:reject|deny|cancel|abort|no)\b/i;
+
+function selectAllowOptionForMode(options, mode) {
+  const list = Array.isArray(options)
+    ? options.filter((o) => o && typeof o === 'object' && o.optionId)
+    : [];
+  if (list.length === 0) return null;
+
+  if (mode === 'auto') {
+    for (const opt of list) {
+      const normKind = normalizePermissionOptionKind(opt.kind);
+      if (normKind) {
+        if (normKind === 'allow_once') return opt;
+      } else if (normalizePermissionOptionKind(opt.optionId) === 'allow_once') {
+        return opt;
+      }
+    }
+    return null;
+  }
+
+  if (mode === 'allowAll') {
+    const byKind = (target) => list.find((opt) => normalizePermissionOptionKind(opt.kind) === target);
+    const byAbsentKindAndId = (target) =>
+      list.find(
+        (opt) =>
+          !normalizePermissionOptionKind(opt.kind) &&
+          normalizePermissionOptionKind(opt.optionId) === target
+      );
+
+    return (
+      byKind('allow_once') ||
+      byAbsentKindAndId('allow_once') ||
+      byKind('allow_always') ||
+      byAbsentKindAndId('allow_always') ||
+      byKind('allow') ||
+      byAbsentKindAndId('allow') ||
+      list.find((opt) => {
+        const normKind = normalizePermissionOptionKind(opt.kind);
+        if (normKind && /^(?:reject|deny|cancel|abort)/.test(normKind)) return false;
+        const text = `${opt.optionId || ''} ${opt.name || ''}`;
+        if (REJECT_TEXT_RE.test(text)) return false;
+        if (normKind && normKind.startsWith('allow')) return true;
+        return APPROVAL_TEXT_RE.test(text);
+      }) ||
+      null
+    );
+  }
+
+  return null;
+}
+
+function formatAutoFallbackReason(reasonCode) {
+  const code = redactSensitiveText(String(reasonCode || 'unknown')).slice(0, 80);
+  switch (code) {
+    case 'disallowed_or_unknown_kind':
+      return `読取/編集以外のツール種別のため手動承認が必要です (${code})`;
+    case 'forbidden_input_field':
+      return `コマンド実行・外部URL・解析不能な入力を含むため手動承認が必要です (${code})`;
+    case 'missing_target_path':
+      return `対象ファイルパスが特定できないため手動承認が必要です (${code})`;
+    case 'missing_workspace_root':
+      return `ワークスペースルートが未設定のため手動承認が必要です (${code})`;
+    case 'path_outside_workspace':
+      return `ワークスペース外または不正なパスが指定されたため手動承認が必要です (${code})`;
+    case 'protected_git_path':
+      return `.git 保護対象パスへの操作のため手動承認が必要です (${code})`;
+    case 'no_allow_once_option':
+      return `エージェントが allow_once オプションを提示していないため手動承認が必要です (${code})`;
+    default:
+      return `安全確認のため手動承認が必要です (${code})`;
+  }
 }
 
 function getApplicationSetting(cfg, key, fallback) {
@@ -374,7 +456,7 @@ class AcpChatViewProvider {
     this.reportHostEvent = opts.reportHostEvent || (() => {});
     this.reportHostSpan = opts.reportHostSpan || null;
     this.writeHostClipboard = opts.writeHostClipboard || null;
-    this.extensionVersion = (options && options.extensionVersion) || '0.10.3';
+    this.extensionVersion = (options && options.extensionVersion) || '0.10.4';
     this.extensionContext = opts.extensionContext || null;
     this.snapshotProvider = opts.snapshotProvider || null;
 
@@ -415,6 +497,7 @@ class AcpChatViewProvider {
     this.isPrompting = false;
     this.availableCommands = [];
     this.configOptions = [];
+    this.modes = null;
     this.sessionTitle = '';
     this.pendingAttachments = [];
 
@@ -423,6 +506,7 @@ class AcpChatViewProvider {
     this.activeTurnId = null;
     this.activeTurnRecord = null;
     this.turnSnapshots = new Map();
+    this.toolCallMetadataCache = new Map();
     this.promptQueue = [];
     this.nextQueueSeq = 1;
     this.implicitContextEnabled = true;
@@ -432,6 +516,34 @@ class AcpChatViewProvider {
     this.currentSessionTurns = [];
     this.remoteSessionsCache = new Map();
     this._turnCancelled = false;
+  }
+
+  _clearToolCallMetaCache() {
+    this.toolCallMetadataCache.clear();
+  }
+
+  _getCachedToolCallMeta(toolCallId) {
+    if (!toolCallId) return null;
+    const key = String(toolCallId);
+    if (!this.toolCallMetadataCache.has(key)) return null;
+    const val = this.toolCallMetadataCache.get(key);
+    this.toolCallMetadataCache.delete(key);
+    this.toolCallMetadataCache.set(key, val);
+    return val;
+  }
+
+  _setCachedToolCallMeta(toolCallId, meta) {
+    if (!toolCallId || !meta || typeof meta !== 'object') return;
+    const key = String(toolCallId);
+    if (this.toolCallMetadataCache.has(key)) {
+      this.toolCallMetadataCache.delete(key);
+    }
+    this.toolCallMetadataCache.set(key, meta);
+    while (this.toolCallMetadataCache.size > MAX_TOOL_CALL_CACHE) {
+      const oldestKey = this.toolCallMetadataCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.toolCallMetadataCache.delete(oldestKey);
+    }
   }
 
   isViewVisible() {
@@ -464,6 +576,8 @@ class AcpChatViewProvider {
       this._finalizeActiveTurnAsInterrupted();
       this.promptQueue = [];
       this._cancelAllPendingPermissions();
+      this._clearToolCallMetaCache();
+      this.modes = null;
       if (this.client) {
         this.client.dispose().catch(() => {});
         this.client = null;
@@ -736,6 +850,8 @@ class AcpChatViewProvider {
     this._finalizeActiveTurnAsInterrupted();
     this.promptQueue = [];
     this._cancelAllPendingPermissions();
+    this._clearToolCallMetaCache();
+    this.modes = null;
     if (this.client) {
       await this.client.dispose();
       this.client = null;
@@ -848,6 +964,7 @@ class AcpChatViewProvider {
       sessionId: this.client ? this.client.sessionId : null,
       agentInfo: this.client ? this.client.agentInfo : null,
       sessionTitle: this.sessionTitle,
+      modes: this.modes,
       configOptions: this.configOptions,
       commands: this.availableCommands,
       attachments: this.pendingAttachments.map(({ id, label }) => ({ id, label })),
@@ -1263,6 +1380,8 @@ class AcpChatViewProvider {
     const myGen = ++this.sessionGen;
     this.promptQueue = [];
     this._post({ type: 'queue', items: [] });
+    this._clearToolCallMetaCache();
+    this.modes = null;
     this.activeAgentId = record.agentId || this.activeAgentId;
     await this._disconnectClient();
     if (myGen !== this.sessionGen) return;
@@ -1308,7 +1427,17 @@ class AcpChatViewProvider {
     if (
       vscode.workspace &&
       vscode.workspace.isTrusted === false &&
-      ['connect', 'newSession', 'sendPrompt', 'runInstall', 'runLogin', 'setConfigOption'].includes(msg.type)
+      [
+        'connect',
+        'newSession',
+        'sendPrompt',
+        'runInstall',
+        'runLogin',
+        'setConfigOption',
+        'setMode',
+        'switchToAllowAllSession',
+        'switchToAutoSession',
+      ].includes(msg.type)
     ) {
       this._post({ type: 'error', message: 'Trust this workspace before starting an ACP agent.' });
       return;
@@ -1336,6 +1465,8 @@ class AcpChatViewProvider {
           this.currentLocalSessionId = null;
           this.pendingHandoffContext = '';
           this.currentSessionTurns = [];
+          this._clearToolCallMetaCache();
+          this.modes = null;
           await this._disconnectClient();
           if (myGen !== this.sessionGen) return;
           shouldReconnect = wasConnected && (!vscode.workspace || vscode.workspace.isTrusted !== false);
@@ -1371,6 +1502,20 @@ class AcpChatViewProvider {
       case 'switchToAutoSession': {
         this.permissionMode = 'auto';
         this._post({ type: 'permissionMode', mode: 'auto' });
+        if (msg.permId && msg.optionId) {
+          this._resolvePermission(String(msg.permId), String(msg.optionId));
+        }
+        return;
+      }
+
+      case 'switchToAllowAllSession': {
+        this.permissionMode = 'allowAll';
+        this._post({ type: 'permissionMode', mode: 'allowAll' });
+        this.reportHostEvent(
+          'INFO',
+          'ext.acp',
+          'Switched ACP permission mode to allowAll (session-only)'
+        );
         if (msg.permId && msg.optionId) {
           this._resolvePermission(String(msg.permId), String(msg.optionId));
         }
@@ -1425,6 +1570,16 @@ class AcpChatViewProvider {
         return;
       }
 
+      case 'setMode': {
+        if (!this.client || !this.client.connected) return;
+        const modeId = String(msg.modeId || '').trim();
+        if (!modeId) return;
+        const updated = await this.client.setMode(modeId);
+        this.modes = updated || null;
+        this._post({ type: 'modes', modes: this.modes });
+        return;
+      }
+
       case 'connect':
         await this._ensureConnected(true);
         return;
@@ -1436,6 +1591,8 @@ class AcpChatViewProvider {
         this.currentLocalSessionId = null;
         this.pendingHandoffContext = '';
         this.currentSessionTurns = [];
+        this._clearToolCallMetaCache();
+        this.modes = null;
         await this._disconnectClient();
         if (myGen !== this.sessionGen) return;
         this._post({ type: 'cleared' });
@@ -1609,11 +1766,13 @@ class AcpChatViewProvider {
     const disconnectGen = this.sessionGen;
     this._finalizeActiveTurnAsInterrupted();
     this._cancelAllPendingPermissions();
+    this._clearToolCallMetaCache();
     if (!opts.preservePrompting) {
       this.isPrompting = false;
     }
     this.availableCommands = [];
     this.configOptions = [];
+    this.modes = null;
     this.sessionTitle = '';
     if (this.client) {
       const old = this.client;
@@ -1621,6 +1780,7 @@ class AcpChatViewProvider {
       await old.dispose();
     }
     if (disconnectGen === this.sessionGen) {
+      this._post({ type: 'modes', modes: null });
       this._post({ type: 'configOptions', items: [] });
       this._post({ type: 'status', state: 'disconnected', message: '未接続' });
     }
@@ -1699,6 +1859,11 @@ class AcpChatViewProvider {
       if (this.client !== client) return;
       const update = params && params.update ? params.update : null;
       if (!update) return;
+
+      const updateSessionId = params && params.sessionId ? String(params.sessionId) : '';
+      const activeSessionId = client && client.sessionId ? String(client.sessionId) : '';
+      const sessionMatches = !updateSessionId || !activeSessionId || updateSessionId === activeSessionId;
+
       if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
         this.availableCommands = update.availableCommands.map((c) => ({
           name: String(c.name || ''),
@@ -1706,18 +1871,29 @@ class AcpChatViewProvider {
         }));
       } else if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
         this.configOptions = update.configOptions;
+      } else if (update.sessionUpdate === 'current_mode_update') {
+        if (sessionMatches) {
+          const nextModeId = update.currentModeId !== undefined ? update.currentModeId : update.modeId;
+          if (nextModeId !== undefined && nextModeId !== null) {
+            if (!this.modes || typeof this.modes !== 'object') {
+              this.modes = { currentModeId: String(nextModeId), availableModes: [] };
+            } else {
+              this.modes = { ...this.modes, currentModeId: String(nextModeId) };
+            }
+            this._post({ type: 'modes', modes: this.modes });
+          }
+        }
       } else if (update.sessionUpdate === 'session_info_update' && update.title) {
         this.sessionTitle = String(update.title);
         this._persistCurrentSession(client.sessionId);
-      } else if (this.activeTurnRecord) {
-        if (update.sessionUpdate === 'agent_message_chunk' && update.content) {
-          const textChunk = update.content.text || (update.content.resource && update.content.resource.text) || '';
-          if (textChunk) {
-            this.activeTurnRecord.assistantText += textChunk;
-          }
-        } else if (update.sessionUpdate === 'agent_thought_chunk' && update.content && update.content.text) {
-          this.activeTurnRecord.thoughtText += update.content.text;
-        } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        if (sessionMatches && update.toolCallId) {
+          const cacheId = String(update.toolCallId);
+          const prevMeta = this._getCachedToolCallMeta(cacheId);
+          const mergedMeta = mergeToolCallMetadata(prevMeta, update);
+          this._setCachedToolCallMeta(cacheId, mergedMeta);
+        }
+        if (this.activeTurnRecord) {
           const tid = String(update.toolCallId || ('tool-' + this.activeTurnRecord.tools.length));
           let existing = this.activeTurnRecord.tools.find((t) => t.id === tid);
           if (!existing) {
@@ -1726,6 +1902,15 @@ class AcpChatViewProvider {
           }
           if (update.title || update.name) existing.title = String(update.title || update.name);
           if (update.status) existing.status = String(update.status);
+        }
+      } else if (this.activeTurnRecord) {
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content) {
+          const textChunk = update.content.text || (update.content.resource && update.content.resource.text) || '';
+          if (textChunk) {
+            this.activeTurnRecord.assistantText += textChunk;
+          }
+        } else if (update.sessionUpdate === 'agent_thought_chunk' && update.content && update.content.text) {
+          this.activeTurnRecord.thoughtText += update.content.text;
         }
       }
       this._post({ type: 'sessionUpdate', update });
@@ -1751,8 +1936,11 @@ class AcpChatViewProvider {
         this.client = null;
         this.isPrompting = false;
         this.configOptions = [];
+        this.modes = null;
         this.sessionTitle = '';
         this._cancelAllPendingPermissions();
+        this._clearToolCallMetaCache();
+        this._post({ type: 'modes', modes: null });
         this._post({ type: 'configOptions', items: [] });
         this._post({
           type: 'status',
@@ -1775,6 +1963,7 @@ class AcpChatViewProvider {
         return null;
       }
       client.loadedSession = Boolean(info && info.loadedSession);
+      this.modes = info && info.modes ? info.modes : null;
       this.configOptions = Array.isArray(info.configOptions) ? info.configOptions : [];
       const title = (info.agentInfo && (info.agentInfo.title || info.agentInfo.name)) || spec.label;
       const version = info.agentInfo && info.agentInfo.version ? ' v' + info.agentInfo.version : '';
@@ -1783,6 +1972,10 @@ class AcpChatViewProvider {
         state: 'connected',
         message: `${title}${version}`,
         sessionId: info.sessionId,
+      });
+      this._post({
+        type: 'modes',
+        modes: this.modes,
       });
       this._post({
         type: 'configOptions',
@@ -2065,24 +2258,56 @@ class AcpChatViewProvider {
     if (vscode.workspace && vscode.workspace.isTrusted === false) {
       return Promise.resolve({ outcome: { outcome: 'cancelled' } });
     }
-    const options = Array.isArray(params && params.options) ? params.options : [];
-    const toolCall = (params && params.toolCall) || {};
-    const autoCheck = classifyAutoApprove(params, getWorkspaceRoot());
+    const reqSessionId = params && params.sessionId ? String(params.sessionId) : '';
+    const activeSessionId = this.client && this.client.sessionId ? String(this.client.sessionId) : '';
+    const sessionMatches = !reqSessionId || !activeSessionId || reqSessionId === activeSessionId;
+    const rawToolCall = (params && params.toolCall && typeof params.toolCall === 'object') ? params.toolCall : {};
+    const toolCallId = rawToolCall.toolCallId ? String(rawToolCall.toolCallId) : '';
+    const cachedMeta = sessionMatches && toolCallId ? this._getCachedToolCallMeta(toolCallId) : null;
+    const mergedParams = mergeToolCallParams(params, cachedMeta);
+
+    const options = Array.isArray(mergedParams && mergedParams.options) ? mergedParams.options : [];
+    const toolCall = (mergedParams && mergedParams.toolCall) || {};
+    const autoCheck = classifyAutoApprove(mergedParams, getWorkspaceRoot());
+    const kind = typeof toolCall.kind === 'string' ? toolCall.kind.trim() : '';
+    const redactedShortTitle = redactSensitiveText(toolCall.title || toolCall.name || 'ツール実行').slice(0, 120);
 
     if (this.permissionMode === 'allowAll') {
-      const allow = options.find((o) => o && (o.kind === 'allow_once' || o.kind === 'allow_always'));
+      const allow = selectAllowOptionForMode(options, 'allowAll');
       if (allow) {
+        if (autoCheck.allowed !== true) {
+          this.reportHostEvent(
+            'INFO',
+            'ext.acp',
+            `Auto-approved tool permission mode=allowAll kind=${kind || 'unknown'} title=${redactedShortTitle}`
+          );
+        }
         return Promise.resolve({
           outcome: { outcome: 'selected', optionId: allow.optionId },
         });
       }
-    } else if (this.permissionMode === 'auto' && autoCheck.allowed === true) {
-      const allow = options.find((o) => o && o.kind === 'allow_once');
-      if (allow) {
-        return Promise.resolve({
-          outcome: { outcome: 'selected', optionId: allow.optionId },
-        });
+    }
+
+    let autoReason = '';
+    let autoReasonLabel = '';
+    if (this.permissionMode === 'auto') {
+      if (autoCheck.allowed === true) {
+        const allow = selectAllowOptionForMode(options, 'auto');
+        if (allow) {
+          return Promise.resolve({
+            outcome: { outcome: 'selected', optionId: allow.optionId },
+          });
+        }
+        autoReason = 'no_allow_once_option';
+      } else {
+        autoReason = autoCheck.reason || 'disallowed_or_unknown_kind';
       }
+      autoReasonLabel = formatAutoFallbackReason(autoReason);
+      this.reportHostEvent(
+        'INFO',
+        'ext.acp',
+        `Auto mode fallback reason=${autoReason} kind=${kind || 'unknown'} title=${redactedShortTitle}`
+      );
     }
 
     return new Promise((resolve) => {
@@ -2092,7 +2317,10 @@ class AcpChatViewProvider {
         type: 'permissionRequest',
         permId,
         title: toolCall.title || toolCall.name || 'ツール実行の承認',
-        kind: toolCall.kind || '',
+        kind,
+        permissionMode: this.permissionMode,
+        autoReason,
+        autoReasonLabel,
         rawInput:
           toolCall.rawInput !== undefined
             ? JSON.stringify(toolCall.rawInput, null, 2).slice(0, 1200)
@@ -2171,8 +2399,9 @@ class AcpChatViewProvider {
 <style nonce="${nonce}">
   :root {
     --bg: var(--vscode-sideBar-background, #000000);
-    --surface: #0a0d12;
+    --surface: #070a0f;
     --card: #0d1117;
+    --bubble: #0d1624;
     --fg: var(--vscode-editor-foreground, #f3f4f6);
     --muted: #9ca3af;
     --border: var(--vscode-panel-border, #1f2937);
@@ -2189,31 +2418,34 @@ class AcpChatViewProvider {
     font-size: 13px; font-weight: 500; line-height: 1.5;
     overflow: hidden;
   }
-  .root { display: flex; flex-direction: column; height: 100vh; position: relative; }
+  .hidden { display: none; }
+  .root { display: flex; flex-direction: column; height: 100vh; position: relative; background: var(--bg); }
   .header-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 6px 8px; border-bottom: 1px solid var(--border); background: #05070a;
+    padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--bg);
     min-height: 34px;
   }
-  .header-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+  .header-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }
   .header-title {
     font-size: 12px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .header-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+  .header-actions { display: flex; align-items: center; gap: 2px; flex: none; }
   .icon-btn {
-    background: var(--card); color: var(--fg); border: 1px solid var(--border);
-    border-radius: 5px; padding: 2px 6px; font-size: 12px; cursor: pointer; line-height: 1.3;
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    border-radius: 6px; padding: 4px 5px; font-size: 12px; cursor: pointer;
+    line-height: 1; display: inline-flex; align-items: center; justify-content: center;
   }
+  .icon-btn:hover { color: var(--fg); background: var(--card); border-color: var(--border); }
   .config-bar, .history-panel {
     display: none; flex-wrap: wrap; gap: 6px; align-items: center;
-    padding: 6px 8px; border-bottom: 1px solid var(--border); background: #030508;
+    padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface);
   }
   .config-bar.visible, .history-panel.visible { display: flex; }
   .history-panel { flex-direction: column; align-items: stretch; max-height: 220px; overflow-y: auto; }
   .history-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
   .history-item {
     display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 4px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--card);
+    padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--card);
   }
   .history-item-btn {
     flex: 1 1 auto; text-align: left; background: transparent; border: none; color: var(--fg);
@@ -2223,9 +2455,9 @@ class AcpChatViewProvider {
   .cfg-item {
     display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted);
   }
-  .cfg-item select, .composer select, .composer button, .banner button, .perm-bar button, .changes-bar button, .queue-bar button, .slash-hints button {
+  .cfg-item select, .composer-box select, .composer-box button, .banner button, .perm-bar button, .changes-bar button, .queue-bar button, .slash-hints button {
     background: var(--card); color: var(--fg); border: 1px solid var(--border);
-    border-radius: 5px; padding: 3px 7px; font-size: 11px; font-weight: 500; cursor: pointer;
+    border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 500; cursor: pointer;
   }
   button:hover { border-color: var(--accent); }
   button.primary { border-color: var(--accent); color: #ffffff; background: #0c2638; }
@@ -2234,8 +2466,25 @@ class AcpChatViewProvider {
   .dot.connected { background: var(--ok); }
   .dot.connecting { background: var(--warn); }
   .messages-wrap { flex: 1 1 auto; position: relative; min-height: 0; display: flex; flex-direction: column; }
+  .empty-state {
+    flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 24px 16px; gap: 10px;
+  }
+  #emptyState.hidden { display: none; }
+  .empty-hero {
+    width: 44px; height: 44px; border-radius: 12px; background: var(--card); border: 1px solid var(--border);
+    color: var(--accent); display: flex; align-items: center; justify-content: center;
+  }
+  .empty-title { font-size: 15px; font-weight: 600; color: var(--fg); }
+  .empty-sub { font-size: 12px; color: var(--muted); max-width: 280px; }
+  .empty-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 4px; }
+  .starter-chip {
+    background: var(--card); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 14px; padding: 4px 10px; font-size: 11px; cursor: pointer;
+  }
+  .starter-chip:hover { border-color: var(--accent); color: #ffffff; }
   .messages {
-    flex: 1 1 auto; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px;
+    flex: 1 1 auto; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 12px;
   }
   .jump-latest {
     display: none; position: absolute; right: 12px; bottom: 10px; z-index: 5;
@@ -2243,31 +2492,83 @@ class AcpChatViewProvider {
     border-radius: 14px; padding: 4px 10px; font-size: 11px; cursor: pointer;
   }
   .jump-latest.visible { display: inline-flex; align-items: center; gap: 4px; }
-  .msg {
-    border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; background: var(--surface);
-    word-break: break-word;
+  .msg { word-break: break-word; }
+  .msg.user {
+    align-self: flex-end; max-width: 92%;
+    border: 1px solid #1e293b; border-radius: 10px; padding: 8px 11px; background: var(--bubble);
   }
-  .msg.user { border-left: 3px solid var(--accent); background: #07111a; }
-  .msg.assistant { border-left: 3px solid #64748b; }
-  .msg.system { border-color: #374151; font-size: 12px; color: var(--muted); }
-  .msg.error { border-color: var(--err); color: #fecaca; }
-  .msg-role { font-size: 11px; color: var(--accent); margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; }
+  .msg.assistant {
+    background: transparent; border: none; padding: 2px 0;
+  }
+  .msg.system {
+    border: 1px solid #374151; border-radius: 8px; padding: 7px 10px;
+    background: var(--surface); font-size: 12px; color: var(--muted);
+  }
+  .msg.error {
+    border: 1px solid var(--err); border-radius: 8px; padding: 7px 10px;
+    background: #1a0707; color: #fecaca;
+  }
+  .msg-role {
+    font-size: 11px; color: var(--accent); margin-bottom: 4px;
+    display: flex; justify-content: space-between; align-items: center; font-weight: 600;
+  }
+  .assistant-head { color: #e2e8f0; }
+  .user-atts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .user-att-pill {
+    font-size: 10px; color: var(--accent); background: #09131d;
+    border: 1px solid #1e3a5f; border-radius: 10px; padding: 1px 7px;
+  }
   .msg-body { white-space: pre-wrap; }
   .msg-body h1, .msg-body h2, .msg-body h3 { margin: 6px 0 4px 0; color: #ffffff; line-height: 1.3; }
   .msg-body h1 { font-size: 15px; }
   .msg-body h2 { font-size: 14px; }
   .msg-body h3 { font-size: 13px; }
-  .msg-body ul { margin: 4px 0; padding-left: 18px; }
+  .msg-body ul, .msg-body ol { margin: 4px 0; padding-left: 20px; }
   .msg-body li { margin: 2px 0; }
+  .msg-body blockquote {
+    margin: 6px 0; padding: 4px 10px; border-left: 3px solid var(--accent);
+    background: var(--surface); color: #cbd5e1; border-radius: 0 5px 5px 0;
+  }
+  .msg-body hr { border: none; border-top: 1px solid var(--border); margin: 8px 0; }
+  .msg-body a { color: var(--accent); text-decoration: underline; }
   .msg-body code.inline-code {
     background: #000000; border: 1px solid var(--border); border-radius: 4px;
     padding: 0 4px; font-family: var(--vscode-editor-font-family, monospace); font-size: 12px;
   }
+  .msg-footer { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+  .msg-footer.hidden { display: none; }
+  .footer-btn {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 5px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+  }
+  .footer-btn:hover { color: var(--fg); border-color: var(--accent); }
   .thinking-pill {
-    display: none; font-size: 11px; color: var(--accent); margin-top: 4px;
+    display: none; font-size: 11px; color: var(--accent); margin-bottom: 4px;
   }
   .thinking-pill.visible { display: block; }
-  .code-wrap { margin: 6px 0; border: 1px solid var(--border); border-radius: 5px; background: #000000; overflow: hidden; }
+  .work-timeline {
+    margin: 4px 0 6px 0; border: 1px solid var(--border); border-radius: 7px;
+    padding: 4px 8px; background: var(--surface);
+  }
+  .work-timeline.hidden { display: none; }
+  .work-summary {
+    cursor: pointer; font-size: 11px; color: var(--muted); font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .work-body { margin-top: 5px; display: flex; flex-direction: column; gap: 4px; }
+  .thought-section.hidden { display: none; }
+  .thought-body { margin-top: 2px; color: var(--muted); font-size: 12px; }
+  .steps-list { display: flex; flex-direction: column; gap: 4px; }
+  .step-item {
+    border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; background: var(--card);
+  }
+  .step-head { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .step-icon { font-weight: 700; flex: none; }
+  .step-icon.step-ok { color: var(--ok); }
+  .step-icon.step-run { color: var(--accent); }
+  .step-icon.step-err { color: var(--err); }
+  .step-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .code-wrap { margin: 6px 0; border: 1px solid var(--border); border-radius: 6px; background: #000000; overflow: hidden; }
   .code-head {
     display: flex; justify-content: space-between; align-items: center; gap: 6px;
     padding: 3px 8px; background: #0c1017; border-bottom: 1px solid var(--border); font-size: 11px; color: var(--muted);
@@ -2279,13 +2580,14 @@ class AcpChatViewProvider {
   }
   .code-wrap pre { margin: 0; padding: 8px; overflow-x: auto; font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; }
   details.thought, details.tool {
-    margin-top: 4px; border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px; background: #040609;
+    margin-top: 4px; border: 1px solid var(--border); border-radius: 5px; padding: 3px 7px; background: #040609;
   }
   details summary {
     cursor: pointer; font-size: 11px; color: var(--muted);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .tool-status { font-size: 11px; margin-left: 6px; color: var(--accent); }
+  .tool-output { white-space: pre-wrap; font-size: 11px; margin: 6px 0 0 0; }
   .tool-loc, .file-link {
     display: inline; font-size: 12px; color: var(--accent);
     text-decoration: underline; cursor: pointer; background: none; border: none; padding: 0; font-family: inherit;
@@ -2293,33 +2595,90 @@ class AcpChatViewProvider {
   .tool-loc { display: inline-block; margin: 4px 6px 0 0; font-size: 11px; }
   .banner {
     margin: 6px 8px 0 8px; padding: 8px 10px; border: 1px solid var(--accent);
-    border-radius: 6px; background: #061522; display: none; flex-direction: column; gap: 6px;
+    border-radius: 8px; background: #061522; display: none; flex-direction: column; gap: 6px;
   }
   .banner.visible { display: flex; }
   .banner-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  #installBtn.hidden, #loginBtn.hidden { display: none; }
   .perm-bar {
     display: none; flex-direction: column; gap: 6px; padding: 8px 10px;
-    border-top: 2px solid var(--warn); background: #161105;
+    margin: 0 8px 6px 8px; border: 1px solid var(--warn); border-radius: 8px; background: #141005;
   }
   .perm-bar.visible { display: flex; }
+  .perm-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .perm-kind {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--warn); background: #261b04; border: 1px solid var(--warn);
+    border-radius: 10px; padding: 1px 7px;
+  }
+  #permKind.hidden, #permReason.hidden, #permInput.hidden { display: none; }
+  .perm-reason {
+    font-size: 11px; color: #fde68a; background: #201604;
+    border-left: 2px solid var(--warn); padding: 4px 7px; border-radius: 4px;
+  }
   .perm-input {
     max-height: 110px; overflow: auto; font-family: monospace; font-size: 11px;
-    background: #000; border: 1px solid var(--border); padding: 6px; white-space: pre-wrap;
+    background: #000000; border: 1px solid var(--border); border-radius: 5px; padding: 6px; white-space: pre-wrap;
   }
   .perm-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-  .queue-bar, .changes-bar {
-    display: none; flex-wrap: wrap; align-items: center; gap: 6px;
-    padding: 5px 8px; border-top: 1px solid var(--border); background: #050910; font-size: 11px;
+  .changes-bar {
+    display: none; flex-direction: column; gap: 5px;
+    margin: 0 8px 6px 8px; padding: 7px 9px;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--card); font-size: 11px;
   }
-  .queue-bar.visible, .changes-bar.visible { display: flex; }
+  .changes-bar.visible { display: flex; }
+  .changes-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .changes-summary { color: var(--ok); font-weight: 600; }
+  .changes-summary.undone { color: var(--muted); }
+  .changes-actions { display: flex; gap: 5px; }
+  .changes-list { display: flex; flex-direction: column; gap: 3px; }
+  .change-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .change-row-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+  .change-badge {
+    font-size: 10px; font-weight: 700; width: 16px; height: 16px; border-radius: 4px;
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+  }
+  .change-badge.badge-add { color: var(--ok); background: #082914; border: 1px solid #166534; }
+  .change-badge.badge-mod { color: var(--warn); background: #261b04; border: 1px solid #854d0e; }
+  .change-path {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--fg); font-family: var(--vscode-editor-font-family, monospace); font-size: 11px;
+  }
+  .queue-bar {
+    display: none; flex-wrap: wrap; align-items: center; gap: 6px;
+    margin: 0 8px 6px 8px; padding: 5px 8px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--surface); font-size: 11px;
+  }
+  .queue-bar.visible { display: flex; }
   .queue-item {
     display: inline-flex; align-items: center; gap: 4px; background: #0d1522;
     border: 1px solid var(--border); border-radius: 10px; padding: 1px 7px; max-width: 220px;
   }
   .queue-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chips-row {
+  .muted-note { color: var(--muted); font-size: 11px; }
+  .slash-hints {
+    display: none; flex-direction: column; gap: 2px; padding: 4px;
+    margin: 0 8px 4px 8px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--card); max-height: 180px; overflow-y: auto;
+  }
+  .slash-hints.visible { display: flex; }
+  .slash-hint-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    width: 100%; text-align: left; background: transparent; border: 1px solid transparent;
+    color: var(--fg); padding: 4px 8px; border-radius: 5px;
+  }
+  .slash-hint-item.active, .slash-hint-item:hover {
+    background: #0c2638; border-color: var(--accent); color: #ffffff;
+  }
+  .slash-hint-desc { color: var(--muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-box {
+    margin: 0 8px 8px 8px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--surface); display: flex; flex-direction: column;
+  }
+  .composer-box:focus-within { border-color: var(--accent); }
+  .composer-context-strip {
     display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
-    padding: 5px 8px 0 8px; background: #05070a; border-top: 1px solid var(--border);
+    padding: 6px 8px 0 8px;
   }
   .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
   .chip {
@@ -2329,30 +2688,41 @@ class AcpChatViewProvider {
   .chip.implicit { background: #09131d; border-color: #334155; cursor: pointer; color: var(--fg); }
   .chip.implicit.disabled { opacity: 0.45; text-decoration: line-through; }
   .chip button { border: none; background: transparent; color: var(--fg); padding: 0 2px; font-size: 12px; cursor: pointer; }
-  .slash-hints {
-    display: none; flex-wrap: wrap; gap: 4px; padding: 4px 8px;
-    border-top: 1px solid var(--border); background: #05070a;
+  .ctx-add-btn {
+    background: transparent; color: var(--muted); border: 1px dashed var(--border);
+    border-radius: 12px; padding: 2px 8px; font-size: 11px; cursor: pointer;
   }
-  .slash-hints.visible { display: flex; }
-  .composer {
-    padding: 6px 8px 8px 8px; background: #05070a;
-    display: flex; flex-direction: column; gap: 6px;
+  .composer-box textarea {
+    width: 100%; min-height: 44px; max-height: 150px; resize: none;
+    background: transparent; color: var(--fg); border: none;
+    padding: 7px 10px; font-family: inherit; font-size: 13px; font-weight: 500;
   }
-  .composer textarea {
-    width: 100%; min-height: 54px; max-height: 160px; resize: vertical;
-    background: #000000; color: var(--fg); border: 1px solid var(--border); border-radius: 6px;
-    padding: 7px 8px; font-family: inherit; font-size: 13px; font-weight: 500;
+  .composer-box textarea:focus { outline: none; }
+  .composer-footer {
+    display: flex; gap: 6px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    padding: 4px 8px 7px 8px;
   }
-  .composer textarea:focus { outline: none; border-color: var(--accent); }
-  .composer-row { display: flex; gap: 6px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
   .composer-left, .composer-right { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
-  .composer select { max-width: 150px; }
+  .pill-select {
+    max-width: 145px; border-radius: 12px; padding: 3px 7px; font-size: 11px;
+    background: var(--card); color: var(--fg); border: 1px solid var(--border);
+  }
+  #permSelect.perm-bypass {
+    border-color: var(--warn); color: var(--warn); background: #261b04; font-weight: 600;
+  }
+  .circle-btn {
+    width: 28px; height: 28px; border-radius: 50%; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 13px; line-height: 1;
+  }
   #setupDesc { font-size: 12px; color: var(--muted); white-space: pre-wrap; }
   #permTitle { color: var(--warn); font-weight: 600; }
   #stopBtn { display: none; }
   #stopBtn.visible { display: inline-block; }
   #implicitChip { display: none; }
   #implicitChip.visible { display: inline-flex; }
+  #modeSelect { display: none; }
+  #modeSelect.visible { display: inline-block; }
   #modelSelect { display: none; }
   #modelSelect.visible { display: inline-block; }
 </style>
@@ -2362,13 +2732,21 @@ class AcpChatViewProvider {
   <div class="header-bar">
     <div class="header-left">
       <span id="statusDot" class="dot"></span>
-      <span id="statusText" class="header-title">待機中</span>
+      <span id="statusText" class="header-title">Copilot (ACP)</span>
     </div>
     <div class="header-actions">
-      <button id="newBtn" class="icon-btn" title="新規セッション">+</button>
-      <button id="historyBtn" class="icon-btn" title="セッション履歴">🕒</button>
-      <button id="connectBtn" class="icon-btn" title="エージェント接続 / 再接続">↻</button>
-      <button id="settingsBtn" class="icon-btn" title="詳細設定・モデルオプション">⚙</button>
+      <button id="newBtn" class="icon-btn" title="New Chat (新規セッション)" aria-label="New Chat">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg>
+      </button>
+      <button id="historyBtn" class="icon-btn" title="History (セッション履歴)" aria-label="History">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.3"/></svg>
+      </button>
+      <button id="connectBtn" class="icon-btn" title="Reconnect (エージェント接続 / 再接続)" aria-label="Reconnect">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13 5.5A5.5 5.5 0 0 0 3.7 4.2M3 2.5v3h3"/><path d="M3 10.5A5.5 5.5 0 0 0 12.3 11.8M13 13.5v-3h-3"/></svg>
+      </button>
+      <button id="settingsBtn" class="icon-btn" title="Settings (詳細設定・モデルオプション)" aria-label="Settings">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9"/></svg>
+      </button>
     </div>
   </div>
   <div id="configBar" class="config-bar"></div>
@@ -2383,37 +2761,54 @@ class AcpChatViewProvider {
     </div>
   </div>
   <div class="messages-wrap">
+    <div id="emptyState" class="empty-state">
+      <div class="empty-hero" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>
+      </div>
+      <div class="empty-title">KuCode Copilot Chat</div>
+      <div class="empty-sub">Ask questions, fix diagnostics, or edit workspace files with ACP agents.</div>
+      <div class="empty-chips">
+        <button id="chipExplainBtn" class="starter-chip">Explain active file</button>
+        <button id="chipFixDiagBtn" class="starter-chip">Fix diagnostics</button>
+        <button id="chipReviewBtn" class="starter-chip">Review changes</button>
+      </div>
+    </div>
     <div id="messages" class="messages"></div>
-    <button id="jumpLatestBtn" class="jump-latest">↓ 最新へ</button>
+    <button id="jumpLatestBtn" class="jump-latest">↓ Latest</button>
   </div>
   <div id="permBar" class="perm-bar">
-    <div id="permTitle"></div>
+    <div id="permHeader" class="perm-header">
+      <div id="permTitle"></div>
+      <span id="permKind" class="perm-kind hidden"></span>
+    </div>
+    <div id="permReason" class="perm-reason hidden"></div>
     <div id="permInput" class="perm-input"></div>
     <div id="permActions" class="perm-actions"></div>
   </div>
   <div id="changesBar" class="changes-bar"></div>
   <div id="queueBar" class="queue-bar"></div>
   <div id="slashHints" class="slash-hints"></div>
-  <div class="chips-row">
-    <button id="implicitChip" class="chip implicit" title="アクティブエディタの自動コンテキスト切替"></button>
-    <div id="chips" class="chips"></div>
-    <button id="attachBtn" class="icon-btn" title="コンテキストを追加 (#file / #selection / #problems / #tabs)">+ コンテキスト</button>
-  </div>
-  <div class="composer">
-    <textarea id="promptInput" placeholder="質問や指示を入力... (Enter: 送信 / Shift+Enter: 改行 / # コンテキスト / / コマンド)"></textarea>
-    <div class="composer-row">
+  <div class="composer-box">
+    <div class="composer-context-strip">
+      <button id="implicitChip" class="chip implicit" title="アクティブエディタの自動コンテキスト切替"></button>
+      <div id="chips" class="chips"></div>
+      <button id="attachBtn" class="ctx-add-btn" title="コンテキストを追加 (#file / #selection / #problems / #tabs)">+ Context</button>
+    </div>
+    <textarea id="promptInput" rows="2" placeholder="Ask Copilot or type / for commands, # for context..."></textarea>
+    <div class="composer-footer">
       <div class="composer-left">
-        <select id="permSelect" title="ツール権限モード">
-          <option value="ask">Ask</option>
-          <option value="auto">Auto</option>
-          <option value="allowAll">All</option>
+        <select id="permSelect" class="pill-select" title="ツール権限モード">
+          <option value="ask">Ask (都度確認)</option>
+          <option value="auto">Auto (読取・編集)</option>
+          <option value="allowAll">Bypass (コマンド含む)</option>
         </select>
-        <select id="agentSelect" title="ACP エージェント切替"></select>
-        <select id="modelSelect" title="モデル切替"></select>
+        <select id="agentSelect" class="pill-select" title="ACP エージェント切替"></select>
+        <select id="modeSelect" class="pill-select" title="エージェントモード切替"></select>
+        <select id="modelSelect" class="pill-select" title="モデル切替"></select>
       </div>
       <div class="composer-right">
-        <button id="stopBtn" class="danger" title="停止">■</button>
-        <button id="sendBtn" class="primary" title="送信 / キュー追加">↑</button>
+        <button id="stopBtn" class="circle-btn danger" title="停止">■</button>
+        <button id="sendBtn" class="circle-btn primary" title="送信 / キュー追加">↑</button>
       </div>
     </div>
   </div>
@@ -2423,6 +2818,7 @@ class AcpChatViewProvider {
   const vscode = acquireVsCodeApi();
   const agentSelect = document.getElementById('agentSelect');
   const permSelect = document.getElementById('permSelect');
+  const modeSelect = document.getElementById('modeSelect');
   const modelSelect = document.getElementById('modelSelect');
   const connectBtn = document.getElementById('connectBtn');
   const newBtn = document.getElementById('newBtn');
@@ -2438,10 +2834,17 @@ class AcpChatViewProvider {
   const installBtn = document.getElementById('installBtn');
   const loginBtn = document.getElementById('loginBtn');
   const recheckBtn = document.getElementById('recheckBtn');
+  const emptyState = document.getElementById('emptyState');
+  const chipExplainBtn = document.getElementById('chipExplainBtn');
+  const chipFixDiagBtn = document.getElementById('chipFixDiagBtn');
+  const chipReviewBtn = document.getElementById('chipReviewBtn');
   const messagesEl = document.getElementById('messages');
   const jumpLatestBtn = document.getElementById('jumpLatestBtn');
   const permBar = document.getElementById('permBar');
+  const permHeader = document.getElementById('permHeader');
   const permTitle = document.getElementById('permTitle');
+  const permKind = document.getElementById('permKind');
+  const permReason = document.getElementById('permReason');
   const permInput = document.getElementById('permInput');
   const permActions = document.getElementById('permActions');
   const changesBar = document.getElementById('changesBar');
@@ -2470,6 +2873,9 @@ class AcpChatViewProvider {
   let promptHistory = [];
   let promptHistoryIndex = -1;
   let promptDraft = '';
+  let currentUndoBtn = null;
+  let currentHintItems = [];
+  let activeHintIndex = -1;
 
   const MENTION_KINDS = [
     { token: '#file', kind: 'file', desc: 'ワークスペースファイル' },
@@ -2477,6 +2883,17 @@ class AcpChatViewProvider {
     { token: '#problems', kind: 'problems', desc: '診断・エラー' },
     { token: '#tabs', kind: 'tabs', desc: '開いているタブ' },
   ];
+
+  function syncEmptyState() {
+    if (!emptyState) return;
+    emptyState.classList.toggle('hidden', messagesEl.children.length > 0);
+  }
+
+  function applyPermissionModeUi(mode) {
+    const nextMode = mode || 'ask';
+    permSelect.value = nextMode;
+    permSelect.classList.toggle('perm-bypass', nextMode === 'allowAll');
+  }
 
   function scrollBottom(force) {
     if (force || isNearBottom) {
@@ -2531,6 +2948,29 @@ class AcpChatViewProvider {
         sel.appendChild(o);
       }
     }
+  }
+
+  function renderModes(modesObj) {
+    modeSelect.textContent = '';
+    const list = modesObj && Array.isArray(modesObj.availableModes) ? modesObj.availableModes : [];
+    if (list.length === 0) {
+      modeSelect.classList.remove('visible');
+      return;
+    }
+    const cur = modesObj.currentModeId ? String(modesObj.currentModeId) : '';
+    for (const m of list) {
+      if (!m || !m.id) continue;
+      const opt = document.createElement('option');
+      opt.value = String(m.id);
+      opt.textContent = m.name || m.id;
+      if (String(m.id) === cur) opt.selected = true;
+      modeSelect.appendChild(opt);
+    }
+    if (cur) {
+      modeSelect.value = cur;
+    }
+    const count = modeSelect.options ? modeSelect.options.length : modeSelect.children.length;
+    modeSelect.classList.toggle('visible', count > 0);
   }
 
   function renderConfigOptions(items) {
@@ -2596,28 +3036,44 @@ class AcpChatViewProvider {
 
   function appendInlineFormatted(parent, line) {
     const str = String(line || '');
-    const tokenRe = /(https?:\\/\\/[^\\s)]+)|\`([^\`]+)\`|\\*\\*([^*]+)\\*\\*|((?:[A-Za-z0-9_.-]+\\/)*[A-Za-z0-9_.-]+\\.(?:js|cjs|mjs|ts|tsx|jsx|kt|kts|java|py|rb|go|rs|c|cc|cpp|h|hpp|sh|bash|zsh|json|yaml|yml|toml|xml|html|css|scss|md|txt|sql|gradle|properties)(?::(\\d+))?)/g;
+    const tokenRe = /\\[([^\\]]+)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)|(https?:\\/\\/[^\\s)]+)|\`([^\`]+)\`|\\*\\*([^*]+)\\*\\*|\\*([^*]+)\\*|((?:[A-Za-z0-9_.-]+\\/)*[A-Za-z0-9_.-]+\\.(?:js|cjs|mjs|ts|tsx|jsx|kt|kts|java|py|rb|go|rs|c|cc|cpp|h|hpp|sh|bash|zsh|json|yaml|yml|toml|xml|html|css|scss|md|txt|sql|gradle|properties)(?::(\\d+))?)/g;
     let lastIdx = 0;
     let match;
     while ((match = tokenRe.exec(str)) !== null) {
       if (match.index > lastIdx) {
         parent.appendChild(document.createTextNode(str.slice(lastIdx, match.index)));
       }
-      if (match[1]) {
-        parent.appendChild(document.createTextNode(match[1]));
-      } else if (match[2] !== undefined) {
+      if (match[1] !== undefined && match[2] !== undefined) {
+        const linkLabel = match[1];
+        const linkUrl = match[2];
+        if (/^https?:\\/\\//i.test(linkUrl)) {
+          const anchor = document.createElement('a');
+          anchor.setAttribute('href', linkUrl);
+          anchor.setAttribute('rel', 'noopener noreferrer');
+          anchor.textContent = linkLabel;
+          parent.appendChild(anchor);
+        } else {
+          parent.appendChild(document.createTextNode(linkLabel + ' (' + linkUrl + ')'));
+        }
+      } else if (match[3]) {
+        parent.appendChild(document.createTextNode(match[3]));
+      } else if (match[4] !== undefined) {
         const code = document.createElement('code');
         code.className = 'inline-code';
-        code.textContent = match[2];
+        code.textContent = match[4];
         parent.appendChild(code);
-      } else if (match[3] !== undefined) {
+      } else if (match[5] !== undefined) {
         const strong = document.createElement('strong');
-        strong.textContent = match[3];
+        strong.textContent = match[5];
         parent.appendChild(strong);
-      } else if (match[4]) {
-        const fullRef = match[4];
-        const lineNum = match[5] ? Number(match[5]) : 1;
-        const filePath = match[5] ? fullRef.slice(0, -(match[5].length + 1)) : fullRef;
+      } else if (match[6] !== undefined) {
+        const em = document.createElement('em');
+        em.textContent = match[6];
+        parent.appendChild(em);
+      } else if (match[7]) {
+        const fullRef = match[7];
+        const lineNum = match[8] ? Number(match[8]) : 1;
+        const filePath = match[8] ? fullRef.slice(0, -(match[8].length + 1)) : fullRef;
         const btn = document.createElement('button');
         btn.className = 'file-link';
         btn.textContent = fullRef;
@@ -2635,21 +3091,50 @@ class AcpChatViewProvider {
 
   function renderMarkdownSegment(container, segment) {
     const lines = String(segment || '').split('\\n');
-    let currentUl = null;
+    let currentList = null;
+    let currentQuote = null;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      const hrMatch = /^\\s*(?:-{3,}|\\*{3,}|_{3,})\\s*$/.exec(line);
+      const quoteMatch = /^>\\s?(.*)$/.exec(line);
+      const olMatch = /^\\s*\\d+\\.\\s+(.*)$/.exec(line);
+      const ulMatch = /^\\s*[-*]\\s+(.*)$/.exec(line);
       const headingMatch = /^(#{1,3})\\s+(.*)$/.exec(line);
-      const listMatch = /^[-*]\\s+(.*)$/.exec(line);
-      if (listMatch) {
-        if (!currentUl) {
-          currentUl = document.createElement('ul');
-          container.appendChild(currentUl);
+
+      if (hrMatch) {
+        currentList = null;
+        currentQuote = null;
+        container.appendChild(document.createElement('hr'));
+      } else if (quoteMatch) {
+        currentList = null;
+        if (!currentQuote) {
+          currentQuote = document.createElement('blockquote');
+          container.appendChild(currentQuote);
+        }
+        const qLine = document.createElement('div');
+        appendInlineFormatted(qLine, quoteMatch[1]);
+        currentQuote.appendChild(qLine);
+      } else if (olMatch) {
+        currentQuote = null;
+        if (!currentList || currentList.type !== 'ol') {
+          currentList = { type: 'ol', el: document.createElement('ol') };
+          container.appendChild(currentList.el);
         }
         const li = document.createElement('li');
-        appendInlineFormatted(li, listMatch[1]);
-        currentUl.appendChild(li);
+        appendInlineFormatted(li, olMatch[1]);
+        currentList.el.appendChild(li);
+      } else if (ulMatch) {
+        currentQuote = null;
+        if (!currentList || currentList.type !== 'ul') {
+          currentList = { type: 'ul', el: document.createElement('ul') };
+          container.appendChild(currentList.el);
+        }
+        const li = document.createElement('li');
+        appendInlineFormatted(li, ulMatch[1]);
+        currentList.el.appendChild(li);
       } else {
-        currentUl = null;
+        currentList = null;
+        currentQuote = null;
         if (headingMatch) {
           const level = headingMatch[1].length;
           const h = document.createElement('h' + level);
@@ -2709,7 +3194,7 @@ class AcpChatViewProvider {
     }
   }
 
-  function appendSimpleCard(kind, role, text) {
+  function appendSimpleCard(kind, role, text, attachments) {
     const card = document.createElement('div');
     card.className = 'msg ' + kind;
     if (role) {
@@ -2718,11 +3203,25 @@ class AcpChatViewProvider {
       r.textContent = role;
       card.appendChild(r);
     }
-    const body = document.createElement('div');
-    body.className = 'msg-body';
-    renderRichContent(body, text);
-    card.appendChild(body);
+    if (text) {
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      renderRichContent(body, text);
+      card.appendChild(body);
+    }
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      const attRow = document.createElement('div');
+      attRow.className = 'user-atts';
+      for (const attLabel of attachments) {
+        const pill = document.createElement('span');
+        pill.className = 'user-att-pill';
+        pill.textContent = '@' + String(attLabel || '');
+        attRow.appendChild(pill);
+      }
+      card.appendChild(attRow);
+    }
     messagesEl.appendChild(card);
+    syncEmptyState();
     scrollBottom(false);
     return card;
   }
@@ -2738,41 +3237,95 @@ class AcpChatViewProvider {
     }
   }
 
+  function updateWorkSummaryText(card, finished) {
+    if (!card || !card.workSummary) return;
+    const stepCount = toolCards.size;
+    if (finished) {
+      if (stepCount > 0) {
+        card.workSummary.textContent = 'Completed ' + stepCount + (stepCount === 1 ? ' step' : ' steps');
+      } else if (currentThoughtBuf) {
+        card.workSummary.textContent = 'Thinking (completed)';
+      } else {
+        card.workSummary.textContent = 'Completed';
+      }
+    } else if (stepCount > 0) {
+      card.workSummary.textContent = 'Thinking · ' + stepCount + (stepCount === 1 ? ' step' : ' steps');
+    } else {
+      card.workSummary.textContent = 'Thinking...';
+    }
+  }
+
   function ensureAssistantCard() {
     if (currentAssistantCard) return currentAssistantCard;
     const card = document.createElement('div');
     card.className = 'msg assistant';
+
     const role = document.createElement('div');
-    role.className = 'msg-role';
-    role.textContent = 'Agent (ACP)';
+    role.className = 'msg-role assistant-head';
+    const currentAgent = agentsCache.find((a) => a && a.id === agentSelect.value);
+    role.textContent = currentAgent ? currentAgent.label : 'Copilot (ACP)';
 
     const thinkingEl = document.createElement('div');
     thinkingEl.className = 'thinking-pill visible';
     thinkingEl.textContent = 'Thinking...';
 
-    const thoughtDetails = document.createElement('details');
-    thoughtDetails.className = 'thought';
-    thoughtDetails.style.display = 'none';
-    const thoughtSummary = document.createElement('summary');
-    thoughtSummary.textContent = '思考プロセス';
+    const workTimeline = document.createElement('details');
+    workTimeline.className = 'work-timeline hidden';
+    workTimeline.open = true;
+    const workSummary = document.createElement('summary');
+    workSummary.className = 'work-summary';
+    workSummary.textContent = 'Thinking...';
+    const workBody = document.createElement('div');
+    workBody.className = 'work-body';
+
+    const thoughtSection = document.createElement('div');
+    thoughtSection.className = 'thought-section hidden';
     const thoughtBody = document.createElement('div');
-    thoughtBody.className = 'msg-body';
-    thoughtBody.style.marginTop = '4px';
-    thoughtBody.style.color = '#9ca3af';
-    thoughtDetails.appendChild(thoughtSummary);
-    thoughtDetails.appendChild(thoughtBody);
+    thoughtBody.className = 'msg-body thought-body';
+    thoughtSection.appendChild(thoughtBody);
+
+    const toolsWrap = document.createElement('div');
+    toolsWrap.className = 'steps-list';
+
+    workBody.appendChild(thoughtSection);
+    workBody.appendChild(toolsWrap);
+    workTimeline.appendChild(workSummary);
+    workTimeline.appendChild(workBody);
 
     const body = document.createElement('div');
     body.className = 'msg-body';
-    const toolsWrap = document.createElement('div');
+
+    const footer = document.createElement('div');
+    footer.className = 'msg-footer hidden';
+    const copyRespBtn = document.createElement('button');
+    copyRespBtn.className = 'footer-btn';
+    copyRespBtn.textContent = 'Copy';
+
+    const stateObj = {
+      card,
+      thinkingEl,
+      workTimeline,
+      workSummary,
+      thoughtSection,
+      thoughtBody,
+      body,
+      toolsWrap,
+      footer,
+      textBuf: '',
+    };
+    copyRespBtn.addEventListener('click', () => {
+      vscode.postMessage({ type: 'copyText', text: stateObj.textBuf || '' });
+    });
+    footer.appendChild(copyRespBtn);
 
     card.appendChild(role);
     card.appendChild(thinkingEl);
-    card.appendChild(thoughtDetails);
+    card.appendChild(workTimeline);
     card.appendChild(body);
-    card.appendChild(toolsWrap);
+    card.appendChild(footer);
     messagesEl.appendChild(card);
-    currentAssistantCard = { card, thinkingEl, thoughtDetails, thoughtSummary, thoughtBody, body, toolsWrap };
+    syncEmptyState();
+    currentAssistantCard = stateObj;
     currentTextBuf = '';
     currentThoughtBuf = '';
     toolCards = new Map();
@@ -2783,7 +3336,8 @@ class AcpChatViewProvider {
   function collapseActivePills() {
     if (!currentAssistantCard) return;
     setThinkingIndicator('');
-    currentAssistantCard.thoughtDetails.open = false;
+    updateWorkSummaryText(currentAssistantCard, true);
+    currentAssistantCard.workTimeline.open = false;
     for (const entry of toolCards.values()) {
       if (entry && entry.details) {
         entry.details.open = false;
@@ -2805,27 +3359,40 @@ class AcpChatViewProvider {
 
   function upsertToolCall(update) {
     const target = ensureAssistantCard();
+    target.workTimeline.classList.remove('hidden');
     const id = String(update.toolCallId || ('tool-' + Date.now()));
     let entry = toolCards.get(id);
     if (!entry) {
-      const details = document.createElement('details');
-      details.className = 'tool';
-      const summary = document.createElement('summary');
+      const stepItem = document.createElement('div');
+      stepItem.className = 'step-item';
+      const stepHead = document.createElement('div');
+      stepHead.className = 'step-head';
+      const iconSpan = document.createElement('span');
+      iconSpan.className = 'step-icon step-run';
+      iconSpan.textContent = '⟳';
       const titleSpan = document.createElement('span');
+      titleSpan.className = 'step-title';
       const statusSpan = document.createElement('span');
       statusSpan.className = 'tool-status';
-      summary.appendChild(titleSpan);
-      summary.appendChild(statusSpan);
+      stepHead.appendChild(iconSpan);
+      stepHead.appendChild(titleSpan);
+      stepHead.appendChild(statusSpan);
+
       const locs = document.createElement('div');
+      const details = document.createElement('details');
+      details.className = 'tool hidden';
+      const summary = document.createElement('summary');
+      summary.textContent = 'Details';
       const out = document.createElement('pre');
-      out.style.whiteSpace = 'pre-wrap';
-      out.style.fontSize = '11px';
-      out.style.margin = '6px 0 0 0';
+      out.className = 'tool-output';
       details.appendChild(summary);
-      details.appendChild(locs);
       details.appendChild(out);
-      target.toolsWrap.appendChild(details);
-      entry = { details, titleSpan, statusSpan, locs, out, seenPaths: new Set() };
+
+      stepItem.appendChild(stepHead);
+      stepItem.appendChild(locs);
+      stepItem.appendChild(details);
+      target.toolsWrap.appendChild(stepItem);
+      entry = { stepItem, iconSpan, details, titleSpan, statusSpan, locs, out, seenPaths: new Set() };
       toolCards.set(id, entry);
     }
     const label = String(update.title || update.name || entry.titleSpan.textContent || 'Tool');
@@ -2833,19 +3400,31 @@ class AcpChatViewProvider {
       entry.titleSpan.textContent = label;
     }
     if (update.status) {
-      entry.statusSpan.textContent = '[' + update.status + ']';
-      if (update.status === 'in_progress' || update.status === 'pending') {
-        setThinkingIndicator('実行中: ' + label);
-      } else if (update.status === 'completed' || update.status === 'failed') {
+      const st = String(update.status);
+      entry.statusSpan.textContent = '[' + st + ']';
+      if (st === 'completed') {
+        entry.iconSpan.textContent = '✓';
+        entry.iconSpan.className = 'step-icon step-ok';
         entry.details.open = false;
+      } else if (st === 'failed' || st === 'error') {
+        entry.iconSpan.textContent = '✕';
+        entry.iconSpan.className = 'step-icon step-err';
+        entry.details.open = false;
+      } else {
+        entry.iconSpan.textContent = '⟳';
+        entry.iconSpan.className = 'step-icon step-run';
+        setThinkingIndicator('実行中: ' + label);
       }
     }
     if (Array.isArray(update.locations) && update.locations.length > 0) {
       entry.locs.textContent = '';
       entry.seenPaths = new Set();
       for (const loc of update.locations) {
-        if (!loc || !loc.path) continue;
-        appendLocButton(entry.locs, entry.seenPaths, loc.path, loc.line);
+        if (!loc || typeof loc !== 'object') continue;
+        const p = loc.path || loc.filePath || loc.file_path || loc.file || '';
+        if (p) {
+          appendLocButton(entry.locs, entry.seenPaths, p, loc.line);
+        }
       }
     }
     const textPieces = [];
@@ -2877,7 +3456,9 @@ class AcpChatViewProvider {
     }
     if (textPieces.length > 0) {
       entry.out.textContent = textPieces.join('\\n').slice(0, 2000);
+      entry.details.classList.remove('hidden');
     }
+    updateWorkSummaryText(target, false);
     scrollBottom(false);
   }
 
@@ -2915,7 +3496,7 @@ class AcpChatViewProvider {
       return;
     }
     const label = document.createElement('span');
-    label.style.color = '#9ca3af';
+    label.className = 'muted-note';
     label.textContent = 'キュー (' + list.length + '):';
     queueBar.appendChild(label);
     for (const q of list) {
@@ -2940,24 +3521,34 @@ class AcpChatViewProvider {
   function renderTurnChanges(turnId, files, undone) {
     const list = Array.isArray(files) ? files : [];
     changesBar.textContent = '';
+    currentUndoBtn = null;
     if (list.length === 0) {
       changesBar.classList.remove('visible');
       return;
     }
+    const head = document.createElement('div');
+    head.className = 'changes-head';
+
     const summary = document.createElement('span');
-    summary.style.color = undone ? '#9ca3af' : '#4ade80';
+    summary.className = undone ? 'changes-summary undone' : 'changes-summary';
     summary.textContent = list.length + ' files changed' + (undone ? ' (Undone)' : '');
-    changesBar.appendChild(summary);
-    for (const f of list) {
-      const btn = document.createElement('button');
-      btn.textContent = (f.created ? '+ ' : '') + (f.relPath || f.path);
-      btn.addEventListener('click', () => {
-        vscode.postMessage({ type: 'openTurnDiff', turnId, path: f.relPath || f.path });
-      });
-      changesBar.appendChild(btn);
-    }
+
+    const actions = document.createElement('div');
+    actions.className = 'changes-actions';
+
+    const keepBtn = document.createElement('button');
+    keepBtn.className = 'changes-keep-btn';
+    keepBtn.textContent = 'Keep';
+    keepBtn.addEventListener('click', () => {
+      changesBar.classList.remove('visible');
+      changesBar.textContent = '';
+      currentUndoBtn = null;
+    });
+
     const undoBtn = document.createElement('button');
     undoBtn.className = undone ? '' : 'danger';
+    undoBtn.setAttribute('data-role', 'undo-btn');
+    undoBtn.setAttribute('data-undone', undone ? '1' : '0');
     undoBtn.dataset.role = 'undo-btn';
     undoBtn.dataset.undone = undone ? '1' : '0';
     undoBtn.textContent = undone ? '元に戻しました' : 'Undo';
@@ -2965,7 +3556,44 @@ class AcpChatViewProvider {
     undoBtn.addEventListener('click', () => {
       vscode.postMessage({ type: 'undoTurnChanges', turnId });
     });
-    changesBar.appendChild(undoBtn);
+    currentUndoBtn = undoBtn;
+
+    actions.appendChild(keepBtn);
+    actions.appendChild(undoBtn);
+    head.appendChild(summary);
+    head.appendChild(actions);
+    changesBar.appendChild(head);
+
+    const fileListEl = document.createElement('div');
+    fileListEl.className = 'changes-list';
+    for (const f of list) {
+      const filePath = f.relPath || f.path || '';
+      const row = document.createElement('div');
+      row.className = 'change-row';
+
+      const left = document.createElement('div');
+      left.className = 'change-row-left';
+      const badge = document.createElement('span');
+      badge.className = 'change-badge ' + (f.created ? 'badge-add' : 'badge-mod');
+      badge.textContent = f.created ? 'A' : 'M';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'change-path';
+      nameSpan.textContent = filePath;
+      left.appendChild(badge);
+      left.appendChild(nameSpan);
+
+      const diffBtn = document.createElement('button');
+      diffBtn.className = 'changes-diff-btn';
+      diffBtn.textContent = 'Diff';
+      diffBtn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'openTurnDiff', turnId, path: filePath });
+      });
+
+      row.appendChild(left);
+      row.appendChild(diffBtn);
+      fileListEl.appendChild(row);
+    }
+    changesBar.appendChild(fileListEl);
     changesBar.classList.add('visible');
   }
 
@@ -2986,8 +3614,7 @@ class AcpChatViewProvider {
     const list = Array.isArray(items) ? items : [];
     if (list.length === 0) {
       const empty = document.createElement('div');
-      empty.style.fontSize = '11px';
-      empty.style.color = '#9ca3af';
+      empty.className = 'muted-note';
       empty.textContent = '保存された履歴はまだありません';
       historyPanel.appendChild(empty);
     } else {
@@ -3027,7 +3654,8 @@ class AcpChatViewProvider {
     currentAssistantCard = null;
     changesBar.classList.remove('visible');
     if (session.agentId) {
-      const hasAgentOption = Array.from(agentSelect.options || []).some(
+      const opts = agentSelect.options || agentSelect.children || [];
+      const hasAgentOption = Array.from(opts).some(
         (opt) => opt && opt.value === session.agentId
       );
       if (hasAgentOption) {
@@ -3040,47 +3668,60 @@ class AcpChatViewProvider {
     const turns = Array.isArray(session.turns) ? session.turns : [];
     for (const t of turns) {
       if (!t) continue;
-      const suffix = Array.isArray(t.attachments) && t.attachments.length > 0
-        ? '\\n[添付: ' + t.attachments.join(', ') + ']'
-        : '';
-      if (t.userText || suffix) {
-        appendSimpleCard('user', 'You', (t.userText || '') + suffix);
+      if (t.userText || (Array.isArray(t.attachments) && t.attachments.length > 0)) {
+        appendSimpleCard('user', 'You', t.userText || '', t.attachments || []);
       }
       if (t.assistantText || t.thoughtText || (Array.isArray(t.tools) && t.tools.length > 0)) {
         const card = document.createElement('div');
         card.className = 'msg assistant';
         const role = document.createElement('div');
-        role.className = 'msg-role';
-        role.textContent = 'Agent (ACP)';
+        role.className = 'msg-role assistant-head';
+        role.textContent = 'Copilot (ACP)';
         card.appendChild(role);
-        if (t.thoughtText) {
-          const td = document.createElement('details');
-          td.className = 'thought';
-          const ts = document.createElement('summary');
-          ts.textContent = '思考プロセス';
-          const tb = document.createElement('div');
-          tb.className = 'msg-body';
-          tb.style.color = '#9ca3af';
-          tb.textContent = t.thoughtText;
-          td.appendChild(ts);
-          td.appendChild(tb);
-          card.appendChild(td);
+        if (t.thoughtText || (Array.isArray(t.tools) && t.tools.length > 0)) {
+          const tl = document.createElement('details');
+          tl.className = 'work-timeline';
+          const sum = document.createElement('summary');
+          sum.className = 'work-summary';
+          const toolCount = Array.isArray(t.tools) ? t.tools.length : 0;
+          sum.textContent = toolCount > 0
+            ? 'Completed ' + toolCount + (toolCount === 1 ? ' step' : ' steps')
+            : 'Thinking (completed)';
+          const wb = document.createElement('div');
+          wb.className = 'work-body';
+          if (t.thoughtText) {
+            const tb = document.createElement('div');
+            tb.className = 'msg-body thought-body';
+            tb.textContent = t.thoughtText;
+            wb.appendChild(tb);
+          }
+          if (Array.isArray(t.tools) && t.tools.length > 0) {
+            for (const tool of t.tools) {
+              const row = document.createElement('div');
+              row.className = 'step-item';
+              row.textContent = (tool.status === 'failed' ? '✕ ' : '✓ ') + (tool.title || 'Tool');
+              wb.appendChild(row);
+            }
+          }
+          tl.appendChild(sum);
+          tl.appendChild(wb);
+          card.appendChild(tl);
         }
         if (t.assistantText) {
           const body = document.createElement('div');
           body.className = 'msg-body';
           renderRichContent(body, t.assistantText);
           card.appendChild(body);
-        }
-        if (Array.isArray(t.tools) && t.tools.length > 0) {
-          for (const tool of t.tools) {
-            const d = document.createElement('details');
-            d.className = 'tool';
-            const s = document.createElement('summary');
-            s.textContent = (tool.title || 'Tool') + (tool.status ? ' [' + tool.status + ']' : '');
-            d.appendChild(s);
-            card.appendChild(d);
-          }
+          const footer = document.createElement('div');
+          footer.className = 'msg-footer';
+          const copyBtn = document.createElement('button');
+          copyBtn.className = 'footer-btn';
+          copyBtn.textContent = 'Copy';
+          copyBtn.addEventListener('click', () => {
+            vscode.postMessage({ type: 'copyText', text: t.assistantText });
+          });
+          footer.appendChild(copyBtn);
+          card.appendChild(footer);
         }
         messagesEl.appendChild(card);
       }
@@ -3096,27 +3737,65 @@ class AcpChatViewProvider {
     } else if (mode === 'native') {
       appendSimpleCard('system', 'History', 'セッションを復元しました');
     }
+    syncEmptyState();
     scrollBottom(true);
   }
 
+  function hideInputHints() {
+    currentHintItems = [];
+    activeHintIndex = -1;
+    slashHints.classList.remove('visible');
+    slashHints.textContent = '';
+  }
+
+  function updateSlashHintHighlight() {
+    for (let i = 0; i < currentHintItems.length; i++) {
+      const btn = currentHintItems[i].btn;
+      if (btn && btn.classList) {
+        btn.classList.toggle('active', i === activeHintIndex);
+      }
+    }
+  }
+
+  function resizePromptRows() {
+    const lines = String(promptInput.value || '').split('\\n').length;
+    const rows = Math.min(6, Math.max(2, lines));
+    promptInput.setAttribute('rows', String(rows));
+  }
+
   function renderInputHints() {
+    resizePromptRows();
     const val = promptInput.value || '';
-    if (val.startsWith('/') && availableCommands.length > 0) {
+    if (val.startsWith('/') && !/\\s/.test(val.slice(1)) && availableCommands.length > 0) {
       const q = val.slice(1).toLowerCase();
       const matches = availableCommands.filter((c) => c.name.toLowerCase().startsWith(q)).slice(0, 8);
       if (matches.length > 0) {
         slashHints.textContent = '';
-        for (const cmd of matches) {
+        currentHintItems = [];
+        for (let i = 0; i < matches.length; i++) {
+          const cmd = matches[i];
           const btn = document.createElement('button');
-          btn.textContent = '/' + cmd.name;
-          btn.title = cmd.description || '';
-          btn.addEventListener('click', () => {
+          btn.className = 'slash-hint-item' + (i === 0 ? ' active' : '');
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = '/' + cmd.name;
+          btn.appendChild(nameSpan);
+          if (cmd.description) {
+            const descSpan = document.createElement('span');
+            descSpan.className = 'slash-hint-desc';
+            descSpan.textContent = cmd.description;
+            btn.appendChild(descSpan);
+            btn.title = cmd.description;
+          }
+          const apply = () => {
             promptInput.value = '/' + cmd.name + ' ';
             promptInput.focus();
             renderInputHints();
-          });
+          };
+          btn.addEventListener('click', apply);
           slashHints.appendChild(btn);
+          currentHintItems.push({ btn, apply });
         }
+        activeHintIndex = 0;
         slashHints.classList.add('visible');
         return;
       }
@@ -3128,32 +3807,43 @@ class AcpChatViewProvider {
       const matches = MENTION_KINDS.filter((m) => m.token.startsWith(query));
       if (matches.length > 0) {
         slashHints.textContent = '';
-        for (const m of matches) {
+        currentHintItems = [];
+        for (let i = 0; i < matches.length; i++) {
+          const m = matches[i];
           const btn = document.createElement('button');
-          btn.textContent = m.token;
+          btn.className = 'slash-hint-item' + (i === 0 ? ' active' : '');
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = m.token;
+          const descSpan = document.createElement('span');
+          descSpan.className = 'slash-hint-desc';
+          descSpan.textContent = m.desc;
+          btn.appendChild(nameSpan);
+          btn.appendChild(descSpan);
           btn.title = m.desc;
-          btn.addEventListener('click', () => {
+          const apply = () => {
             promptInput.value = val.slice(0, val.length - hashMatch[1].length);
             promptInput.focus();
             renderInputHints();
             vscode.postMessage({ type: 'pickContext', kind: m.kind });
-          });
+          };
+          btn.addEventListener('click', apply);
           slashHints.appendChild(btn);
+          currentHintItems.push({ btn, apply });
         }
+        activeHintIndex = 0;
         slashHints.classList.add('visible');
         return;
       }
     }
 
-    slashHints.classList.remove('visible');
-    slashHints.textContent = '';
+    hideInputHints();
   }
 
   function showSetupBanner(title, desc, showInstall, showLogin) {
     setupTitle.textContent = title;
     setupDesc.textContent = desc;
-    installBtn.style.display = showInstall ? '' : 'none';
-    loginBtn.style.display = showLogin ? '' : 'none';
+    installBtn.classList.toggle('hidden', !showInstall);
+    loginBtn.classList.toggle('hidden', !showLogin);
     setupBanner.classList.add('visible');
   }
 
@@ -3165,15 +3855,14 @@ class AcpChatViewProvider {
     isPrompting = active;
     stopBtn.classList.toggle('visible', Boolean(active));
     sendBtn.title = active ? 'キューに追加' : '送信';
-    const undoBtn = changesBar.querySelector('[data-role="undo-btn"]');
-    if (undoBtn) {
-      undoBtn.disabled = undoBtn.dataset.undone === '1' || active;
+    if (currentUndoBtn) {
+      currentUndoBtn.disabled = currentUndoBtn.dataset.undone === '1' || active;
     }
   }
 
   function doSend() {
     const text = promptInput.value;
-    if (!text.trim() && chipsEl.childElementCount === 0) return;
+    if (!text.trim() && chipsEl.children.length === 0) return;
     if (text.trim()) {
       promptHistory.push(text);
       if (promptHistory.length > 50) promptHistory.shift();
@@ -3185,10 +3874,48 @@ class AcpChatViewProvider {
     vscode.postMessage({ type: 'sendPrompt', text });
   }
 
+  function sendStarterPrompt(text) {
+    promptInput.value = text;
+    doSend();
+  }
+
+  chipExplainBtn.addEventListener('click', () => sendStarterPrompt('Explain the active file and key logic.'));
+  chipFixDiagBtn.addEventListener('click', () => sendStarterPrompt('Fix any diagnostics or errors in the workspace.'));
+  chipReviewBtn.addEventListener('click', () => sendStarterPrompt('Review recent changes in this workspace.'));
+
   promptInput.addEventListener('compositionstart', () => { isComposingIme = true; });
   promptInput.addEventListener('compositionend', () => { isComposingIme = false; });
   promptInput.addEventListener('input', renderInputHints);
   promptInput.addEventListener('keydown', (e) => {
+    if (slashHints.classList.contains('visible') && currentHintItems.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        activeHintIndex = activeHintIndex < 0 ? 0 : (activeHintIndex + 1) % currentHintItems.length;
+        updateSlashHintHighlight();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        activeHintIndex = activeHintIndex <= 0 ? currentHintItems.length - 1 : activeHintIndex - 1;
+        updateSlashHintHighlight();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        hideInputHints();
+        return;
+      }
+      if ((e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey && !e.isComposing && !isComposingIme && e.keyCode !== 229) {
+        const idx = activeHintIndex >= 0 && activeHintIndex < currentHintItems.length ? activeHintIndex : 0;
+        const item = currentHintItems[idx];
+        if (item) {
+          e.preventDefault();
+          item.apply();
+          return;
+        }
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !isComposingIme && e.keyCode !== 229) {
       e.preventDefault();
       doSend();
@@ -3204,6 +3931,7 @@ class AcpChatViewProvider {
           promptHistoryIndex -= 1;
         }
         promptInput.value = promptHistory[promptHistoryIndex] || '';
+        resizePromptRows();
       }
     } else if (e.key === 'ArrowDown' && promptHistoryIndex !== -1) {
       e.preventDefault();
@@ -3214,6 +3942,7 @@ class AcpChatViewProvider {
         promptHistoryIndex = -1;
         promptInput.value = promptDraft;
       }
+      resizePromptRows();
     }
   });
 
@@ -3240,7 +3969,12 @@ class AcpChatViewProvider {
     vscode.postMessage({ type: 'selectAgent', agentId: agentSelect.value });
   });
   permSelect.addEventListener('change', () => {
+    applyPermissionModeUi(permSelect.value);
     vscode.postMessage({ type: 'setPermissionMode', mode: permSelect.value, persist: true });
+  });
+  modeSelect.addEventListener('change', () => {
+    if (!modeSelect.value) return;
+    vscode.postMessage({ type: 'setMode', modeId: modeSelect.value });
   });
   modelSelect.addEventListener('change', () => {
     if (!primaryModelConfigId) return;
@@ -3285,6 +4019,33 @@ class AcpChatViewProvider {
     vscode.postMessage({ type: 'connect' });
   });
 
+  function normPermKind(k) {
+    return typeof k === 'string' ? k.trim().toLowerCase().replace(/-/g, '_') : '';
+  }
+
+  function findSafeAllowOption(opts) {
+    const list = Array.isArray(opts) ? opts.filter((o) => o && o.optionId) : [];
+    const byKind = (target) => list.find((o) => normPermKind(o.kind) === target);
+    const byAbsentKindId = (target) => list.find((o) => !normPermKind(o.kind) && normPermKind(o.optionId) === target);
+    return (
+      byKind('allow_once') ||
+      byAbsentKindId('allow_once') ||
+      byKind('allow_always') ||
+      byAbsentKindId('allow_always') ||
+      byKind('allow') ||
+      byAbsentKindId('allow') ||
+      list.find((o) => {
+        const nk = normPermKind(o.kind);
+        if (nk && /^(?:reject|deny|cancel|abort)/.test(nk)) return false;
+        const txt = String(o.optionId || '') + ' ' + String(o.name || '');
+        if (/\\b(?:reject|deny|cancel|abort|no)\\b/i.test(txt)) return false;
+        if (nk && nk.startsWith('allow')) return true;
+        return /\\b(?:allow(?:[_-](?:once|always))?|approve|yes|accept|proceed|confirm|run)\\b/i.test(txt);
+      }) ||
+      null
+    );
+  }
+
   window.addEventListener('message', (event) => {
     const msg = event.data;
     if (!msg || typeof msg !== 'object') return;
@@ -3299,8 +4060,9 @@ class AcpChatViewProvider {
           if (a.id === msg.activeAgentId) opt.selected = true;
           agentSelect.appendChild(opt);
         }
-        permSelect.value = msg.permissionMode || 'ask';
+        applyPermissionModeUi(msg.permissionMode || 'ask');
         availableCommands = msg.commands || [];
+        renderModes(msg.modes || null);
         renderConfigOptions(msg.configOptions || []);
         renderAttachments(msg.attachments || []);
         renderImplicitContext(msg.implicitContextEnabled !== false, msg.implicitContext || null);
@@ -3322,13 +4084,17 @@ class AcpChatViewProvider {
           hideSetupBanner();
           setStatus('', (current ? current.label : 'ACP') + (msg.sessionTitle ? ' — ' + msg.sessionTitle : ''));
         }
-        if (msg.restoredSession && messagesEl.childElementCount === 0) {
+        if (msg.restoredSession && messagesEl.children.length === 0) {
           renderRestoredSession(msg.restoredSession, '');
         }
+        syncEmptyState();
         break;
       }
       case 'permissionMode':
-        permSelect.value = msg.mode || 'ask';
+        applyPermissionModeUi(msg.mode || 'ask');
+        break;
+      case 'modes':
+        renderModes(msg.modes || null);
         break;
       case 'implicitContext':
         renderImplicitContext(msg.enabled !== false, msg.context || null);
@@ -3379,16 +4145,14 @@ class AcpChatViewProvider {
         currentAssistantCard = null;
         changesBar.classList.remove('visible');
         setPromptingUi(false);
+        syncEmptyState();
         break;
       case 'attachments':
         renderAttachments(msg.items || []);
         break;
       case 'turnStart': {
         currentAssistantCard = null;
-        const suffix = (msg.attachments && msg.attachments.length > 0)
-          ? '\\n[添付: ' + msg.attachments.join(', ') + ']'
-          : '';
-        appendSimpleCard('user', 'You', (msg.userText || '') + suffix);
+        appendSimpleCard('user', 'You', msg.userText || '', msg.attachments || []);
         setPromptingUi(true);
         ensureAssistantCard();
         scrollBottom(true);
@@ -3402,17 +4166,21 @@ class AcpChatViewProvider {
           if (textChunk) {
             const card = ensureAssistantCard();
             setThinkingIndicator('');
-            card.thoughtDetails.open = false;
+            card.workTimeline.open = false;
             currentTextBuf += textChunk;
+            card.textBuf = currentTextBuf;
             renderRichContent(card.body, currentTextBuf);
+            card.footer.classList.remove('hidden');
             scrollBottom(false);
           }
         } else if (u.sessionUpdate === 'agent_thought_chunk' && u.content && u.content.text) {
           const card = ensureAssistantCard();
           setThinkingIndicator('Thinking...');
           currentThoughtBuf += u.content.text;
-          card.thoughtDetails.style.display = '';
+          card.workTimeline.classList.remove('hidden');
+          card.thoughtSection.classList.remove('hidden');
           card.thoughtBody.textContent = currentThoughtBuf;
+          updateWorkSummaryText(card, false);
           scrollBottom(false);
         } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
           upsertToolCall(u);
@@ -3424,6 +4192,11 @@ class AcpChatViewProvider {
           renderInputHints();
         } else if (u.sessionUpdate === 'config_option_update' && Array.isArray(u.configOptions)) {
           renderConfigOptions(u.configOptions);
+        } else if (u.sessionUpdate === 'current_mode_update') {
+          const nextMode = u.currentModeId !== undefined ? u.currentModeId : u.modeId;
+          if (nextMode !== undefined && nextMode !== null) {
+            modeSelect.value = String(nextMode);
+          }
         } else if (u.sessionUpdate === 'session_info_update' && u.title) {
           statusText.textContent = (baseStatusText ? baseStatusText + ' — ' : '') + u.title;
         }
@@ -3431,6 +4204,9 @@ class AcpChatViewProvider {
       }
       case 'turnEnd':
         collapseActivePills();
+        if (currentAssistantCard && currentTextBuf) {
+          currentAssistantCard.footer.classList.remove('hidden');
+        }
         currentAssistantCard = null;
         setPromptingUi(false);
         if (msg.stopReason && msg.stopReason !== 'end_turn') {
@@ -3447,12 +4223,34 @@ class AcpChatViewProvider {
         appendSimpleCard('error', 'Error', msg.message || 'エラー');
         break;
       case 'permissionRequest': {
+        if (permHeader.parentNode !== permBar) permBar.appendChild(permHeader);
+        if (permTitle.parentNode !== permHeader) permHeader.appendChild(permTitle);
+        if (permKind.parentNode !== permHeader) permHeader.appendChild(permKind);
+        if (permReason.parentNode !== permBar) permBar.appendChild(permReason);
+        if (permInput.parentNode !== permBar) permBar.appendChild(permInput);
+        if (permActions.parentNode !== permBar) permBar.appendChild(permActions);
+
         permTitle.textContent = '権限承認: ' + (msg.title || 'ツール実行');
+        if (msg.kind) {
+          permKind.textContent = msg.kind;
+          permKind.classList.remove('hidden');
+        } else {
+          permKind.textContent = '';
+          permKind.classList.add('hidden');
+        }
+        const reasonText = msg.autoReasonLabel || msg.autoReason || '';
+        if (reasonText) {
+          permReason.textContent = reasonText;
+          permReason.classList.remove('hidden');
+        } else {
+          permReason.textContent = '';
+          permReason.classList.add('hidden');
+        }
         permInput.textContent = msg.rawInput || '(詳細パラメータなし)';
-        permInput.style.display = msg.rawInput ? '' : 'none';
+        permInput.classList.toggle('hidden', !msg.rawInput);
         permActions.textContent = '';
         const opts = Array.isArray(msg.options) ? msg.options : [];
-        const firstAllow = opts.find((o) => o && (o.kind === 'allow_once' || o.kind === 'allow_always')) || opts[0] || null;
+        const firstAllow = findSafeAllowOption(opts);
         activePermission = {
           permId: msg.permId,
           firstAllowOptionId: firstAllow ? firstAllow.optionId : null,
@@ -3460,8 +4258,9 @@ class AcpChatViewProvider {
         for (const opt of opts) {
           const btn = document.createElement('button');
           btn.textContent = opt.name;
-          if (opt.kind && opt.kind.startsWith('allow')) btn.className = 'primary';
-          else if (opt.kind && opt.kind.startsWith('reject')) btn.className = 'danger';
+          const nk = normPermKind(opt.kind);
+          if (nk.startsWith('allow')) btn.className = 'primary';
+          else if (/^(?:reject|deny|cancel|abort)/.test(nk)) btn.className = 'danger';
           btn.addEventListener('click', () => {
             activePermission = null;
             permBar.classList.remove('visible');
@@ -3482,6 +4281,20 @@ class AcpChatViewProvider {
             });
           });
           permActions.appendChild(autoBtn);
+        }
+        if ((permSelect.value === 'ask' || permSelect.value === 'auto') && firstAllow) {
+          const bypassBtn = document.createElement('button');
+          bypassBtn.textContent = 'コマンドも自動承認 (このセッション)';
+          bypassBtn.addEventListener('click', () => {
+            activePermission = null;
+            permBar.classList.remove('visible');
+            vscode.postMessage({
+              type: 'switchToAllowAllSession',
+              permId: msg.permId,
+              optionId: firstAllow.optionId,
+            });
+          });
+          permActions.appendChild(bypassBtn);
         }
         const cancelBtn = document.createElement('button');
         cancelBtn.textContent = 'キャンセル';
@@ -3513,6 +4326,9 @@ module.exports = {
   AcpChatViewProvider,
   AcpSessionStore,
   getConfiguredAgents,
+  normalizePermissionOptionKind,
+  selectAllowOptionForMode,
+  formatAutoFallbackReason,
   redactSensitiveText,
   redactErrorMessage,
 };

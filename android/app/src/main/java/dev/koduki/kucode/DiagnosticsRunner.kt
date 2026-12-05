@@ -46,6 +46,11 @@ object DiagnosticsRunner {
         val durationMs: Long = 0L,
     )
 
+    data class BindMountTarget(
+        val hostDir: File,
+        val guestDir: String,
+    )
+
     data class ReportInput(
         val timestampUtc: String,
         val deviceInfo: Map<String, String>,
@@ -152,10 +157,32 @@ object DiagnosticsRunner {
                     val prootCheck = runProotProbe(runtime)
                     checks.add(prootCheck)
 
-                    // 5-9. Run independent POSIX probes with bounded concurrency (max 3 PRoot processes at once)
+                    // 5-9. Run independent POSIX probes with bounded concurrency (max 3 PRoot processes at once),
+                    // batching bind-mount checks (1 PRoot run) and simple shell checks (1 PRoot run).
                     if (prootCheck.ok) {
                         val probeScript = context.assets.open("runtime-probes.cjs").bufferedReader().use { it.readText() }
                         val sem = Semaphore(MAX_CONCURRENT_PROBES)
+                        val bindMountTargets = buildList {
+                            add(BindMountTarget(paths.homeDir, "/root"))
+                            add(BindMountTarget(paths.androidSharedDir, "/workspace/android/shared"))
+                            add(BindMountTarget(paths.diagnosticsDir, PosixRuntimeConfig.GUEST_DIAGNOSTICS_DIR))
+                            paths.androidSdcardDir?.takeIf { it.isDirectory && it.canWrite() }?.let { sdDir ->
+                                add(BindMountTarget(sdDir, "/workspace/android/sdcard"))
+                            }
+                        }
+                        val allNetworkChecks = networkChecks().entries.toList()
+                        val httpProbeNames = setOf(
+                            "Debian apt HTTP",
+                            "Debian apt HTTPS (システム CA)",
+                            "GitHub HTTPS (システム CA)",
+                        )
+                        val simpleShellChecks = allNetworkChecks
+                            .filter { it.key !in httpProbeNames }
+                            .map { it.key to it.value }
+                        val httpChecks = allNetworkChecks
+                            .filter { it.key in httpProbeNames }
+                            .map { it.key to it.value }
+
                         val parallelChecks = coroutineScope {
                             val documentsTask = async { sem.withPermit { checkDocumentsProvider(context, runtime) } }
                             val nodeTask = async {
@@ -188,25 +215,25 @@ object DiagnosticsRunner {
                                     )
                                 }
                             }
-                            val homeTask = async { sem.withPermit { checkBindMount(runtime, paths.homeDir, "/root") } }
-                            val sharedTask = async { sem.withPermit { checkBindMount(runtime, paths.androidSharedDir, "/workspace/android/shared") } }
-                            val diagMountTask = async { sem.withPermit { checkBindMount(runtime, paths.diagnosticsDir, PosixRuntimeConfig.GUEST_DIAGNOSTICS_DIR) } }
-                            val sdcardTask = paths.androidSdcardDir?.takeIf { it.isDirectory && it.canWrite() }?.let { sdDir ->
-                                async { sem.withPermit { checkBindMount(runtime, sdDir, "/workspace/android/sdcard") } }
+                            val bindMountsTask = async {
+                                sem.withPermit { checkBindMountsBatched(runtime, bindMountTargets) }
                             }
-                            val networkTasks = networkChecks().map { (name, command) ->
+                            val simpleShellTask = async {
+                                sem.withPermit { runBatchedShellChecks(runtime, simpleShellChecks, timeoutSeconds = 20) }
+                            }
+                            val httpTasks = httpChecks.map { (name, command) ->
                                 async { sem.withPermit { runTimedCommand(name, runtime, command, timeoutSeconds = 15) } }
                             }
-                            listOfNotNull(
+
+                            val netResultsByName = (simpleShellTask.await() + httpTasks.awaitAll()).associateBy { it.name }
+                            val orderedNetResults = allNetworkChecks.mapNotNull { netResultsByName[it.key] }
+
+                            listOf(
                                 documentsTask.await(),
                                 nodeTask.await(),
                                 ptyTask.await(),
                                 watcherTask.await(),
-                                homeTask.await(),
-                                sharedTask.await(),
-                                diagMountTask.await(),
-                                sdcardTask?.await(),
-                            ) + networkTasks.awaitAll()
+                            ) + bindMountsTask.await() + orderedNetResults
                         }
                         checks.addAll(parallelChecks)
                     } else {
@@ -499,32 +526,261 @@ object DiagnosticsRunner {
         }
     }
 
-    private suspend fun checkBindMount(runtime: PosixRuntimeManager, hostDir: File, guestDir: String): CheckItem {
+    private suspend fun checkBindMountsBatched(
+        runtime: PosixRuntimeManager,
+        targets: List<BindMountTarget>,
+    ): List<CheckItem> {
+        if (targets.isEmpty()) return emptyList()
         val t0 = System.currentTimeMillis()
-        val name = "$guestDir バインドマウントの双方向読み書き"
-        val id = UUID.randomUUID()
-        return try {
-            val marker = Files.createFile(hostDir.toPath().resolve(".kucode-files-$id"))
-            runWithCleanup(
-                block = {
-                    Files.write(marker, "android-$id".toByteArray())
-                    val result = runtime.runShellCommand(fileExchangeCommand(guestDir, id), timeoutSeconds = 10)
-                    check(result.exitCode == 0) { "ゲストから読み込み・上書きできません (exit=${result.exitCode})" }
-                    val expected = "guest-$id".toByteArray()
-                    val matches = Files.newInputStream(marker).use { it.readNBytes(expected.size + 1).contentEquals(expected) }
-                    check(matches) { "Android 側に書き込みが反映されません" }
-                },
-                cleanup = {
-                    Files.deleteIfExists(marker)
-                },
+        data class PreparedMount(
+            val index: Int,
+            val target: BindMountTarget,
+            val name: String,
+            val id: UUID,
+            var marker: java.nio.file.Path? = null,
+            var setupError: String? = null,
+            var cleanupError: String? = null,
+        )
+
+        val prepared = targets.mapIndexed { index, target ->
+            PreparedMount(
+                index = index,
+                target = target,
+                name = "${target.guestDir} バインドマウントの双方向読み書き",
+                id = UUID.randomUUID(),
             )
-            CheckItem(name, true, "同じ一時ファイルを両側から照合し、削除しました", System.currentTimeMillis() - t0)
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (failure: Exception) {
-            CheckItem(name, false, failure.message.orEmpty(), System.currentTimeMillis() - t0)
+        }
+        val items = arrayOfNulls<CheckItem>(targets.size)
+
+        try {
+            for (entry in prepared) {
+                try {
+                    val marker = Files.createFile(entry.target.hostDir.toPath().resolve(".kucode-files-${entry.id}"))
+                    entry.marker = marker
+                    Files.write(marker, "android-${entry.id}".toByteArray())
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    entry.setupError = e.message.orEmpty()
+                }
+            }
+
+            val validEntries = prepared.filter { it.setupError == null && it.marker != null }
+            val exitCodes: Map<Int, Int>
+            val fallbackExitCode: Int
+            if (validEntries.isNotEmpty()) {
+                val delimiter = "__KUCODE_BM_${UUID.randomUUID()}__"
+                val command = batchedBindMountCommand(
+                    entries = validEntries.map { it.target.guestDir to it.id },
+                    delimiter = delimiter,
+                )
+                val result = runtime.runShellCommand(command, timeoutSeconds = 15)
+                exitCodes = parseBatchedBindMountOutput(result.output, validEntries.size, delimiter)
+                fallbackExitCode = result.exitCode
+            } else {
+                exitCodes = emptyMap()
+                fallbackExitCode = 0
+            }
+
+            val elapsed = System.currentTimeMillis() - t0
+            for (entry in prepared) {
+                if (entry.setupError != null) {
+                    items[entry.index] = CheckItem(entry.name, false, entry.setupError.orEmpty(), elapsed)
+                }
+            }
+            for ((validIdx, entry) in validEntries.withIndex()) {
+                val code = exitCodes[validIdx]
+                if (code != 0) {
+                    items[entry.index] = CheckItem(
+                        entry.name,
+                        false,
+                        "ゲストから読み込み・上書きできません (exit=${code ?: fallbackExitCode})",
+                        elapsed,
+                    )
+                    continue
+                }
+                try {
+                    val expected = "guest-${entry.id}".toByteArray()
+                    val matches = Files.newInputStream(entry.marker!!).use {
+                        it.readNBytes(expected.size + 1).contentEquals(expected)
+                    }
+                    items[entry.index] = if (matches) {
+                        CheckItem(entry.name, true, "同じ一時ファイルを両側から照合し、削除しました", elapsed)
+                    } else {
+                        CheckItem(entry.name, false, "Android 側に書き込みが反映されません", elapsed)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    items[entry.index] = CheckItem(entry.name, false, e.message.orEmpty(), elapsed)
+                }
+            }
+        } finally {
+            for (entry in prepared) {
+                val marker = entry.marker ?: continue
+                try {
+                    Files.deleteIfExists(marker)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    entry.cleanupError = e.message.orEmpty()
+                }
+            }
+        }
+
+        val finalElapsed = System.currentTimeMillis() - t0
+        return prepared.mapIndexed { idx, entry ->
+            val base = items[idx] ?: CheckItem(entry.name, false, "未知の診断エラー", finalElapsed)
+            val cleanupErr = entry.cleanupError
+            if (cleanupErr != null && base.ok) {
+                base.copy(ok = false, detail = cleanupErr)
+            } else {
+                base
+            }
         }
     }
+
+    private suspend fun runBatchedShellChecks(
+        runtime: PosixRuntimeManager,
+        checks: List<Pair<String, String>>,
+        timeoutSeconds: Long = 20,
+    ): List<CheckItem> {
+        if (checks.isEmpty()) return emptyList()
+        val delimiter = "__KUCODE_SH_${UUID.randomUUID()}__"
+        val t0 = System.currentTimeMillis()
+        val res = runtime.runShellCommand(
+            command = batchedShellChecksCommand(checks, delimiter),
+            timeoutSeconds = timeoutSeconds,
+        )
+        val elapsed = System.currentTimeMillis() - t0
+        return parseBatchedShellChecksOutput(res.output, checks, delimiter)
+            .map { it.copy(durationMs = elapsed) }
+    }
+
+    internal fun batchedBindMountCommand(
+        entries: List<Pair<String, UUID>>,
+        delimiter: String,
+    ): String {
+        if (entries.isEmpty()) return ":"
+        val escapedDelim = shellSingleQuote(delimiter)
+        return buildString {
+            appendLine("set +e")
+            entries.forEachIndexed { index, (guestDir, id) ->
+                appendLine("(")
+                appendLine(fileExchangeCommand(guestDir, id))
+                appendLine(")")
+                appendLine("printf '\\n%s:%d:%d\\n' $escapedDelim $index \"$?\"")
+            }
+        }.trimEnd()
+    }
+
+    internal fun parseBatchedBindMountOutput(
+        output: String,
+        count: Int,
+        delimiter: String,
+    ): Map<Int, Int> {
+        if (count <= 0) return emptyMap()
+        val prefix = "$delimiter:"
+        val results = linkedMapOf<Int, Int>()
+        for (rawLine in output.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (!line.startsWith(prefix)) continue
+            val rest = line.removePrefix(prefix)
+            val colonIdx = rest.indexOf(':')
+            if (colonIdx <= 0) continue
+            val idx = rest.substring(0, colonIdx).trim().toIntOrNull() ?: continue
+            val code = rest.substring(colonIdx + 1).trim().toIntOrNull() ?: continue
+            if (idx in 0 until count) {
+                results[idx] = code
+            }
+        }
+        return results
+    }
+
+    internal fun batchedShellChecksCommand(
+        checks: List<Pair<String, String>>,
+        delimiter: String,
+    ): String {
+        if (checks.isEmpty()) return ":"
+        val escapedDelim = shellSingleQuote(delimiter)
+        return buildString {
+            appendLine("set +e")
+            checks.forEachIndexed { index, (_, command) ->
+                appendLine("printf '%s:START:%d\\n' $escapedDelim $index")
+                appendLine("(")
+                appendLine(command)
+                appendLine(")")
+                appendLine("printf '\\n%s:END:%d:%d\\n' $escapedDelim $index \"$?\"")
+            }
+        }.trimEnd()
+    }
+
+    internal fun parseBatchedShellChecksOutput(
+        output: String,
+        checks: List<Pair<String, String>>,
+        delimiter: String,
+    ): List<CheckItem> {
+        if (checks.isEmpty()) return emptyList()
+        val startPrefix = "$delimiter:START:"
+        val endPrefix = "$delimiter:END:"
+        val bodies = arrayOfNulls<StringBuilder>(checks.size)
+        val exitCodes = arrayOfNulls<Int>(checks.size)
+        var activeIndex: Int? = null
+
+        for (rawLine in output.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (line.startsWith(startPrefix)) {
+                val idx = line.removePrefix(startPrefix).trim().toIntOrNull()
+                if (idx != null && idx in checks.indices) {
+                    activeIndex = idx
+                    bodies[idx] = StringBuilder()
+                } else {
+                    activeIndex = null
+                }
+                continue
+            }
+            if (line.startsWith(endPrefix)) {
+                val rest = line.removePrefix(endPrefix)
+                val colonIdx = rest.indexOf(':')
+                if (colonIdx > 0) {
+                    val idx = rest.substring(0, colonIdx).trim().toIntOrNull()
+                    val code = rest.substring(colonIdx + 1).trim().toIntOrNull()
+                    if (idx != null && idx in checks.indices) {
+                        if (code != null) {
+                            exitCodes[idx] = code
+                        }
+                        if (activeIndex == idx) {
+                            activeIndex = null
+                        }
+                    }
+                }
+                continue
+            }
+            val cur = activeIndex
+            if (cur != null) {
+                val sb = bodies[cur] ?: StringBuilder().also { bodies[cur] = it }
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(line)
+            }
+        }
+
+        return checks.mapIndexed { index, (name, _) ->
+            val code = exitCodes[index]
+            val body = bodies[index]?.toString()?.trim().orEmpty()
+            val ok = code == 0
+            val detail = when {
+                code != null -> if (body.isEmpty()) "exitCode=$code" else "exitCode=$code\n$body"
+                bodies[index] != null -> if (body.isEmpty()) "exitCode=-1 (incomplete)" else "exitCode=-1 (incomplete)\n$body"
+                else -> {
+                    val fallback = output.trim()
+                    if (fallback.isEmpty()) "exitCode=-1 (not reached)" else "exitCode=-1 (not reached)\n$fallback"
+                }
+            }
+            CheckItem(name = name, ok = ok, detail = detail)
+        }
+    }
+
+    private fun shellSingleQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
 
     internal inline fun <T> runWithCleanup(block: () -> T, cleanup: () -> Unit): T {
         var primaryFailure: Throwable? = null

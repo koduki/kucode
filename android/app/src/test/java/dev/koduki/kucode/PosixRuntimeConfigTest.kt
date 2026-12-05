@@ -111,7 +111,7 @@ class PosixRuntimeConfigTest {
 
     @Test
     fun buildMinimalVsCodeSettingsJson_setsOstHighContrastCursorZoomAndTerminalDom() {
-        assertEquals("0.10.3-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
+        assertEquals("0.10.4-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
         val json = JSONObject(PosixRuntimeConfig.buildMinimalVsCodeSettingsJson())
         assertEquals(false, json.getBoolean("editor.minimap.enabled"))
         assertEquals(false, json.getBoolean("breadcrumbs.enabled"))
@@ -121,6 +121,7 @@ class PosixRuntimeConfigTest {
         assertEquals("off", json.getString("telemetry.telemetryLevel"))
         assertEquals("off", json.getString("files.autoSave"))
         assertEquals("off", json.getString("terminal.integrated.gpuAcceleration"))
+        assertEquals(false, json.getBoolean("terminal.integrated.fontLigatures.enabled"))
         assertEquals("500", json.getString("editor.fontWeight"))
         assertEquals(3, json.getInt("editor.cursorWidth"))
         assertEquals("solid", json.getString("editor.cursorBlinking"))
@@ -149,10 +150,15 @@ class PosixRuntimeConfigTest {
         assertEquals(20, merged.getInt("editor.fontSize"))
         assertEquals(true, merged.getBoolean("custom.flag"))
         assertEquals("off", merged.getString("terminal.integrated.gpuAcceleration"))
+        assertEquals(false, merged.getBoolean("terminal.integrated.fontLigatures.enabled"))
         assertEquals("500", merged.getString("editor.fontWeight"))
         assertEquals(3, merged.getInt("editor.cursorWidth"))
         assertEquals("copyPaste", merged.getString("terminal.integrated.rightClickBehavior"))
         assertTrue(merged.has("terminal.integrated.commandsToSkipShell"))
+
+        val explicitLigatures = """{"terminal.integrated.fontLigatures.enabled": true}"""
+        val mergedExplicit = JSONObject(PosixRuntimeConfig.mergeDefaultVsCodeSettings(explicitLigatures)!!)
+        assertEquals(true, mergedExplicit.getBoolean("terminal.integrated.fontLigatures.enabled"))
     }
 
     @Test
@@ -272,6 +278,114 @@ class PosixRuntimeConfigTest {
         assertTrue(profileD.contains(".local/bin"))
         val profile = PosixRuntimeConfig.buildDefaultProfile()
         assertTrue(profile.contains(".local/bin"))
+    }
+
+    @Test
+    fun buildEditorDiagnosticHookScript_includesIdempotentGuardClipboardMaskAndEventFormatter() {
+        val hook = PosixRuntimeConfig.buildEditorDiagnosticHookScript()
+        assertTrue(hook.contains("window.__kucodeDiagHooked"))
+        assertTrue(hook.contains("navigator.clipboard"))
+        assertTrue(hook.contains("readText"))
+        assertTrue(hook.contains("ResizeObserver loop"))
+        assertTrue(hook.contains("unhandledrejection"))
+        assertTrue(hook.contains("Event(type="))
+        assertTrue(hook.contains("tagName"))
+    }
+
+    @Test
+    fun editorWorkspaceQuery_extractsSanitizesAndValidatesWithSymlinkConfinement() {
+        assertEquals("folder=/workspace", PosixRuntimeConfig.DEFAULT_EDITOR_WORKSPACE_QUERY)
+
+        assertEquals(
+            "folder=/workspace/proj",
+            PosixRuntimeConfig.extractEditorWorkspaceQuery(
+                "http://127.0.0.1:18765/?tkn=secret_123&folder=/workspace/proj&foo=bar",
+                18765,
+            ),
+        )
+        assertEquals(
+            "workspace=/workspace/app.code-workspace",
+            PosixRuntimeConfig.extractEditorWorkspaceQuery(
+                "http://localhost:18765/?folder=/workspace&workspace=/workspace/app.code-workspace&tkn=abc",
+                18765,
+            ),
+        )
+        assertNull(PosixRuntimeConfig.extractEditorWorkspaceQuery("http://127.0.0.1:3000/?folder=/workspace", 18765))
+        assertNull(PosixRuntimeConfig.extractEditorWorkspaceQuery("http://evil.example:18765/?folder=/workspace", 18765))
+        assertNull(PosixRuntimeConfig.extractEditorWorkspaceQuery("https://127.0.0.1:18765/?folder=/workspace", 18765))
+
+        assertEquals("folder=/workspace/my%20proj", PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("?folder=/workspace/my proj"))
+        assertEquals(
+            "workspace=vscode-userdata:/User/Workspaces/demo.code-workspace",
+            PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("workspace=vscode-userdata:/User/Workspaces/demo.code-workspace"),
+        )
+        assertEquals(
+            "workspace=vscode-remote://localhost:18765/workspace/demo.code-workspace",
+            PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("workspace=vscode-remote://localhost:18765/workspace/demo.code-workspace"),
+        )
+
+        assertNull(PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("folder=/workspace&tkn=leak"))
+        assertNull(PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("folder=/workspace/%2e%2e/etc"))
+        assertNull(PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("folder=/workspace/bad%00null"))
+        assertNull(PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("folder=/workspace\\evil"))
+        assertNull(PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("workspace=file:///etc/passwd"))
+        assertNull(PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("workspace=javascript:alert(1)"))
+        assertNull(PosixRuntimeConfig.sanitizeEditorWorkspaceQuery("workspace=vscode-remote://evil.example:18765/workspace/a.code-workspace"))
+
+        val base = java.nio.file.Files.createTempDirectory("kucode-ws-unit").toFile()
+        try {
+            val outside = File(base, "outside").apply { mkdirs() }
+            val workspaceDir = File(base, "workspace").apply { mkdirs() }
+            val homeDir = File(base, "home").apply { mkdirs() }
+            val runtimeRoot = File(base, "runtime").apply { mkdirs() }
+            val sharedDir = File(base, "shared").apply { mkdirs() }
+            val sdcardDir = File(base, "sdcard").apply { mkdirs() }
+            val diagDir = File(base, "diagnostics").apply { mkdirs() }
+            val paths = PosixRuntimeConfig.Paths(
+                runtimeRoot = runtimeRoot,
+                workspaceDir = workspaceDir,
+                homeDir = homeDir,
+                nativeLibDir = File(base, "native").apply { mkdirs() },
+                androidSharedDir = sharedDir,
+                androidSdcardDir = sdcardDir,
+                diagnosticsDir = diagDir,
+            )
+            File(workspaceDir, "proj").mkdirs()
+            File(workspaceDir, "app.code-workspace").writeText("{}")
+            File(sharedDir, "sharedProj").mkdirs()
+            File(sdcardDir, "sdProj").mkdirs()
+            File(homeDir, "homeProj").mkdirs()
+            File(diagDir, "sub").mkdirs()
+            paths.tmpDir.mkdirs()
+            File(paths.tmpDir, "tmpProj").mkdirs()
+            File(paths.rootfsDir, "opt/custom").mkdirs()
+            File(paths.vscodeDataDir, "user/User/Workspaces").mkdirs()
+            File(paths.vscodeDataDir, "user/User/Workspaces/demo.code-workspace").writeText("{}")
+            java.nio.file.Files.createSymbolicLink(File(workspaceDir, "escape").toPath(), outside.toPath())
+
+            assertEquals("folder=/workspace/proj", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/workspace/proj", paths))
+            assertEquals("folder=/android/shared/sharedProj", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/android/shared/sharedProj", paths))
+            assertEquals("folder=/workspace/android/sdcard/sdProj", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/workspace/android/sdcard/sdProj", paths))
+            assertEquals("folder=/root/homeProj", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/root/homeProj", paths))
+            assertEquals("folder=/var/log/kucode/sub", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/var/log/kucode/sub", paths))
+            assertEquals("folder=/tmp/tmpProj", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/tmp/tmpProj", paths))
+            assertEquals("folder=/opt/custom", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/opt/custom", paths))
+            assertEquals("workspace=/workspace/app.code-workspace", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("workspace=/workspace/app.code-workspace", paths))
+            assertEquals(
+                "workspace=vscode-userdata:/User/Workspaces/demo.code-workspace",
+                PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("workspace=vscode-userdata:/User/Workspaces/demo.code-workspace", paths),
+            )
+            assertEquals(
+                "workspace=vscode-remote://127.0.0.1:18765/workspace/app.code-workspace",
+                PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("workspace=vscode-remote://127.0.0.1:18765/workspace/app.code-workspace", paths),
+            )
+
+            assertEquals("folder=/workspace", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/workspace/escape", paths))
+            assertEquals("folder=/workspace", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery("folder=/workspace/missing", paths))
+            assertEquals("folder=/workspace", PosixRuntimeConfig.resolveAndValidateEditorWorkspaceQuery(null, paths))
+        } finally {
+            deleteTreeNoFollow(base)
+        }
     }
 }
 

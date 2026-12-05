@@ -38,7 +38,7 @@ class VsCodeExtensionAssetTest {
             assertTrue(extDir.resolve("acp-webview.js").isFile)
             val pkgJson = JSONObject(extDir.resolve("package.json").readText())
             assertEquals("kucode-tools", pkgJson.getString("name"))
-            assertEquals("0.10.3", pkgJson.getString("version"))
+            assertEquals("0.10.4", pkgJson.getString("version"))
             assertEquals("./extension.js", pkgJson.getString("main"))
 
             val contributes = pkgJson.getJSONObject("contributes")
@@ -58,6 +58,7 @@ class VsCodeExtensionAssetTest {
             assertTrue(commandIds.contains("kucode.selectOpticalTheme"))
             assertTrue(commandIds.contains("kucode.openManager"))
             assertTrue(commandIds.contains("kucode.requestStorage"))
+            assertTrue(commandIds.contains("kucode.openBatterySettings"))
 
             val keybindings = contributes.getJSONArray("keybindings")
             val hasToggleBinding = (0 until keybindings.length()).any { idx ->
@@ -92,6 +93,7 @@ class VsCodeExtensionAssetTest {
             assertEquals("application", permProp.getString("scope"))
             assertEquals(true, permProp.getBoolean("restricted"))
             assertEquals("ask", permProp.getString("default"))
+            assertTrue(permProp.getString("description").contains("Bypass"))
             val permEnum = permProp.getJSONArray("enum")
             assertEquals(
                 listOf("ask", "auto", "allowAll"),
@@ -103,6 +105,9 @@ class VsCodeExtensionAssetTest {
             val js = extDir.resolve("extension.js").readText()
             assertTrue(js.contains("KUCODE_ADMIN_PORT"))
             assertTrue(js.contains("KUCODE_ADMIN_TOKEN"))
+            assertTrue(js.contains("0.10.4"))
+            assertTrue(js.contains("kucode.openBatterySettings"))
+            assertTrue(js.contains("maybePromptBatteryOptimization"))
             assertTrue(js.contains("registerTreeDataProvider"))
             assertTrue(js.contains("registerWebviewViewProvider"))
             assertTrue(js.contains("StatusBarAlignment.Left"))

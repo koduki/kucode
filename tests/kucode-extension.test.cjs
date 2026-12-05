@@ -230,9 +230,9 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.10.3');
+  assert.equal(pkg.version, '0.10.4');
   assert.equal(pkg.main, './extension.js');
-  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 19);
+  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 20);
 
   const commandIds = new Set(pkg.contributes.commands.map((c) => c.command));
   for (const required of [
@@ -247,6 +247,7 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
     'kucode.editorPaste',
     'kucode.terminalCopy',
     'kucode.terminalPaste',
+    'kucode.openBatterySettings',
   ]) {
     assert.ok(commandIds.has(required), `Missing command ${required} in package.json`);
   }
@@ -260,6 +261,7 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   const permModeProp = pkg.contributes.configuration.properties['kucode.acp.permissionMode'];
   assert.ok(permModeProp);
   assert.deepEqual(permModeProp.enum, ['ask', 'auto', 'allowAll']);
+  assert.match(permModeProp.description, /Bypass/);
   assert.ok(pkg.contributes.configuration.properties['kucode.acp.agents']);
 
   const keybindings = pkg.contributes.keybindings || [];
@@ -307,7 +309,7 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
   assert.ok(mock.treeProviders.has('kucode.menuView'));
   const provider = mock.treeProviders.get('kucode.menuView');
   const entries = provider.getChildren();
-  assert.ok(entries.length >= 15);
+  assert.ok(entries.length >= 16);
   const sidebarCommands = new Set(entries.map((e) => e.command));
   for (const required of [
     'kucode.openAcpChat',
@@ -318,6 +320,7 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
     'kucode.editorPaste',
     'kucode.terminalCopy',
     'kucode.terminalPaste',
+    'kucode.openBatterySettings',
   ]) {
     assert.ok(sidebarCommands.has(required), `Sidebar missing ${required}`);
   }
@@ -725,7 +728,7 @@ test('createSnapshotContentProvider stores, serves, and clears snapshots and reg
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
 
   const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
-  assert.equal(webviewProvider.extensionVersion, '0.10.3');
+  assert.equal(webviewProvider.extensionVersion, '0.10.4');
 
   ext.deactivate();
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
@@ -961,3 +964,166 @@ test('CodeActionProvider registers and returns QuickFix & selection actions, and
 
   ext.deactivate();
 });
+
+test('kucode.openBatterySettings invokes POST /battery-settings and reports host errors cleanly', async (t) => {
+  const expectedToken = 'battery-cmd-token';
+  let postCount = 0;
+  let forceError = false;
+
+  const server = http.createServer((req, res) => {
+    if (req.headers['x-kucode-token'] !== expectedToken) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Forbidden');
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/battery-settings') {
+      if (forceError) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('failed');
+        return;
+      }
+      postCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  const prevPort = process.env.KUCODE_ADMIN_PORT;
+  const prevToken = process.env.KUCODE_ADMIN_TOKEN;
+  process.env.KUCODE_ADMIN_PORT = String(server.address().port);
+  process.env.KUCODE_ADMIN_TOKEN = expectedToken;
+  t.after(() => {
+    if (prevPort === undefined) delete process.env.KUCODE_ADMIN_PORT;
+    else process.env.KUCODE_ADMIN_PORT = prevPort;
+    if (prevToken === undefined) delete process.env.KUCODE_ADMIN_TOKEN;
+    else process.env.KUCODE_ADMIN_TOKEN = prevToken;
+  });
+
+  const mock = createMockVscode();
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  ext.activate({ subscriptions: [] });
+  t.after(() => ext.deactivate());
+
+  await mock.commands.get('kucode.openBatterySettings')();
+  assert.equal(postCount, 1);
+
+  forceError = true;
+  await mock.commands.get('kucode.openBatterySettings')();
+  assert.match(mock.errorMessages.at(-1), /バッテリー最適化設定を開けませんでした/);
+});
+
+test('maybePromptBatteryOptimization prompts once per version until dismissed and cancels on deactivate', async (t) => {
+  const expectedToken = 'battery-prompt-token';
+  let statusPayload = { state: 'READY', batteryOptIgnored: true, notificationsEnabled: true, hasAllFilesAccess: true };
+  let delayMs = 0;
+  let batteryPostCount = 0;
+
+  const server = http.createServer(async (req, res) => {
+    if (req.headers['x-kucode-token'] !== expectedToken) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/host-status') {
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(statusPayload));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/battery-settings') {
+      batteryPostCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  const prevPort = process.env.KUCODE_ADMIN_PORT;
+  const prevToken = process.env.KUCODE_ADMIN_TOKEN;
+  process.env.KUCODE_ADMIN_PORT = String(server.address().port);
+  process.env.KUCODE_ADMIN_TOKEN = expectedToken;
+  t.after(() => {
+    if (prevPort === undefined) delete process.env.KUCODE_ADMIN_PORT;
+    else process.env.KUCODE_ADMIN_PORT = prevPort;
+    if (prevToken === undefined) delete process.env.KUCODE_ADMIN_TOKEN;
+    else process.env.KUCODE_ADMIN_TOKEN = prevToken;
+  });
+
+  const infoCalls = [];
+  let nextChoice;
+  const mock = createMockVscode();
+  mock.vscode.window.showInformationMessage = async (msg, ...items) => {
+    infoCalls.push({ msg, items });
+    return nextChoice;
+  };
+
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  const store = new Map();
+  const globalState = {
+    get: (k) => store.get(k),
+    update: async (k, v) => {
+      if (v === undefined) store.delete(k);
+      else store.set(k, v);
+    },
+  };
+  const ctx = { subscriptions: [], globalState };
+
+  // Activate while batteryOptIgnored is true -> no prompt
+  ext.activate(ctx);
+  t.after(() => ext.deactivate());
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(infoCalls.length, 0);
+  assert.equal(store.get('kucode.batteryPromptLastVersion'), undefined);
+
+  // Prompt when batteryOptIgnored === false and open settings on choice
+  statusPayload = { state: 'READY', batteryOptIgnored: false, notificationsEnabled: true, hasAllFilesAccess: true };
+  nextChoice = '設定を開く';
+  assert.equal(await ext.maybePromptBatteryOptimization(ctx), true);
+  assert.equal(infoCalls.length, 1);
+  assert.deepEqual(infoCalls[0].items, ['設定を開く', '今後表示しない']);
+  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.10.4');
+  assert.equal(batteryPostCount, 1);
+
+  // Already prompted for 0.10.4 -> skipped
+  assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
+  assert.equal(infoCalls.length, 1);
+
+  // Version bump -> prompt again, dismiss permanently
+  store.set('kucode.batteryPromptLastVersion', '0.10.3');
+  nextChoice = '今後表示しない';
+  assert.equal(await ext.maybePromptBatteryOptimization(ctx), true);
+  assert.equal(infoCalls.length, 2);
+  assert.equal(store.get('kucode.batteryPromptDismissed'), true);
+
+  store.delete('kucode.batteryPromptLastVersion');
+  assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
+  assert.equal(infoCalls.length, 2);
+
+  // Deactivate cancels in-flight prompt
+  const freshStore = new Map();
+  const freshCtx = {
+    subscriptions: [],
+    globalState: {
+      get: (k) => freshStore.get(k),
+      update: async (k, v) => freshStore.set(k, v),
+    },
+  };
+  delayMs = 120;
+  const inflight = ext.maybePromptBatteryOptimization(freshCtx);
+  await new Promise((r) => setTimeout(r, 25));
+  await ext.deactivate();
+  assert.equal(await inflight, false);
+  assert.equal(infoCalls.length, 2);
+});
+

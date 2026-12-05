@@ -61,13 +61,29 @@ class RuntimeStatusStoreTest {
         assertEquals(PosixRuntimeManager.State.STARTING, observed[0].state)
         assertEquals(PosixRuntimeManager.State.READY, observed[1].state)
 
+        // Custom sanitized workspace query updates serverUrl & editorLaunchUrl while preserving token
+        store.setEditorWorkspaceQuery("folder=/workspace/my proj")
+        val customSnap = store.snapshot(hasAllFilesAccess = true, batteryOptIgnored = false, notificationsEnabled = true)
+        assertEquals("http://127.0.0.1:18765/?folder=/workspace/my%20proj", customSnap.serverUrl)
+        assertEquals("http://127.0.0.1:18765/?folder=/workspace/my%20proj&tkn=abc123", store.editorLaunchUrl())
+        assertEquals(false, customSnap.batteryOptIgnored)
+        assertEquals(true, customSnap.notificationsEnabled)
+
+        // Unsafe workspace query falls back to default folder=/workspace
+        store.setEditorWorkspaceQuery("folder=/workspace/../escape&tkn=leak")
+        assertEquals("http://127.0.0.1:18765/?folder=/workspace", store.snapshot(hasAllFilesAccess = true).serverUrl)
+        assertEquals("http://127.0.0.1:18765/?folder=/workspace&tkn=abc123", store.editorLaunchUrl())
+
         // Clearing listener stops further deliveries
         store.setListener(null)
-        store.update(hasAllFilesAccess = false) {
+        store.update(hasAllFilesAccess = false, batteryOptIgnored = true, notificationsEnabled = true) {
             it.copy(state = PosixRuntimeManager.State.IDLE, port = 0, editorToken = null)
         }
         assertEquals(2, observed.size)
         assertNull(store.editorLaunchUrl())
+        val idleSnap = store.snapshot(hasAllFilesAccess = false, batteryOptIgnored = true, notificationsEnabled = true)
+        assertEquals(true, idleSnap.batteryOptIgnored)
+        assertEquals(true, idleSnap.notificationsEnabled)
     }
 
     @Test

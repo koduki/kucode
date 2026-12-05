@@ -1,10 +1,13 @@
 package dev.koduki.kucode
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.experimental.categories.Category
+import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
@@ -246,6 +249,100 @@ class DiagnosticsRunnerTest {
             assertTrue(emptyOut.contains("Empty or invalid CA bundle"))
         } finally {
             serverProc?.destroyForcibly()
+            deleteTreeNoFollow(dir)
+        }
+    }
+
+    @Test
+    fun batchedHelpers_parseFramedBindMountAndShellCheckOutputsSafely() {
+        val target = DiagnosticsRunner.BindMountTarget(File("/tmp/host"), "/guest")
+        assertEquals("/guest", target.guestDir)
+
+        val bmParsed = DiagnosticsRunner.parseBatchedBindMountOutput(
+            output = "noise\nDELIM:COL:0:0\r\nDELIM:COL:1:2\nDELIM:COL:99:0\n",
+            count = 3,
+            delimiter = "DELIM:COL",
+        )
+        assertEquals(0, bmParsed[0])
+        assertEquals(2, bmParsed[1])
+        assertEquals(null, bmParsed[2])
+        assertEquals(emptyMap<Int, Int>(), DiagnosticsRunner.parseBatchedBindMountOutput("DELIM:0:0", 0, "DELIM"))
+
+        val checks = listOf(
+            "Check A" to "echo a",
+            "Check B" to "exit 7",
+            "Check C" to "echo c",
+        )
+        val parsedChecks = DiagnosticsRunner.parseBatchedShellChecksOutput(
+            output = """
+                __DELIM__:START:0
+                line1
+                line2
+                __DELIM__:END:0:0
+                __DELIM__:START:1
+                stderr detail
+                __DELIM__:END:1:7
+                __DELIM__:START:2
+                partial before timeout
+            """.trimIndent(),
+            checks = checks,
+            delimiter = "__DELIM__",
+        )
+        assertEquals(3, parsedChecks.size)
+        assertTrue(parsedChecks[0].ok)
+        assertTrue(parsedChecks[0].detail.contains("line1\nline2"))
+        assertFalse(parsedChecks[1].ok)
+        assertTrue(parsedChecks[1].detail.contains("exitCode=7"))
+        assertTrue(parsedChecks[1].detail.contains("stderr detail"))
+        assertFalse(parsedChecks[2].ok)
+        assertTrue(parsedChecks[2].detail.contains("incomplete"))
+        assertTrue(parsedChecks[2].detail.contains("partial before timeout"))
+    }
+
+    @Test
+    @Category(MediumTest::class)
+    fun batchedCommands_executeIsolatedSubshellsWithoutShortCircuiting() {
+        val dir = Files.createTempDirectory("kucode-batch-test").toFile()
+        try {
+            val id0 = UUID.randomUUID()
+            val id1 = UUID.randomUUID()
+            val d0 = dir.resolve("d0").apply { mkdirs() }
+            val d1 = dir.resolve("d1").apply { mkdirs() }
+            d0.resolve(".kucode-files-$id0").writeText("android-$id0")
+            d1.resolve(".kucode-files-$id1").writeText("mismatch")
+
+            val bmCmd = DiagnosticsRunner.batchedBindMountCommand(
+                listOf(d0.absolutePath to id0, d1.absolutePath to id1),
+                "__BM_UNIT__",
+            )
+            val bmProc = ProcessBuilder("sh", "-c", bmCmd).redirectErrorStream(true).start()
+            val bmOut = bmProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertEquals(0, bmProc.waitFor())
+            val bmCodes = DiagnosticsRunner.parseBatchedBindMountOutput(bmOut, 2, "__BM_UNIT__")
+            assertEquals(0, bmCodes[0])
+            assertNotEquals(0, bmCodes[1])
+            assertEquals("guest-$id0", d0.resolve(".kucode-files-$id0").readText())
+            assertEquals("mismatch", d1.resolve(".kucode-files-$id1").readText())
+
+            val checks = listOf(
+                "First" to "set -e\necho first-ok",
+                "Failing" to "set -e\necho boom >&2\nfalse\necho unreachable",
+                "Last" to "printf 'last-no-newline'",
+            )
+            val shCmd = DiagnosticsRunner.batchedShellChecksCommand(checks, "__SH_UNIT__")
+            val shProc = ProcessBuilder("sh", "-c", shCmd).redirectErrorStream(true).start()
+            val shOut = shProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            assertEquals(0, shProc.waitFor())
+            val items = DiagnosticsRunner.parseBatchedShellChecksOutput(shOut, checks, "__SH_UNIT__")
+            assertEquals(3, items.size)
+            assertTrue(items[0].ok)
+            assertTrue(items[0].detail.contains("first-ok"))
+            assertFalse(items[1].ok)
+            assertTrue(items[1].detail.contains("boom"))
+            assertFalse(items[1].detail.contains("unreachable"))
+            assertTrue(items[2].ok)
+            assertTrue(items[2].detail.contains("last-no-newline"))
+        } finally {
             deleteTreeNoFollow(dir)
         }
     }

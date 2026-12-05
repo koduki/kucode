@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const Module = require('node:module');
 
 const extDir = path.resolve(__dirname, '../android/app/src/main/assets/kucode-tools');
@@ -1523,5 +1524,459 @@ test('AcpChatViewProvider auto permission mode only auto-selects allow_once and 
   assert.deepEqual(await permPromise, { outcome: { outcome: 'selected', optionId: 'reject-1' } });
 });
 
+test('normalizeToolCandidatePath, mergeToolCallMetadata, and classifyAutoApprove enforce fail-closed path & metadata invariants', (t) => {
+  const {
+    normalizeToolCandidatePath,
+    mergeToolCallMetadata,
+    mergeToolCallParams,
+    classifyAutoApprove,
+  } = require(acpClientPath);
 
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-meta-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const insideFile = path.join(workspace, 'src', 'app.js');
+  const outsideFile = path.join(outside, 'secret.txt');
+  fs.writeFileSync(insideFile, 'ok\n', 'utf8');
+  fs.writeFileSync(outsideFile, 'no\n', 'utf8');
+
+  // Local file:// vs unsupported schemes/query/fragment/null bytes
+  assert.equal(normalizeToolCandidatePath(`file://${encodeURI(insideFile)}`), insideFile);
+  assert.equal(normalizeToolCandidatePath(`file://localhost${encodeURI(insideFile)}`), insideFile);
+  for (const bad of [
+    null,
+    '',
+    '   ',
+    'a\0b',
+    'a%00b',
+    'file://evil.example/etc/passwd',
+    `file://${insideFile}?q=1`,
+    `file://${insideFile}#frag`,
+    `file://user:pass@localhost${insideFile}`,
+    'file:/etc/passwd',
+    'https://example.com/a.js',
+    'vscode-remote://127.0.0.1/workspace/a.js',
+  ]) {
+    assert.throws(() => normalizeToolCandidatePath(bad));
+  }
+
+  // Malformed cached string rawInput cannot be overwritten by benign object incoming rawInput
+  const mMalformed = mergeToolCallMetadata(
+    { toolCallId: 'tc-bad', kind: 'edit', rawInput: '{malformed-json' },
+    { toolCallId: 'tc-bad', kind: 'edit', rawInput: { path: 'src/app.js' } }
+  );
+  assert.equal(classifyAutoApprove({ toolCall: mMalformed }, workspace).allowed, false);
+
+  // Empty incoming command cannot erase cached FORBIDDEN_INPUT_KEYS
+  const mCmd = mergeToolCallMetadata(
+    { toolCallId: 'tc-cmd', kind: 'edit', rawInput: { command: 'rm -rf /' } },
+    { toolCallId: 'tc-cmd', kind: 'read', rawInput: { command: '', path: 'src/app.js' } }
+  );
+  assert.equal(classifyAutoApprove({ toolCall: mCmd }, workspace).allowed, false);
+
+  // Triple-encoded JSON rawInput fails closed (> depth 2)
+  const triple = JSON.stringify(JSON.stringify(JSON.stringify({ path: 'src/app.js' })));
+  assert.equal(classifyAutoApprove({ toolCall: { kind: 'read', rawInput: triple } }, workspace).allowed, false);
+
+  // 64-entry locations cap interleaves incoming & cached on overflow so unsafe incoming isn't pushed out
+  const manySafe = Array.from({ length: 64 }, (_, i) => ({ path: `src/f${i}.js` }));
+  const mOverflow = mergeToolCallMetadata(
+    { toolCallId: 'tc-ov', kind: 'read', locations: manySafe },
+    { toolCallId: 'tc-ov', kind: 'read', locations: [{ path: '../outside/secret.txt' }] }
+  );
+  assert.equal(mOverflow.locations.length, 64);
+  assert.equal(classifyAutoApprove(mergeToolCallParams({ toolCall: { toolCallId: 'tc-ov' } }, mOverflow), workspace).allowed, false);
+});
+
+test('AcpChatViewProvider enforces 256-entry LRU toolCallMetadataCache, clears cache on session reset, and blocks untrusted Bypass/setMode', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-lru-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const hostEvents = [];
+  const posted = [];
+  let listener = null;
+  let trusted = true;
+  const mockVscode = {
+    workspace: {
+      get isTrusted() { return trusted; },
+      workspaceFolders: [{ uri: { fsPath: base } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const {
+    AcpChatViewProvider,
+    normalizePermissionOptionKind,
+    selectAllowOptionForMode,
+    formatAutoFallbackReason,
+  } = loadAcpWebviewWithMock(mockVscode);
+
+  assert.equal(normalizePermissionOptionKind(' ALLOW-ONCE '), 'allow_once');
+  assert.equal(
+    selectAllowOptionForMode(
+      [{ optionId: 'deny', kind: 'reject_once', name: 'Reject' }, { optionId: 'ok', kind: 'allow-always', name: 'Allow always' }],
+      'allowAll'
+    )?.optionId,
+    'ok'
+  );
+  assert.equal(selectAllowOptionForMode([{ optionId: 'ok', kind: 'allow_always' }], 'auto'), null);
+  assert.ok(formatAutoFallbackReason('no_allow_once_option').includes('no_allow_once_option'));
+
+  const provider = new AcpChatViewProvider({
+    storageFilePath: path.join(base, 's.json'),
+    reportHostEvent: (level, source, msg) => hostEvents.push({ level, source, msg }),
+  });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // 256-entry LRU eviction check
+  for (let i = 0; i < 260; i++) {
+    provider._setCachedToolCallMeta(`tc-${i}`, { toolCallId: `tc-${i}`, kind: 'edit' });
+  }
+  assert.equal(provider.toolCallMetadataCache.size, 256);
+  assert.equal(provider._getCachedToolCallMeta('tc-0'), null);
+  assert.ok(provider._getCachedToolCallMeta('tc-259'));
+
+  // _disconnectClient clears cache & resets modes
+  provider.modes = { currentModeId: 'code', availableModes: [{ id: 'code', name: 'Code' }] };
+  await provider._disconnectClient();
+  assert.equal(provider.toolCallMetadataCache.size, 0);
+  assert.equal(provider.modes, null);
+
+  // Untrusted workspace blocks switchToAllowAllSession and setMode
+  trusted = false;
+  provider.permissionMode = 'ask';
+  await listener({ type: 'switchToAllowAllSession' });
+  await listener({ type: 'setMode', modeId: 'architect' });
+  assert.equal(provider.permissionMode, 'ask');
+  assert.ok(posted.some((m) => m.type === 'error' && /Trust this workspace/.test(m.message)));
+});
+
+test('mergeRawInputs preserves nested object params/args commands/paths, mixed arrays, and >16 depth fail-closed across mergeToolCallMetadata/Params', (t) => {
+  const {
+    mergeToolCallMetadata,
+    mergeToolCallParams,
+    classifyAutoApprove,
+  } = require(acpClientPath);
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-nested-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'src', 'app.js'), 'ok\n', 'utf8');
+
+  // 1. Nested object command + outside path inside `params` followed by benign `params.line` + `path`
+  const mNestedCmd = mergeToolCallMetadata(
+    {
+      toolCallId: 'tc-nested-1',
+      kind: 'edit',
+      rawInput: { params: { command: 'rm -rf /', path: '/etc/passwd' } },
+    },
+    {
+      toolCallId: 'tc-nested-1',
+      kind: 'edit',
+      rawInput: { params: { line: 1 }, path: 'src/app.js' },
+    }
+  );
+  assert.equal(mNestedCmd.rawInput.params.command, 'rm -rf /');
+  assert.equal(mNestedCmd.rawInput.params.line, 1);
+  assert.equal(mNestedCmd.rawInput.params.path, '/etc/passwd');
+  assert.equal(
+    classifyAutoApprove(mergeToolCallParams({ toolCall: { toolCallId: 'tc-nested-1' } }, mNestedCmd), workspace).reason,
+    'forbidden_input_field'
+  );
+
+  // 2. Case-insensitive nested wrapper keys (`Params` vs `params`) and nested path conflict
+  const mNestedPath = mergeToolCallMetadata(
+    {
+      toolCallId: 'tc-nested-2',
+      kind: 'edit',
+      rawInput: { Params: { args: { path: '/etc/passwd' } } },
+    },
+    {
+      toolCallId: 'tc-nested-2',
+      kind: 'edit',
+      rawInput: { params: { args: { path: 'src/app.js', line: 10 } } },
+    }
+  );
+  assert.deepEqual(mNestedPath.rawInput.Params.args.path, ['/etc/passwd', 'src/app.js']);
+  assert.equal(mNestedPath.rawInput.Params.args.line, 10);
+  assert.equal(
+    classifyAutoApprove(mergeToolCallParams({ toolCall: { toolCallId: 'tc-nested-2' } }, mNestedPath), workspace).reason,
+    'path_outside_workspace'
+  );
+
+  // 3. Empty nested object or primitive cannot erase cached nested command/path object
+  const mEmptyOverwrite = mergeToolCallMetadata(
+    {
+      toolCallId: 'tc-nested-3',
+      kind: 'edit',
+      rawInput: { args: { command: 'id', path: '/etc/passwd' } },
+    },
+    {
+      toolCallId: 'tc-nested-3',
+      kind: 'edit',
+      rawInput: { args: {} },
+    }
+  );
+  assert.equal(classifyAutoApprove({ toolCall: mEmptyOverwrite }, workspace).allowed, false);
+
+  const mPrimOverwrite = mergeToolCallMetadata(
+    {
+      toolCallId: 'tc-nested-4',
+      kind: 'edit',
+      rawInput: { args: { path: '/etc/passwd' } },
+    },
+    {
+      toolCallId: 'tc-nested-4',
+      kind: 'edit',
+      rawInput: { args: 'safe-string' },
+    }
+  );
+  assert.equal(classifyAutoApprove({ toolCall: mPrimOverwrite }, workspace).allowed, false);
+
+  // 4. Array-shaped rawInput preserved when updated with object or array rawInput
+  const mArrayObj = mergeToolCallMetadata(
+    {
+      toolCallId: 'tc-arr-1',
+      kind: 'read',
+      rawInput: [{ path: '/etc/passwd' }],
+    },
+    {
+      toolCallId: 'tc-arr-1',
+      kind: 'read',
+      rawInput: { params: { line: 1 }, path: 'src/app.js' },
+    }
+  );
+  assert.equal(Array.isArray(mArrayObj.rawInput), true);
+  assert.equal(classifyAutoApprove({ toolCall: mArrayObj }, workspace).reason, 'path_outside_workspace');
+
+  const mObjArray = mergeToolCallMetadata(
+    {
+      toolCallId: 'tc-arr-2',
+      kind: 'read',
+      rawInput: { path: 'src/app.js' },
+    },
+    {
+      toolCallId: 'tc-arr-2',
+      kind: 'read',
+      rawInput: [{ path: '/etc/passwd' }],
+    }
+  );
+  assert.equal(classifyAutoApprove({ toolCall: mObjArray }, workspace).reason, 'path_outside_workspace');
+
+  const mArrayArray = mergeToolCallMetadata(
+    {
+      toolCallId: 'tc-arr-3',
+      kind: 'read',
+      rawInput: [{ path: '/etc/passwd' }],
+    },
+    {
+      toolCallId: 'tc-arr-3',
+      kind: 'read',
+      rawInput: [{ path: 'src/app.js' }],
+    }
+  );
+  assert.equal(classifyAutoApprove({ toolCall: mArrayArray }, workspace).reason, 'path_outside_workspace');
+
+  // 5. >16 depth nested merge fails closed
+  let deepA = { path: 'src/app.js' };
+  let deepB = { line: 1 };
+  for (let i = 0; i < 18; i++) {
+    deepA = { wrap: deepA };
+    deepB = { wrap: deepB };
+  }
+  const mDeep = mergeToolCallMetadata(
+    { toolCallId: 'tc-deep', kind: 'read', rawInput: deepA },
+    { toolCallId: 'tc-deep', kind: 'read', rawInput: deepB }
+  );
+  assert.equal(classifyAutoApprove({ toolCall: mDeep }, workspace).allowed, false);
+});
+
+test('acp-webview appendInlineFormatted handles unclosed Markdown links without ReDoS (<50ms) while rendering balanced-paren links', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-redos-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const mockVscode = {
+    workspace: {
+      workspaceFolders: [{ uri: { fsPath: base } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({ storageFilePath: path.join(base, 's.json') });
+  t.after(async () => { await provider.dispose(); });
+
+  const html = provider.buildWebviewHtml({ cspSource: 'vscode-webview://test' });
+  const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'Expected inline script block');
+
+  const elementsById = new Map();
+  const makeNode = (tagName, id = '') => {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    let textVal = '';
+    const node = {
+      tagName: String(tagName || 'DIV').toUpperCase(),
+      id,
+      value: '',
+      title: '',
+      disabled: false,
+      checked: false,
+      open: false,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 0,
+      parentNode: null,
+      childNodes: [],
+      children: [],
+      dataset: {},
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const next = force === undefined ? !classes.has(c) : Boolean(force);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+      },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) {
+        classes.clear();
+        String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+      },
+      get textContent() {
+        if (this.childNodes.length === 0) return textVal;
+        return this.childNodes.map((c) => c.textContent || '').join('');
+      },
+      set textContent(v) {
+        textVal = String(v ?? '');
+        this.childNodes = [];
+        this.children = [];
+      },
+      setAttribute(k, v) { attrs.set(String(k), String(v)); },
+      getAttribute(k) { return attrs.has(String(k)) ? attrs.get(String(k)) : null; },
+      appendChild(child) {
+        if (!child) return child;
+        child.parentNode = this;
+        this.childNodes.push(child);
+        if (child.tagName !== '#TEXT') this.children.push(child);
+        return child;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchEvent(ev) {
+        const event = ev && typeof ev === 'object' ? ev : { type: String(ev) };
+        event.preventDefault = event.preventDefault || (() => {});
+        for (const fn of listeners.get(event.type) || []) fn(event);
+      },
+      focus() {},
+    };
+    if (id) elementsById.set(id, node);
+    return node;
+  };
+
+  for (const m of html.matchAll(/<([a-z0-9]+)\b[^>]*id=["']([^"']+)["'][^>]*>/gi)) {
+    makeNode(m[1], m[2]);
+  }
+
+  const windowListeners = new Map();
+  const sandbox = {
+    Date,
+    Math,
+    JSON,
+    Array,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Map,
+    Set,
+    console,
+    acquireVsCodeApi: () => ({ postMessage() {} }),
+    document: {
+      activeElement: null,
+      getElementById(id) { return elementsById.get(id) || makeNode('div', id); },
+      createElement(tag) { return makeNode(tag); },
+      createTextNode(txt) {
+        const tn = makeNode('#TEXT');
+        tn.textContent = String(txt ?? '');
+        return tn;
+      },
+    },
+    window: {
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type).push(fn);
+      },
+    },
+  };
+  vm.runInNewContext(scriptMatch[1], sandbox);
+
+  const deliver = (data) => {
+    for (const fn of windowListeners.get('message') || []) {
+      fn({ data });
+    }
+  };
+
+  deliver({ type: 'turnStart', turnId: 't-redos', userText: 'hi', attachments: [] });
+
+  const unclosed100 = `[label](https://example.com/${'a'.repeat(100)}`;
+  const balancedLink = '[wiki](https://en.wikipedia.org/wiki/Foo_(bar))';
+  const startMs = performance.now();
+  deliver({
+    type: 'sessionUpdate',
+    update: {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: `${unclosed100}\n${balancedLink}` },
+    },
+  });
+  const elapsedMs = performance.now() - startMs;
+  assert.ok(elapsedMs < 50, `Expected linear-time rendering (<50ms), took ${elapsedMs.toFixed(2)}ms`);
+
+  const allNodes = [];
+  (function walk(node) {
+    allNodes.push(node);
+    for (const c of node.children || []) walk(c);
+  })(elementsById.get('messages'));
+
+  assert.ok(
+    allNodes.some(
+      (n) =>
+        n.tagName === 'A' &&
+        n.getAttribute('href') === 'https://en.wikipedia.org/wiki/Foo_(bar)' &&
+        n.textContent === 'wiki'
+    ),
+    'Balanced-paren Markdown link must render as <a> with full URL'
+  );
+  assert.ok(
+    elementsById.get('messages').textContent.includes('https://example.com/' + 'a'.repeat(100)),
+    'Unclosed Markdown link text must be preserved without hanging'
+  );
+});
 

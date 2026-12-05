@@ -81,6 +81,23 @@
       flex-wrap: wrap;
       font-size: 13.5px;
     }
+    .warn-banner {
+      background: #1c1607;
+      border: 1px solid var(--warn);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 13.5px;
+      color: var(--warn);
+    }
+    .hidden,
+    .warn-banner.hidden {
+      display: none;
+    }
     .card-head {
       display: flex;
       justify-content: space-between;
@@ -215,6 +232,9 @@
     <section class="card">
       <div id="statusMessage">ランタイム状態を確認しています...</div>
       <div class="bar-bg"><div id="progressBar" class="bar-fill"></div></div>
+      <div id="batteryWarnBanner" class="warn-banner hidden" role="status">
+        バッテリー最適化が有効（制限あり）のため、バックグラウンドや長時間利用時にサーバーが停止される場合があります。下の「バッテリー最適化除外」ボタンから除外設定を許可してください。
+      </div>
       <div class="actions">
         <button id="openEditorBtn" class="primary" disabled>エディタを開く</button>
         <button id="storageBtn">Android ストレージをマウント許可</button>
@@ -383,6 +403,7 @@
     const storageBtn = document.getElementById('storageBtn');
     const notifSettingsBtn = document.getElementById('notifSettingsBtn');
     const batterySettingsBtn = document.getElementById('batterySettingsBtn');
+    const batteryWarnBanner = document.getElementById('batteryWarnBanner');
     const restartBtn = document.getElementById('restartBtn');
     const storageHint = document.getElementById('storageHint');
 
@@ -554,6 +575,13 @@
       } else {
         storageBtn.textContent = 'Android ストレージをマウント許可';
         storageHint.textContent = '未許可でも /workspace と /android/shared は利用できます。Documents 等を直接開く場合は許可後に「サーバー再起動」してください。';
+      }
+      if (batteryWarnBanner) {
+        if (status.batteryOptIgnored === false) {
+          batteryWarnBanner.classList.remove('hidden');
+        } else {
+          batteryWarnBanner.classList.add('hidden');
+        }
       }
       refreshLogs();
 

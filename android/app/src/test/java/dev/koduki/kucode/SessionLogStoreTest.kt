@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -399,6 +400,232 @@ class SessionLogStoreTest {
         )
         for (msg in realAlerts) {
             assertNull("Expected null (alert) for: $msg", SessionLogStore.classifyBenignReason(msg))
+        }
+    }
+
+    @Test
+    fun readGuestProcessStats_scansDescendantsHandlesParensPageSizeAndExcludesHostPid() {
+        val dir = Files.createTempDirectory("kucode-guest-proc").toFile()
+        try {
+            val procDir = File(dir, "proc").apply { mkdirs() }
+            fun writeStat(pid: Int, comm: String, ppid: Int, rssPages: Long) {
+                val rest = Array(50) { "0" }
+                rest[0] = "S"
+                rest[1] = ppid.toString()
+                rest[21] = rssPages.toString()
+                val pidDir = File(procDir, pid.toString()).apply { mkdirs() }
+                File(pidDir, "stat").writeText("$pid ($comm) ${rest.joinToString(" ")}", Charsets.UTF_8)
+            }
+            writeStat(pid = 50, comm = "libproot.so", ppid = 1, rssPages = 100L)
+            writeStat(pid = 60, comm = "node (ext host 2)", ppid = 50, rssPages = 412L)
+            writeStat(pid = 61, comm = "bash child", ppid = 60, rssPages = 512L)
+            writeStat(pid = 62, comm = "kucode host", ppid = 50, rssPages = 9999L)
+            writeStat(pid = 99, comm = "other uid", ppid = 1, rssPages = 8888L)
+            // Pid dir without readable stat file should be skipped gracefully
+            File(procDir, "77").mkdirs()
+
+            assertEquals(
+                SessionTelemetryManager.GuestProcessStats(totalRssMb = 4L, processCount = 3),
+                SessionTelemetryManager.readGuestProcessStats(
+                    rootGuestPid = 50L,
+                    procDir = procDir,
+                    hostPid = 62,
+                    pageSizeBytes = 4096L,
+                ),
+            )
+            assertEquals(
+                SessionTelemetryManager.GuestProcessStats(totalRssMb = 16L, processCount = 3),
+                SessionTelemetryManager.readGuestProcessStats(
+                    rootGuestPid = 50L,
+                    procDir = procDir,
+                    hostPid = 62,
+                    pageSizeBytes = 16384L,
+                ),
+            )
+            assertEquals(
+                SessionTelemetryManager.GuestProcessStats(-1L, -1),
+                SessionTelemetryManager.readGuestProcessStats(rootGuestPid = null, procDir = procDir),
+            )
+            assertEquals(
+                SessionTelemetryManager.GuestProcessStats(-1L, -1),
+                SessionTelemetryManager.readGuestProcessStats(rootGuestPid = 0L, procDir = procDir),
+            )
+            assertEquals(
+                SessionTelemetryManager.GuestProcessStats(-1L, -1),
+                SessionTelemetryManager.readGuestProcessStats(rootGuestPid = 99999L, procDir = procDir),
+            )
+            assertEquals(
+                SessionTelemetryManager.GuestProcessStats(-1L, -1),
+                SessionTelemetryManager.readGuestProcessStats(rootGuestPid = 50L, procDir = File(dir, "missing")),
+            )
+        } finally {
+            deleteTreeNoFollow(dir)
+        }
+    }
+
+    @Test
+    fun thermalSamplingDirtyCheckFingerprintAndLogcatImeTrackerFilter() {
+        assertFalse(SessionTelemetryManager.shouldSamplePssAndCheckRefresh(1, "NONE"))
+        assertTrue(SessionTelemetryManager.shouldSamplePssAndCheckRefresh(3, "LIGHT"))
+        assertFalse(SessionTelemetryManager.shouldSamplePssAndCheckRefresh(3, "MODERATE"))
+        assertFalse(SessionTelemetryManager.shouldSamplePssAndCheckRefresh(6, "SEVERE"))
+        assertTrue(SessionTelemetryManager.shouldSamplePssAndCheckRefresh(9, "CRITICAL"))
+
+        assertFalse(SessionTelemetryManager.shouldRefreshAiReport(null, null))
+        assertFalse(SessionTelemetryManager.shouldRefreshAiReport("fp1", "fp1"))
+        assertTrue(SessionTelemetryManager.shouldRefreshAiReport("fp1", null))
+        assertTrue(SessionTelemetryManager.shouldRefreshAiReport("fp2", "fp1"))
+
+        assertNull(
+            SessionTelemetryManager.filterAndClassifyLogcatLine(
+                "11-24 00:33:21.100 I/ImeTracker( 4812): pkg:123: onRequestShow at ORIGIN_CLIENT",
+            ),
+        )
+        assertNull(
+            SessionTelemetryManager.filterAndClassifyLogcatLine(
+                "11-24 00:33:21.200 I/ImeTracker( 4812): pkg:123: onRequestHide at ORIGIN_CLIENT",
+            ),
+        )
+        assertEquals(
+            SessionLogStore.EventLevel.WARN,
+            SessionTelemetryManager.filterAndClassifyLogcatLine(
+                "11-24 00:33:21.300 W/ImeTracker( 4812): onRequestShow timed out",
+            )?.first,
+        )
+        assertEquals(
+            SessionLogStore.EventLevel.INFO,
+            SessionTelemetryManager.filterAndClassifyLogcatLine(
+                "11-24 00:33:21.400 I/cr_Ime( 4812): focused",
+            )?.first,
+        )
+
+        val dir = Files.createTempDirectory("kucode-fp-test").toFile()
+        var nowMs = 1_760_900_000_000L
+        try {
+            val store = SessionLogStore(diagnosticsRootDir = File(dir, "diag"), clockMs = { nowMs })
+            assertEquals("", store.currentActivityFingerprint())
+            store.startSession(pid = 1001, env = sampleEnv())
+            store.updateSessionState(runtimeState = "READY")
+            store.recordMetric(
+                SessionLogStore.MetricSnapshot(
+                    timestampMs = nowMs,
+                    trigger = "server_ready",
+                    thermalStatus = "NONE",
+                    serverAlive = true,
+                ),
+            )
+            val baseFp = store.currentActivityFingerprint()
+
+            nowMs += 1_000L
+            store.recordMetric(
+                SessionLogStore.MetricSnapshot(
+                    timestampMs = nowMs,
+                    trigger = "periodic_1m",
+                    thermalStatus = "LIGHT",
+                    serverAlive = true,
+                ),
+            )
+            assertEquals(baseFp, store.currentActivityFingerprint())
+
+            store.recordEvent(SessionLogStore.EventLevel.INFO, "test", "event")
+            val eventFp = store.currentActivityFingerprint()
+            assertNotEquals(baseFp, eventFp)
+
+            val sp = store.startSpan("test.span", startMs = nowMs)!!
+            val spanFp = store.currentActivityFingerprint()
+            assertNotEquals(eventFp, spanFp)
+            store.endSpan(sp.spanId, endMs = nowMs + 50L)
+            assertNotEquals(spanFp, store.currentActivityFingerprint())
+        } finally {
+            deleteTreeNoFollow(dir)
+        }
+    }
+
+    @Test
+    fun fiveRealDeviceBenignRulesRepresentativeMetricsAndSection6SpansSummary() {
+        val benignCases = listOf(
+            "W/ActivityThread(100): Not starting debugger since process cannot load the jdwp agent.",
+            "W/AudioCapabilities(100): Unsupported mime audio/ac4",
+            "W/VideoCapabilities(100): Unsupported mime video/x-vnd.on2.vp8",
+            "W/System(100): ClassLoader referenced unknown path: /system/framework/tcmclient.jar",
+            "W/ziparchive(100): Unable to open '/system/framework/QXPerformance.dm': No such file",
+            "W/ziparchive(100): Unable to open '/system/framework/tcmiface.dm': No such file",
+            "W/cr_media(100): BLUETOOTH_CONNECT permission is missing.",
+            "W/cr_media(100): Requires BLUETOOTH permission",
+            "E/InputEventReceiver(100): Attempted to finish an input event but the input event receiver has already been disposed.",
+            "W/VRI[PopupWindow:1234](100): Dropping event due to root view being removed",
+        )
+        for (msg in benignCases) {
+            val reason = SessionLogStore.classifyBenignReason(msg)
+            assertNotNull("Expected benign for: $msg", reason)
+            assertTrue(reason!!.startsWith("benign: "))
+        }
+
+        // Edge cases for selectRepresentativeMetrics
+        assertEquals(emptyList<SessionLogStore.MetricSnapshot>(), SessionLogStore.selectRepresentativeMetrics(emptyList(), 5))
+        val small = listOf(SessionLogStore.MetricSnapshot(timestampMs = 1L, trigger = "only"))
+        assertEquals(1, SessionLogStore.selectRepresentativeMetrics(small, 1).size)
+        assertEquals(0, SessionLogStore.selectRepresentativeMetrics(small, 0).size)
+
+        val baseTs = 1_760_950_000_000L
+        val all = (0 until 30).map { i ->
+            when (i) {
+                0 -> SessionLogStore.MetricSnapshot(timestampMs = baseTs + i * 1000L, offsetMs = i * 1000L, trigger = "startup", serverAlive = true)
+                5 -> SessionLogStore.MetricSnapshot(timestampMs = baseTs + i * 1000L, offsetMs = i * 1000L, trigger = "manual", serverAlive = true)
+                12 -> SessionLogStore.MetricSnapshot(timestampMs = baseTs + i * 1000L, offsetMs = i * 1000L, trigger = "periodic_sample", lowMemory = true, serverAlive = true)
+                18 -> SessionLogStore.MetricSnapshot(timestampMs = baseTs + i * 1000L, offsetMs = i * 1000L, trigger = "periodic_sample", thermalStatus = "MODERATE", serverAlive = false)
+                29 -> SessionLogStore.MetricSnapshot(timestampMs = baseTs + i * 1000L, offsetMs = i * 1000L, trigger = "shutdown", thermalStatus = "MODERATE", serverAlive = false)
+                else -> SessionLogStore.MetricSnapshot(timestampMs = baseTs + i * 1000L, offsetMs = i * 1000L, trigger = "periodic_sample", thermalStatus = if (i > 18) "MODERATE" else "NONE", serverAlive = i < 18)
+            }
+        }
+        val selected = SessionLogStore.selectRepresentativeMetrics(all, maxRows = 8)
+        assertTrue(selected.size in 5..8)
+        assertEquals(selected.map { it.offsetMs }.sorted().distinct(), selected.map { it.offsetMs })
+        for (req in listOf(0L, 5_000L, 12_000L, 18_000L, 29_000L)) {
+            assertTrue(selected.any { it.offsetMs == req })
+        }
+
+        val dir = Files.createTempDirectory("kucode-sec6-unit").toFile()
+        var nowMs = 1_760_960_000_000L
+        try {
+            val store = SessionLogStore(diagnosticsRootDir = File(dir, "diag"), clockMs = { nowMs })
+            val session = store.startSession(pid = 2002, env = sampleEnv())
+            val secret = "ghp_" + "99887766554433221100aabbcc"
+            store.recordSpan(
+                name = "unit.step",
+                startMs = nowMs + 10L,
+                endMs = nowMs + 210L,
+                status = SessionLogStore.SpanStatus.ERROR,
+                statusMessage = "fail key=$secret",
+            )
+            store.recordMetric(
+                SessionLogStore.MetricSnapshot(
+                    timestampMs = nowMs + 20L,
+                    trigger = "guest_sample",
+                    guestRssMb = 123L,
+                    guestProcessCount = 4,
+                    runtimeState = "READY",
+                    serverAlive = true,
+                ),
+            )
+            store.endSession("done")
+
+            val report = store.renderSessionBundle(session.sessionId, "ai")!!
+            assertTrue(report.contains("## 6. スパン要約 (Spans Summary)"))
+            val sec6 = report.substring(report.indexOf("## 6. スパン要約 (Spans Summary)"))
+            assertTrue(sec6.contains("unit.step"))
+            assertTrue(sec6.contains("200"))
+            assertFalse(sec6.contains(secret))
+
+            val row = report.lines().first { it.startsWith("| +") && it.contains("guest_sample") }
+            assertTrue(row.contains("123MB(4)"))
+
+            val otlp = OtlpJsonSerializer.serializeSession(store, session.sessionId)!!
+            val metricsStr = otlp.metricsJson!!.toString()
+            assertTrue(metricsStr.contains("kucode.guest.rss_mb"))
+            assertTrue(metricsStr.contains("kucode.guest.process_count"))
+        } finally {
+            deleteTreeNoFollow(dir)
         }
     }
 }

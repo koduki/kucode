@@ -55,6 +55,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class SessionTelemetryManager private constructor(private val appContext: Context) {
 
+    data class GuestProcessStats(
+        val totalRssMb: Long = -1L,
+        val processCount: Int = -1,
+    )
+
     private val diagnosticsDir = File(appContext.filesDir, "diagnostics")
     private val vscodeDataDir = File(appContext.filesDir, "runtime/vscode-data")
     private val otlpOutboxDir = File(appContext.filesDir, "otlp-outbox")
@@ -106,6 +111,9 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
     private var runtimeStateProvider: () -> String = { "IDLE" }
 
     @Volatile
+    private var guestRootPidProvider: () -> Long? = { null }
+
+    @Volatile
     private var lastActiveView: String = "BOOT"
 
     @Volatile
@@ -116,9 +124,11 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
     fun bindRuntimeProviders(
         isServerAlive: () -> Boolean,
         currentRuntimeState: () -> String,
+        guestRootPidProvider: () -> Long? = { null },
     ) {
         serverAliveProvider = isServerAlive
         runtimeStateProvider = currentRuntimeState
+        this.guestRootPidProvider = guestRootPidProvider
     }
 
     /**
@@ -743,14 +753,27 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
         if (metricsJob?.isActive == true) return
         metricsJob = scope.launch {
             var tick = 0
+            var lastThermalStatus = "UNKNOWN"
+            var lastRefreshedFingerprint: String? = null
             while (isActive && store.currentSessionId() != null) {
                 delay(PERIODIC_METRICS_INTERVAL_MS)
                 tick++
-                // Sample PSS and refresh latest-ai-report.md every 3rd tick (~3 min)
-                val includePss = (tick % 3 == 0)
-                captureMetricSnapshot("periodic_${tick}m", includePss = includePss)
-                if (includePss) {
-                    runCatching { store.refreshLatestAiReport(vscodeDataDir) }
+                val sampleAndCheck = shouldSamplePssAndCheckRefresh(tick, lastThermalStatus)
+                val snapshot = captureMetricSnapshot("periodic_${tick}m", includePss = sampleAndCheck)
+                lastThermalStatus = snapshot.thermalStatus
+                if (sampleAndCheck) {
+                    val currentFingerprint = runCatching { store.currentActivityFingerprint() }
+                        .getOrNull()
+                        ?.takeIf { it.isNotEmpty() }
+                    if (shouldRefreshAiReport(currentFingerprint, lastRefreshedFingerprint)) {
+                        val refreshed = runCatching {
+                            store.refreshLatestAiReport(vscodeDataDir)
+                            true
+                        }.getOrDefault(false)
+                        if (refreshed) {
+                            lastRefreshedFingerprint = currentFingerprint
+                        }
+                    }
                 }
             }
         }
@@ -842,6 +865,22 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
             -1L
         }
 
+        val guestPid = runCatching { guestRootPidProvider() }.getOrNull()
+        val pageSizeBytes = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }
+            .getOrDefault(4096L)
+            .let { if (it > 0L) it else 4096L }
+        val guestStats = if (guestPid != null && guestPid > 0L) {
+            runCatching {
+                readGuestProcessStats(
+                    rootGuestPid = guestPid,
+                    hostPid = android.os.Process.myPid(),
+                    pageSizeBytes = pageSizeBytes,
+                )
+            }.getOrDefault(GuestProcessStats())
+        } else {
+            GuestProcessStats()
+        }
+
         val openFds = runCatching { File("/proc/self/fd").list()?.size ?: -1 }.getOrDefault(-1)
         val threads = runCatching { Thread.activeCount() }.getOrDefault(-1)
         val freeDiskMb = runCatching { appContext.filesDir.usableSpace / BYTES_PER_MB }.getOrDefault(-1L)
@@ -876,6 +915,8 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
             serverAlive = runCatching { serverAliveProvider() }.getOrDefault(false),
             activeView = lastActiveView,
             windowFocus = lastWindowFocus,
+            guestRssMb = guestStats.totalRssMb,
+            guestProcessCount = guestStats.processCount,
         )
     }
 
@@ -892,6 +933,90 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
                 instance ?: SessionTelemetryManager(context.applicationContext).also { instance = it }
             }
         }
+
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        private data class ProcStatNode(
+            val ppid: Long,
+            val rssPages: Long,
+        )
+
+        internal fun readGuestProcessStats(
+            rootGuestPid: Long?,
+            procDir: File = File("/proc"),
+            hostPid: Int = -1,
+            pageSizeBytes: Long = 4096L,
+        ): GuestProcessStats {
+            if (rootGuestPid == null || rootGuestPid <= 0L) return GuestProcessStats()
+            if (hostPid > 0 && rootGuestPid == hostPid.toLong()) return GuestProcessStats()
+            if (!procDir.isDirectory) return GuestProcessStats()
+            val entries = runCatching { procDir.listFiles() }.getOrNull() ?: return GuestProcessStats()
+
+            val nodes = HashMap<Long, ProcStatNode>()
+            val childrenByPpid = HashMap<Long, MutableList<Long>>()
+            for (entry in entries) {
+                val name = entry.name
+                if (name.isEmpty() || !name.all { it in '0'..'9' }) continue
+                if (!entry.isDirectory) continue
+                val pid = name.toLongOrNull() ?: continue
+                val statText = runCatching { File(entry, "stat").readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                val openIdx = statText.indexOf('(')
+                val closeIdx = statText.lastIndexOf(')')
+                if (openIdx <= 0 || closeIdx <= openIdx) continue
+                val parsedPid = statText.substring(0, openIdx).trim().toLongOrNull() ?: pid
+                val afterParen = statText.substring(closeIdx + 1).trim()
+                if (afterParen.isEmpty()) continue
+                val tokens = afterParen.split(WHITESPACE_REGEX)
+                if (tokens.size <= 21) continue
+                val ppid = tokens[1].toLongOrNull() ?: continue
+                val rssPages = (tokens[21].toLongOrNull() ?: 0L).coerceAtLeast(0L)
+                nodes[parsedPid] = ProcStatNode(ppid = ppid, rssPages = rssPages)
+                childrenByPpid.getOrPut(ppid) { ArrayList() }.add(parsedPid)
+            }
+
+            if (!nodes.containsKey(rootGuestPid)) return GuestProcessStats()
+
+            val safePageSizeBytes = if (pageSizeBytes > 0L) pageSizeBytes else 4096L
+            var totalRssPages = 0L
+            var processCount = 0
+            val visited = HashSet<Long>()
+            val queue = java.util.ArrayDeque<Long>()
+            visited.add(rootGuestPid)
+            queue.add(rootGuestPid)
+
+            while (queue.isNotEmpty()) {
+                val currentPid = queue.removeFirst()
+                if (hostPid > 0 && currentPid == hostPid.toLong()) continue
+                val node = nodes[currentPid] ?: continue
+                totalRssPages += node.rssPages
+                processCount++
+                val children = childrenByPpid[currentPid] ?: continue
+                for (childPid in children) {
+                    if (hostPid > 0 && childPid == hostPid.toLong()) continue
+                    if (visited.add(childPid)) {
+                        queue.add(childPid)
+                    }
+                }
+            }
+
+            if (processCount <= 0) return GuestProcessStats()
+            val totalRssMb = (totalRssPages * safePageSizeBytes) / BYTES_PER_MB
+            return GuestProcessStats(totalRssMb = totalRssMb, processCount = processCount)
+        }
+
+        internal fun shouldSamplePssAndCheckRefresh(tick: Int, lastThermalStatus: String): Boolean {
+            if (tick <= 0) return false
+            val interval = when (lastThermalStatus.trim().uppercase(Locale.US)) {
+                "MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN" -> 9
+                else -> 3
+            }
+            return tick % interval == 0
+        }
+
+        internal fun shouldRefreshAiReport(
+            currentFingerprint: String?,
+            lastRefreshedFingerprint: String?,
+        ): Boolean = currentFingerprint != null && currentFingerprint != lastRefreshedFingerprint
 
         private val LOGCAT_TIME_REGEX = Regex(
             "^\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\s+([VDIWEFA])/([^(:]+)(?:\\(\\s*\\d+\\))?:\\s*(.*)$",
@@ -925,6 +1050,11 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
                 "E" -> SessionLogStore.EventLevel.ERROR
                 "W" -> SessionLogStore.EventLevel.WARN
                 "I" -> {
+                    if (tag.equals("ImeTracker", ignoreCase = true) &&
+                        (body.contains("onRequestShow") || body.contains("onRequestHide"))
+                    ) {
+                        return null
+                    }
                     if (INTERESTING_INFO_TAGS.any { tag.contains(it, ignoreCase = true) }) {
                         SessionLogStore.EventLevel.INFO
                     } else {
