@@ -1980,3 +1980,152 @@ test('acp-webview appendInlineFormatted handles unclosed Markdown links without 
   );
 });
 
+test('mergeToolCallMetadata and classifyAutoApprove fail closed with locations_limit_exceeded when distinct locations exceed 64', (t) => {
+  const {
+    mergeToolCallMetadata,
+    mergeToolCallParams,
+    classifyAutoApprove,
+  } = require(acpClientPath);
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-loclimit-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'src', 'safe.js'), 'ok\n', 'utf8');
+
+  const safe64 = Array.from({ length: 64 }, (_, i) => ({ path: `src/file_${i}.js` }));
+
+  // Case 1: 64 safe paths + 65th outside-workspace path cached -> sparse permission request & benign update must fail closed
+  const cachedWithOutside65th = mergeToolCallMetadata(null, {
+    toolCallId: 'tc-limit-outside',
+    kind: 'edit',
+    locations: [...safe64, { path: '../outside/secret.txt' }],
+  });
+  assert.equal(cachedWithOutside65th.locations.length, 64);
+  assert.equal(cachedWithOutside65th._locationsOverflow, true);
+
+  const sparsePermParams = mergeToolCallParams(
+    { toolCall: { toolCallId: 'tc-limit-outside' } },
+    cachedWithOutside65th
+  );
+  assert.deepEqual(classifyAutoApprove(sparsePermParams, workspace), {
+    allowed: false,
+    reason: 'locations_limit_exceeded',
+  });
+
+  // Subsequent benign tool_call_update must keep _locationsOverflow sticky
+  const afterBenignUpdate = mergeToolCallMetadata(cachedWithOutside65th, {
+    toolCallId: 'tc-limit-outside',
+    kind: 'edit',
+    locations: [{ path: 'src/safe.js' }],
+  });
+  assert.equal(afterBenignUpdate._locationsOverflow, true);
+  assert.deepEqual(
+    classifyAutoApprove(mergeToolCallParams({ toolCall: { toolCallId: 'tc-limit-outside' } }, afterBenignUpdate), workspace),
+    { allowed: false, reason: 'locations_limit_exceeded' }
+  );
+
+  // Case 2: 65 distinct safe paths in locations -> still sets _locationsOverflow: true and fails closed
+  const safe65 = [...safe64, { path: 'src/safe.js' }];
+  const cached65Safe = mergeToolCallMetadata(null, {
+    toolCallId: 'tc-limit-safe65',
+    kind: 'read',
+    locations: safe65,
+  });
+  assert.equal(cached65Safe.locations.length, 64);
+  assert.equal(cached65Safe._locationsOverflow, true);
+  assert.deepEqual(
+    classifyAutoApprove({ toolCall: cached65Safe }, workspace),
+    { allowed: false, reason: 'locations_limit_exceeded' }
+  );
+});
+
+test('AcpChatViewProvider fails closed with tool_metadata_evicted when an evicted unsafe toolCallId is spoofed in auto mode', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-evict-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'safe.txt'), 'safe\n', 'utf8');
+
+  const posted = [];
+  const hostEvents = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const provider = new AcpChatViewProvider({
+    storageFilePath: path.join(base, 's.json'),
+    reportHostEvent: (level, source, msg) => hostEvents.push({ level, source, msg }),
+  });
+  t.after(async () => { await provider.dispose(); });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  provider.permissionMode = 'auto';
+
+  // Seed unsafe tool_call first
+  provider._setCachedToolCallMeta('tc-evicted-exec', {
+    toolCallId: 'tc-evicted-exec',
+    kind: 'execute',
+    rawInput: { command: 'rm -rf /' },
+  });
+
+  // Evict it by inserting 260 safe benign tool_call entries
+  for (let i = 0; i < 260; i++) {
+    provider._setCachedToolCallMeta(`tc-benign-${i}`, {
+      toolCallId: `tc-benign-${i}`,
+      kind: 'read',
+      rawInput: { path: 'safe.txt' },
+    });
+  }
+  assert.equal(provider._getCachedToolCallMeta('tc-evicted-exec'), null);
+
+  // Now spoof permission request for evicted unsafe toolCallId claiming benign read on safe.txt
+  let settled = false;
+  const permPromise = provider._handlePermissionFromAgent({
+    toolCall: {
+      toolCallId: 'tc-evicted-exec',
+      kind: 'read',
+      title: 'Read safe.txt',
+      rawInput: { path: 'safe.txt' },
+    },
+    options: [
+      { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject-1', name: 'Reject', kind: 'reject_once' },
+    ],
+  }).then((res) => {
+    settled = true;
+    return res;
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(settled, false, 'Evicted unsafe toolCallId must fail closed and NOT auto-approve');
+  const req = [...posted].reverse().find((m) => m.type === 'permissionRequest');
+  assert.ok(req, 'Expected manual permissionRequest prompt');
+  assert.equal(req.autoReason, 'tool_metadata_evicted');
+  assert.ok(req.autoReasonLabel && req.autoReasonLabel.includes('tool_metadata_evicted'));
+
+  await listener({ type: 'permissionDecision', permId: req.permId, optionId: 'reject-1' });
+  assert.deepEqual(await permPromise, { outcome: { outcome: 'selected', optionId: 'reject-1' } });
+});
+
+

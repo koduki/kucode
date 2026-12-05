@@ -11,6 +11,7 @@ const {
   resolveExecutableOnPath,
   resolveSafeWorkspacePath,
   isAuthRequiredError,
+  inspectToolRawInput,
   classifyAutoApprove,
   mergeToolCallMetadata,
   mergeToolCallParams,
@@ -23,6 +24,7 @@ const VALID_PERMISSION_MODES = new Set(['ask', 'auto', 'allowAll']);
 const MAX_QUEUE = 20;
 const MAX_SNAPSHOT_TURNS = 50;
 const MAX_TOOL_CALL_CACHE = 256;
+const MAX_EVICTED_UNSAFE_IDS = 1024;
 const WORKSPACE_STATE_KEY = 'kucode.acp.sessions.v1';
 
 function createNonce() {
@@ -105,6 +107,10 @@ function formatAutoFallbackReason(reasonCode) {
       return `読取/編集以外のツール種別のため手動承認が必要です (${code})`;
     case 'forbidden_input_field':
       return `コマンド実行・外部URL・解析不能な入力を含むため手動承認が必要です (${code})`;
+    case 'locations_limit_exceeded':
+      return `対象パス数が上限を超えたため手動承認が必要です (${code})`;
+    case 'tool_metadata_evicted':
+      return `ツール履歴キャッシュ上限により安全情報を再確認するため手動承認が必要です (${code})`;
     case 'missing_target_path':
       return `対象ファイルパスが特定できないため手動承認が必要です (${code})`;
     case 'missing_workspace_root':
@@ -507,6 +513,8 @@ class AcpChatViewProvider {
     this.activeTurnRecord = null;
     this.turnSnapshots = new Map();
     this.toolCallMetadataCache = new Map();
+    this.evictedUnsafeToolCallIds = new Set();
+    this.evictedUnsafeOverflow = false;
     this.promptQueue = [];
     this.nextQueueSeq = 1;
     this.implicitContextEnabled = true;
@@ -520,6 +528,25 @@ class AcpChatViewProvider {
 
   _clearToolCallMetaCache() {
     this.toolCallMetadataCache.clear();
+    this.evictedUnsafeToolCallIds.clear();
+    this.evictedUnsafeOverflow = false;
+  }
+
+  _isUnsafeToolCallMeta(meta) {
+    if (!meta || typeof meta !== 'object') return false;
+    if (meta._locationsOverflow === true) return true;
+    if (inspectToolRawInput(meta.rawInput).hasForbiddenField) return true;
+    const kindLower = typeof meta.kind === 'string' ? meta.kind.trim().toLowerCase() : '';
+    if (kindLower && (FORBIDDEN_AUTO_KINDS.includes(kindLower) || !SAFE_AUTO_KINDS.includes(kindLower))) {
+      return true;
+    }
+    const hasLocs = Array.isArray(meta.locations) && meta.locations.length > 0;
+    const hasRaw = meta.rawInput !== undefined && meta.rawInput !== null && meta.rawInput !== '';
+    if (kindLower || hasLocs || hasRaw) {
+      const checkKind = kindLower || 'edit';
+      return classifyAutoApprove({ toolCall: { ...meta, kind: checkKind } }, getWorkspaceRoot()).allowed !== true;
+    }
+    return false;
   }
 
   _getCachedToolCallMeta(toolCallId) {
@@ -542,7 +569,15 @@ class AcpChatViewProvider {
     while (this.toolCallMetadataCache.size > MAX_TOOL_CALL_CACHE) {
       const oldestKey = this.toolCallMetadataCache.keys().next().value;
       if (oldestKey === undefined) break;
+      const evictedMeta = this.toolCallMetadataCache.get(oldestKey);
       this.toolCallMetadataCache.delete(oldestKey);
+      if (this._isUnsafeToolCallMeta(evictedMeta)) {
+        if (this.evictedUnsafeToolCallIds.size < MAX_EVICTED_UNSAFE_IDS) {
+          this.evictedUnsafeToolCallIds.add(oldestKey);
+        } else {
+          this.evictedUnsafeOverflow = true;
+        }
+      }
     }
   }
 
@@ -2268,7 +2303,14 @@ class AcpChatViewProvider {
 
     const options = Array.isArray(mergedParams && mergedParams.options) ? mergedParams.options : [];
     const toolCall = (mergedParams && mergedParams.toolCall) || {};
-    const autoCheck = classifyAutoApprove(mergedParams, getWorkspaceRoot());
+    let autoCheck = classifyAutoApprove(mergedParams, getWorkspaceRoot());
+    if (
+      sessionMatches &&
+      ((toolCallId && this.evictedUnsafeToolCallIds.has(toolCallId)) ||
+        (this.evictedUnsafeOverflow && !cachedMeta))
+    ) {
+      autoCheck = { allowed: false, reason: 'tool_metadata_evicted' };
+    }
     const kind = typeof toolCall.kind === 'string' ? toolCall.kind.trim() : '';
     const redactedShortTitle = redactSensitiveText(toolCall.title || toolCall.name || 'ツール実行').slice(0, 120);
 

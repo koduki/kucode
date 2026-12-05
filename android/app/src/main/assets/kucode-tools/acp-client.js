@@ -718,6 +718,15 @@ function mergeToolCallMetadata(cachedMeta, incomingToolCall) {
   };
   const uniqCached = dedupeList(cachedLocs);
   const uniqIncoming = dedupeList(incomingLocs);
+  const allSeen = new Set();
+  for (const loc of uniqCached) allSeen.add(stableSerializeForDedupe(loc));
+  for (const loc of uniqIncoming) allSeen.add(stableSerializeForDedupe(loc));
+  const locationsOverflow = Boolean(
+    cached._locationsOverflow ||
+    incoming._locationsOverflow ||
+    allSeen.size > MAX_LOCATIONS
+  );
+
   const mergedLocations = [];
   const seenLocations = new Set();
   const pushLoc = (loc) => {
@@ -766,6 +775,12 @@ function mergeToolCallMetadata(cachedMeta, incomingToolCall) {
     merged.locations = mergedLocations;
   }
 
+  if (locationsOverflow) {
+    merged._locationsOverflow = true;
+  } else {
+    delete merged._locationsOverflow;
+  }
+
   if (cached.rawInput !== undefined || incoming.rawInput !== undefined) {
     merged.rawInput = mergeRawInputs(cached.rawInput, incoming.rawInput);
   }
@@ -804,6 +819,10 @@ function classifyAutoApprove(params, workspaceRoot) {
   const inspected = inspectToolRawInput(toolCall.rawInput);
   if (inspected.hasForbiddenField) {
     return { allowed: false, reason: 'forbidden_input_field' };
+  }
+
+  if (toolCall._locationsOverflow === true) {
+    return { allowed: false, reason: 'locations_limit_exceeded' };
   }
 
   const candidatePaths = [...inspected.paths];
@@ -1625,6 +1644,7 @@ module.exports = {
   resolveExecutableOnPath,
   resolveSafeWorkspacePath,
   normalizeToolCandidatePath,
+  inspectToolRawInput,
   mergeToolCallMetadata,
   mergeToolCallParams,
   sliceLines,
