@@ -246,6 +246,7 @@ class MainActivity : AppCompatActivity() {
             PosixRuntimeManager.HostActions(
                 onOpenBootPage = { runOnUiThread { loadBootPage() } },
                 onRequestStoragePermission = { runOnUiThread { openAllFilesPermissionSettings() } },
+                onOpenBatterySettings = { runOnUiThread { if (!isDestroyed) openBatteryOptimizationSettings() } },
                 onCopyToClipboard = { text -> copyTextToClipboard(text) },
                 onReadFromClipboard = { readTextFromClipboard() },
                 onLaunchAndroidApp = { pkg ->
@@ -451,27 +452,9 @@ class MainActivity : AppCompatActivity() {
                     //    a sticky Android WebView permission modal (paste runs via kucode-tools GET /clipboard).
                     // 2. Forward uncaught window errors & unhandled promise rejections to console.error so
                     //    WebChromeClient.onConsoleMessage captures full details in SessionTelemetryManager
-                    //    (filtering benign Chromium ResizeObserver loop notifications).
+                    //    (filtering benign Chromium ResizeObserver loop notifications and expanding Event reasons).
                     view.evaluateJavascript(
-                        """
-                        try {
-                          if (navigator.clipboard && 'readText' in navigator.clipboard) {
-                            Object.defineProperty(navigator.clipboard, 'readText', { value: undefined, configurable: true });
-                          }
-                          if (!window.__kucodeDiagHooked) {
-                            window.__kucodeDiagHooked = true;
-                            window.addEventListener('error', function(e) {
-                              var msg = String(e && (e.message || e.error) || 'unknown');
-                              if (msg.indexOf('ResizeObserver loop') !== -1) return;
-                              console.error('[window.onerror] ' + msg);
-                            });
-                            window.addEventListener('unhandledrejection', function(e) {
-                              var r = e && e.reason;
-                              console.error('[unhandledrejection] ' + (r && (r.stack || r.message) || r));
-                            });
-                          }
-                        } catch (_) {}
-                        """.trimIndent(),
+                        PosixRuntimeConfig.buildEditorDiagnosticHookScript(),
                         null,
                     )
                 }
@@ -482,6 +465,12 @@ class MainActivity : AppCompatActivity() {
                 if (!url.isNullOrEmpty()) {
                     telemetry.info("webview.nav", "onPageFinished: ${LogRedactor.redact(url)}")
                 }
+                persistWorkspaceFromEditorUrl(url)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                persistWorkspaceFromEditorUrl(url)
             }
 
             override fun shouldOverrideUrlLoading(
@@ -953,6 +942,23 @@ class MainActivity : AppCompatActivity() {
         webView.visibility = View.VISIBLE
         webView.onResume()
         webView.requestFocus()
+    }
+
+    private fun persistWorkspaceFromEditorUrl(url: String?) {
+        val editorPort = runtimeManager.getStatus().port
+        val query = PosixRuntimeConfig.extractEditorWorkspaceQuery(url, editorPort) ?: return
+        runtimeManager.updatePersistedWorkspace(query)
+        val latestLaunchUrl = runtimeManager.editorLaunchUrl()
+        val currentLoadedUrl = loadedEditorUrl
+        if (currentLoadedUrl != null && latestLaunchUrl != null) {
+            val loadedUri = runCatching { Uri.parse(currentLoadedUrl) }.getOrNull()
+            val latestUri = runCatching { Uri.parse(latestLaunchUrl) }.getOrNull()
+            val loadedToken = loadedUri?.getQueryParameter("tkn").orEmpty()
+            val latestToken = latestUri?.getQueryParameter("tkn").orEmpty()
+            if (loadedToken.isNotEmpty() && loadedToken == latestToken && loadedUri?.port == latestUri?.port) {
+                loadedEditorUrl = latestLaunchUrl
+            }
+        }
     }
 
     private fun maybeRequestNotificationPermissionOnLaunch() {

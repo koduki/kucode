@@ -2,7 +2,14 @@ package dev.koduki.kucode
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.util.Locale
 
 /**
  * Pure-JVM configuration builder for PRoot + Debian minimal + embedded openvscode-server.
@@ -11,7 +18,7 @@ import java.io.File
  */
 object PosixRuntimeConfig {
 
-    const val RUNTIME_VERSION = "0.10.3-debian12-openvscode-1.109.5"
+    const val RUNTIME_VERSION = "0.10.4-debian12-openvscode-1.109.5"
     const val ASSET_ROOTFS = "runtime/debian-arm64-rootfs.tgz"
     const val ASSET_OPENVSCODE = "runtime/openvscode-server-linux-arm64.tgz"
 
@@ -20,6 +27,8 @@ object PosixRuntimeConfig {
     const val GUEST_SDK = "/root/Android/Sdk"
 
     const val GUEST_WORKSPACE = "/workspace"
+    const val DEFAULT_EDITOR_WORKSPACE_QUERY = "folder=$GUEST_WORKSPACE"
+    private const val MAX_EDITOR_WORKSPACE_QUERY_LENGTH = 1024
     const val GUEST_HOME = "/root"
     const val GUEST_OPENVSCODE_DIR = "/opt/openvscode-server"
     const val GUEST_OPENVSCODE_BIN = "$GUEST_OPENVSCODE_DIR/bin/openvscode-server"
@@ -139,6 +148,342 @@ object PosixRuntimeConfig {
         }
         return true
     }
+
+    /**
+     * Diagnostic hook injected into loopback editor WebView `onPageStarted`:
+     * - Masks `navigator.clipboard.readText` so paste relies on KuCode's authenticated bridge
+     * - Guards idempotently via `window.__kucodeDiagHooked`
+     * - Suppresses benign Chromium `ResizeObserver loop` noise
+     * - Expands DOM `Event` promise rejections (`Event(type=..., target=..., src=...)`)
+     *   instead of logging `[object Event]`.
+     */
+    fun buildEditorDiagnosticHookScript(): String = """
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard && 'readText' in navigator.clipboard) {
+            Object.defineProperty(navigator.clipboard, 'readText', { value: undefined, configurable: true });
+          }
+          if (!window.__kucodeDiagHooked) {
+            window.__kucodeDiagHooked = true;
+            window.addEventListener('error', function(e) {
+              var msg = String((e && (e.message || e.error)) || 'unknown');
+              if (msg.indexOf('ResizeObserver loop') !== -1) return;
+              console.error('[window.onerror] ' + msg);
+            });
+            window.addEventListener('unhandledrejection', function(e) {
+              var r = e && e.reason;
+              if (r && (r.stack || r.message)) {
+                console.error('[unhandledrejection] ' + (r.stack || r.message));
+              } else if (typeof r === 'object' && r !== null && typeof r.type === 'string' && 'target' in r) {
+                var t = r.target;
+                var tgt = t ? (t.tagName || (t.constructor && t.constructor.name) || 'unknown') : 'none';
+                var src = (t && (t.src || t.href)) ? String(t.src || t.href) : '';
+                console.error('[unhandledrejection] Event(type=' + r.type + ', target=' + tgt + (src ? ', src=' + src : '') + ')');
+              } else {
+                console.error('[unhandledrejection] ' + String(r));
+              }
+            });
+          }
+        } catch (_) {}
+    """.trimIndent()
+
+    fun extractEditorWorkspaceQuery(rawUrl: String?, editorServerPort: Int): String? {
+        if (editorServerPort <= 0 || rawUrl.isNullOrBlank()) return null
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("http", ignoreCase = true)) return null
+        if (!uri.userInfo.isNullOrEmpty()) return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (host != "127.0.0.1" && host != "localhost") return null
+        if (uri.port != editorServerPort) return null
+        val rawQuery = uri.rawQuery ?: return null
+        if (rawQuery.isBlank()) return null
+
+        var workspaceCandidate: String? = null
+        var folderCandidate: String? = null
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val key = pair.substring(0, eq)
+            val value = pair.substring(eq + 1)
+            when (key) {
+                "workspace" -> if (workspaceCandidate == null && value.isNotEmpty()) {
+                    workspaceCandidate = "workspace=$value"
+                }
+                "folder" -> if (folderCandidate == null && value.isNotEmpty()) {
+                    folderCandidate = "folder=$value"
+                }
+            }
+        }
+        val candidate = workspaceCandidate ?: folderCandidate ?: return null
+        return sanitizeEditorWorkspaceQuery(candidate)
+    }
+
+    fun sanitizeEditorWorkspaceQuery(rawQuery: String?): String? {
+        if (rawQuery.isNullOrBlank()) return null
+        if (hasUnsafeRawChars(rawQuery)) return null
+        val stripped = rawQuery.trim().removePrefix("?")
+        if (stripped.isEmpty() || stripped.length > MAX_EDITOR_WORKSPACE_QUERY_LENGTH) return null
+        if ('&' in stripped || '#' in stripped || '?' in stripped) return null
+        if (stripped.contains("%00", ignoreCase = true) || stripped.contains("%5c", ignoreCase = true)) {
+            return null
+        }
+        val eq = stripped.indexOf('=')
+        if (eq <= 0) return null
+        val key = stripped.substring(0, eq)
+        val rawVal = stripped.substring(eq + 1)
+        if (rawVal.isEmpty()) return null
+
+        val sanitized = when (key) {
+            "folder" -> {
+                val decoded = percentDecodeUtf8(rawVal) ?: return null
+                val normalized = normalizeSafeGuestPosixPath(decoded, requireCodeWorkspaceSuffix = false)
+                    ?: return null
+                "folder=${encodeUriPathPreservingSlash(normalized)}"
+            }
+            "workspace" -> sanitizeWorkspaceParamValue(rawVal) ?: return null
+            else -> return null
+        }
+        return if (sanitized.length <= MAX_EDITOR_WORKSPACE_QUERY_LENGTH) sanitized else null
+    }
+
+    fun resolveAndValidateEditorWorkspaceQuery(rawQuery: String?, paths: Paths): String {
+        val sanitized = sanitizeEditorWorkspaceQuery(rawQuery) ?: return DEFAULT_EDITOR_WORKSPACE_QUERY
+        if (sanitized.startsWith("folder=")) {
+            val guestPath = percentDecodeUtf8(sanitized.removePrefix("folder="))
+                ?: return DEFAULT_EDITOR_WORKSPACE_QUERY
+            val (hostRoot, target) = mapGuestPathToHost(guestPath, paths)
+                ?: return DEFAULT_EDITOR_WORKSPACE_QUERY
+            return if (isConfinedExistingTarget(hostRoot, target, expectDirectory = true)) {
+                sanitized
+            } else {
+                DEFAULT_EDITOR_WORKSPACE_QUERY
+            }
+        }
+        if (sanitized.startsWith("workspace=")) {
+            val wsVal = sanitized.removePrefix("workspace=")
+            if (wsVal.startsWith(USERDATA_WORKSPACE_PREFIX)) {
+                val fileName = percentDecodeUtf8(wsVal.removePrefix(USERDATA_WORKSPACE_PREFIX))
+                    ?: return DEFAULT_EDITOR_WORKSPACE_QUERY
+                val hostRoot = File(paths.vscodeDataDir, "user/User/Workspaces")
+                val target = File(hostRoot, fileName)
+                return if (isConfinedExistingTarget(hostRoot, target, expectDirectory = false)) {
+                    sanitized
+                } else {
+                    DEFAULT_EDITOR_WORKSPACE_QUERY
+                }
+            }
+            val guestPath = if (wsVal.startsWith("vscode-remote://")) {
+                val afterScheme = wsVal.removePrefix("vscode-remote://")
+                val slashIdx = afterScheme.indexOf('/')
+                if (slashIdx <= 0) return DEFAULT_EDITOR_WORKSPACE_QUERY
+                percentDecodeUtf8(afterScheme.substring(slashIdx)) ?: return DEFAULT_EDITOR_WORKSPACE_QUERY
+            } else {
+                percentDecodeUtf8(wsVal) ?: return DEFAULT_EDITOR_WORKSPACE_QUERY
+            }
+            val (hostRoot, target) = mapGuestPathToHost(guestPath, paths)
+                ?: return DEFAULT_EDITOR_WORKSPACE_QUERY
+            return if (isConfinedExistingTarget(hostRoot, target, expectDirectory = false)) {
+                sanitized
+            } else {
+                DEFAULT_EDITOR_WORKSPACE_QUERY
+            }
+        }
+        return DEFAULT_EDITOR_WORKSPACE_QUERY
+    }
+
+    private const val USERDATA_WORKSPACE_PREFIX = "vscode-userdata:/User/Workspaces/"
+    private const val CODE_WORKSPACE_SUFFIX = ".code-workspace"
+
+    private fun sanitizeWorkspaceParamValue(rawVal: String): String? {
+        if (rawVal.startsWith("/")) {
+            val decoded = percentDecodeUtf8(rawVal) ?: return null
+            val normalized = normalizeSafeGuestPosixPath(decoded, requireCodeWorkspaceSuffix = true)
+                ?: return null
+            return "workspace=${encodeUriPathPreservingSlash(normalized)}"
+        }
+        val lower = rawVal.lowercase(Locale.US)
+        if (lower.startsWith("vscode-userdata:")) {
+            val remainder = rawVal.substring("vscode-userdata:".length)
+            if (!remainder.startsWith("/User/Workspaces/")) return null
+            val rawName = remainder.removePrefix("/User/Workspaces/")
+            val decodedName = percentDecodeUtf8(rawName) ?: return null
+            if (hasUnsafeRawChars(decodedName) ||
+                '/' in decodedName ||
+                '?' in decodedName ||
+                '#' in decodedName ||
+                decodedName == "." ||
+                decodedName == ".." ||
+                decodedName.contains("..") ||
+                !decodedName.endsWith(CODE_WORKSPACE_SUFFIX) ||
+                decodedName.length <= CODE_WORKSPACE_SUFFIX.length
+            ) {
+                return null
+            }
+            return "workspace=$USERDATA_WORKSPACE_PREFIX${encodeUriSegment(decodedName)}"
+        }
+        if (lower.startsWith("vscode-remote://")) {
+            val afterScheme = rawVal.substring("vscode-remote://".length)
+            val slashIdx = afterScheme.indexOf('/')
+            if (slashIdx <= 0) return null
+            val authority = afterScheme.substring(0, slashIdx)
+            if ('@' in authority) return null
+            val colonIdx = authority.indexOf(':')
+            if (colonIdx <= 0 || authority.indexOf(':', colonIdx + 1) >= 0) return null
+            val host = authority.substring(0, colonIdx).lowercase(Locale.US)
+            if (host != "127.0.0.1" && host != "localhost") return null
+            val port = authority.substring(colonIdx + 1).toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            val rawPath = afterScheme.substring(slashIdx)
+            val decodedPath = percentDecodeUtf8(rawPath) ?: return null
+            val normalizedPath = normalizeSafeGuestPosixPath(decodedPath, requireCodeWorkspaceSuffix = true)
+                ?: return null
+            return "workspace=vscode-remote://$host:$port${encodeUriPathPreservingSlash(normalizedPath)}"
+        }
+        return null
+    }
+
+    private fun hasUnsafeRawChars(value: String): Boolean {
+        for (ch in value) {
+            if (ch.code < 0x20 || ch.code == 0x7F || ch == '\u0000' || ch == '\\') {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun normalizeSafeGuestPosixPath(
+        decoded: String,
+        requireCodeWorkspaceSuffix: Boolean,
+    ): String? {
+        if (decoded.isEmpty() || !decoded.startsWith("/")) return null
+        if (hasUnsafeRawChars(decoded) || '?' in decoded || '#' in decoded) return null
+        if (decoded.contains("//")) return null
+        val trimmed = if (decoded.length > 1 && decoded.endsWith("/")) {
+            decoded.trimEnd('/').ifEmpty { "/" }
+        } else {
+            decoded
+        }
+        for (segment in trimmed.split('/')) {
+            if (segment == "." || segment == "..") return null
+        }
+        if (requireCodeWorkspaceSuffix) {
+            val fileName = trimmed.substringAfterLast('/')
+            if (!fileName.endsWith(CODE_WORKSPACE_SUFFIX) || fileName.length <= CODE_WORKSPACE_SUFFIX.length) {
+                return null
+            }
+        }
+        return trimmed
+    }
+
+    private fun percentDecodeUtf8(raw: String): String? {
+        if ('%' !in raw) return raw
+        val out = ByteArrayOutputStream(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%') {
+                if (i + 2 >= raw.length) return null
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi < 0 || lo < 0) return null
+                out.write((hi shl 4) or lo)
+                i += 3
+            } else {
+                val nextPct = raw.indexOf('%', i)
+                val end = if (nextPct < 0) raw.length else nextPct
+                val chunkBytes = raw.substring(i, end).toByteArray(Charsets.UTF_8)
+                out.write(chunkBytes, 0, chunkBytes.size)
+                i = end
+            }
+        }
+        return runCatching {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(out.toByteArray()))
+                .toString()
+        }.getOrNull()
+    }
+
+    private fun encodeUriPathPreservingSlash(decodedPath: String): String =
+        encodeUriBytes(decodedPath, allowSlash = true)
+
+    private fun encodeUriSegment(decodedSegment: String): String =
+        encodeUriBytes(decodedSegment, allowSlash = false)
+
+    private fun encodeUriBytes(value: String, allowSlash: Boolean): String {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        val sb = StringBuilder(bytes.size)
+        for (byte in bytes) {
+            val b = byte.toInt() and 0xFF
+            val isUnreserved =
+                (b in 'A'.code..'Z'.code) ||
+                    (b in 'a'.code..'z'.code) ||
+                    (b in '0'.code..'9'.code) ||
+                    b == '-'.code ||
+                    b == '_'.code ||
+                    b == '.'.code ||
+                    b == '~'.code ||
+                    (allowSlash && b == '/'.code)
+            if (isUnreserved) {
+                sb.append(b.toChar())
+            } else {
+                sb.append('%')
+                sb.append(HEX_DIGITS[(b ushr 4) and 0x0F])
+                sb.append(HEX_DIGITS[b and 0x0F])
+            }
+        }
+        return sb.toString()
+    }
+
+    private val HEX_DIGITS = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F')
+
+    private fun mapGuestPathToHost(guestPath: String, paths: Paths): Pair<File, File>? {
+        val mappings = listOf(
+            "/workspace/android/shared" to paths.androidSharedDir,
+            "/android/shared" to paths.androidSharedDir,
+            "/workspace/android/sdcard" to paths.androidSdcardDir,
+            "/android/sdcard" to paths.androidSdcardDir,
+            GUEST_WORKSPACE to paths.workspaceDir,
+            GUEST_HOME to paths.homeDir,
+            GUEST_DIAGNOSTICS_DIR to paths.diagnosticsDir,
+            "/tmp" to paths.tmpDir,
+        )
+        for ((guestPrefix, hostRoot) in mappings) {
+            if (guestPath == guestPrefix) {
+                val root = hostRoot ?: return null
+                return root to root
+            }
+            val prefixWithSlash = "$guestPrefix/"
+            if (guestPath.startsWith(prefixWithSlash)) {
+                val root = hostRoot ?: return null
+                val rel = guestPath.removePrefix(prefixWithSlash)
+                return root to File(root, rel)
+            }
+        }
+        val rel = guestPath.trimStart('/')
+        val target = if (rel.isEmpty()) paths.rootfsDir else File(paths.rootfsDir, rel)
+        return paths.rootfsDir to target
+    }
+
+    private fun isConfinedExistingTarget(
+        hostRoot: File,
+        candidate: File,
+        expectDirectory: Boolean,
+    ): Boolean = runCatching {
+        if (!hostRoot.exists() || !hostRoot.isDirectory) return@runCatching false
+        val canonicalRoot = hostRoot.canonicalFile.toPath()
+        if (candidate != hostRoot && !Files.exists(candidate.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return@runCatching false
+        }
+        val canonicalTarget = candidate.canonicalFile.toPath()
+        if (!canonicalTarget.startsWith(canonicalRoot)) return@runCatching false
+        if (expectDirectory) {
+            Files.isDirectory(canonicalTarget, LinkOption.NOFOLLOW_LINKS)
+        } else {
+            Files.isRegularFile(canonicalTarget, LinkOption.NOFOLLOW_LINKS)
+        }
+    }.getOrDefault(false)
 
     fun buildProotCommand(
         paths: Paths,
@@ -327,6 +672,7 @@ object PosixRuntimeConfig {
             // Disable WebGL terminal renderer to avoid black/garbled text on Android WebView
             .put("terminal.integrated.gpuAcceleration", "off")
             .put("terminal.integrated.fontSize", 15)
+            .put("terminal.integrated.fontLigatures.enabled", false)
             .put("terminal.integrated.defaultProfile.linux", "bash")
             .put("terminal.integrated.profiles.linux", JSONObject().put("bash", bashProfile))
             .put("terminal.integrated.rightClickBehavior", "copyPaste")

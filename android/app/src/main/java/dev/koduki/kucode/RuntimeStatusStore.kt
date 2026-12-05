@@ -26,6 +26,7 @@ internal class RuntimeStatusStore(
         val editorToken: String? = null,
         val workspacePath: String = "",
         val prootReady: Boolean = false,
+        val editorWorkspaceQuery: String = PosixRuntimeConfig.DEFAULT_EDITOR_WORKSPACE_QUERY,
     )
 
     private val current = AtomicReference(
@@ -47,8 +48,18 @@ internal class RuntimeStatusStore(
 
     fun currentState(): RuntimeState = current.get()
 
-    fun snapshot(hasAllFilesAccess: Boolean): PosixRuntimeManager.StatusSnapshot =
-        toSnapshot(current.get(), hasAllFilesAccess)
+    fun setEditorWorkspaceQuery(rawQuery: String?): RuntimeState {
+        val sanitized = PosixRuntimeConfig.sanitizeEditorWorkspaceQuery(rawQuery)
+            ?: PosixRuntimeConfig.DEFAULT_EDITOR_WORKSPACE_QUERY
+        return current.updateAndGet { it.copy(editorWorkspaceQuery = sanitized) }
+    }
+
+    fun snapshot(
+        hasAllFilesAccess: Boolean,
+        batteryOptIgnored: Boolean = false,
+        notificationsEnabled: Boolean = false,
+    ): PosixRuntimeManager.StatusSnapshot =
+        toSnapshot(current.get(), hasAllFilesAccess, batteryOptIgnored, notificationsEnabled)
 
     fun editorLaunchUrl(): String? {
         val state = current.get()
@@ -56,24 +67,32 @@ internal class RuntimeStatusStore(
         if (state.state != PosixRuntimeManager.State.READY || state.port <= 0 || token.isNullOrEmpty()) {
             return null
         }
-        return "http://127.0.0.1:${state.port}/?folder=${PosixRuntimeConfig.GUEST_WORKSPACE}&tkn=$token"
+        val workspaceQuery = PosixRuntimeConfig.sanitizeEditorWorkspaceQuery(state.editorWorkspaceQuery)
+            ?: PosixRuntimeConfig.DEFAULT_EDITOR_WORKSPACE_QUERY
+        return "http://127.0.0.1:${state.port}/?$workspaceQuery&tkn=$token"
     }
 
     fun update(
         hasAllFilesAccess: Boolean,
+        batteryOptIgnored: Boolean = false,
+        notificationsEnabled: Boolean = false,
         notify: Boolean = true,
         transform: (RuntimeState) -> RuntimeState,
     ): PosixRuntimeManager.StatusSnapshot {
         val updated = current.updateAndGet(transform)
-        val snapshot = toSnapshot(updated, hasAllFilesAccess)
+        val snapshot = toSnapshot(updated, hasAllFilesAccess, batteryOptIgnored, notificationsEnabled)
         if (notify) {
             listener?.invoke(snapshot)
         }
         return snapshot
     }
 
-    fun emitCurrent(hasAllFilesAccess: Boolean) {
-        listener?.invoke(snapshot(hasAllFilesAccess))
+    fun emitCurrent(
+        hasAllFilesAccess: Boolean,
+        batteryOptIgnored: Boolean = false,
+        notificationsEnabled: Boolean = false,
+    ) {
+        listener?.invoke(snapshot(hasAllFilesAccess, batteryOptIgnored, notificationsEnabled))
     }
 
     fun appendLog(line: String) {
@@ -98,9 +117,13 @@ internal class RuntimeStatusStore(
     private fun toSnapshot(
         state: RuntimeState,
         hasAllFilesAccess: Boolean,
+        batteryOptIgnored: Boolean,
+        notificationsEnabled: Boolean,
     ): PosixRuntimeManager.StatusSnapshot {
+        val workspaceQuery = PosixRuntimeConfig.sanitizeEditorWorkspaceQuery(state.editorWorkspaceQuery)
+            ?: PosixRuntimeConfig.DEFAULT_EDITOR_WORKSPACE_QUERY
         val url = if (state.state == PosixRuntimeManager.State.READY && state.port > 0) {
-            "http://127.0.0.1:${state.port}/?folder=${PosixRuntimeConfig.GUEST_WORKSPACE}"
+            "http://127.0.0.1:${state.port}/?$workspaceQuery"
         } else {
             ""
         }
@@ -115,6 +138,8 @@ internal class RuntimeStatusStore(
             prootReady = state.prootReady,
             appName = appName,
             packageName = packageName,
+            batteryOptIgnored = batteryOptIgnored,
+            notificationsEnabled = notificationsEnabled,
         )
     }
 

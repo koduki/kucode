@@ -18,10 +18,7 @@ internal class RuntimeInstaller(
     private val querySystemDnsServers: () -> List<String> = { emptyList() },
     private val loadHostCaCertificates: () -> List<CaCertificateEntry> = { emptyList() },
     private val expectedVersion: String = PosixRuntimeConfig.RUNTIME_VERSION,
-    private val installExtension: (File) -> File = { dir ->
-        VsCodeExtensionAsset.installAndroidInto(dir, openAsset)
-        VsCodeExtensionAsset.installInto(dir, openAsset)
-    },
+    private val installExtension: ((File) -> File)? = null,
     private val installHostCli: (File) -> Unit = { dir ->
         val cli = File(dir, "kucode")
         if (Files.isSymbolicLink(cli.toPath()) ||
@@ -340,11 +337,19 @@ internal class RuntimeInstaller(
             }
         }
 
-        // Always sync the built-in extension (`kucode-tools`) so upgrades take effect
-        // immediately without re-extracting the entire rootfs/openvscode-server archive
+        // Always sync the built-in extensions (`kucode-android` and `kucode-tools`) so upgrades
+        // take effect immediately without re-extracting the entire rootfs/openvscode-server archive
         if (paths.openvscodeDir.exists()) {
-            val extDir = installExtension(paths.openvscodeDir)
-            onLog("[runtime] Synced built-in extension: ${extDir.absolutePath}")
+            val customInstaller = installExtension
+            if (customInstaller != null) {
+                val extDir = customInstaller(paths.openvscodeDir)
+                onLog("[runtime] Synced built-in extension: ${extDir.absolutePath}")
+            } else {
+                val androidExtDir = VsCodeExtensionAsset.installAndroidInto(paths.openvscodeDir, openAsset)
+                onLog("[runtime] Synced built-in extension: ${androidExtDir.absolutePath}")
+                val toolsExtDir = VsCodeExtensionAsset.installInto(paths.openvscodeDir, openAsset)
+                onLog("[runtime] Synced built-in extension: ${toolsExtDir.absolutePath}")
+            }
         }
     }
 

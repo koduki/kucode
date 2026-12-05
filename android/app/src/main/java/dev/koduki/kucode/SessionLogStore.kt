@@ -200,6 +200,8 @@ class SessionLogStore(
         val serverAlive: Boolean = false,
         val activeView: String = "BOOT",
         val windowFocus: Boolean = true,
+        val guestRssMb: Long = -1L,
+        val guestProcessCount: Int = -1,
     ) {
         fun toJsonObject(computedOffsetMs: Long = offsetMs): JSONObject = JSONObject()
             .put("tsMs", timestampMs)
@@ -225,6 +227,8 @@ class SessionLogStore(
             .put("serverAlive", serverAlive)
             .put("activeView", activeView)
             .put("windowFocus", windowFocus)
+            .put("guestRssMb", guestRssMb)
+            .put("guestProcessCount", guestProcessCount)
 
         companion object {
             fun fromJsonObject(obj: JSONObject): MetricSnapshot = MetricSnapshot(
@@ -253,6 +257,8 @@ class SessionLogStore(
                 serverAlive = obj.optBoolean("serverAlive", false),
                 activeView = obj.optString("activeView", "BOOT"),
                 windowFocus = obj.optBoolean("windowFocus", true),
+                guestRssMb = obj.optLong("guestRssMb", -1L),
+                guestProcessCount = obj.optInt("guestProcessCount", -1),
             )
         }
     }
@@ -464,6 +470,10 @@ class SessionLogStore(
         var metricsCountWritten: Int = 0,
         var lastMetaPersistMs: Long = 0L,
         val spansById: LinkedHashMap<String, SpanRecord> = LinkedHashMap(),
+        var spanMutationSeq: Long = 0L,
+        var nonPeriodicOrAlertMetricSeq: Long = 0L,
+        var lastServerAlive: Boolean = false,
+        var lastElevatedThermal: String = "",
     ) {
         fun flushStreams() {
             runCatching { headStream?.flush() }
@@ -505,6 +515,12 @@ class SessionLogStore(
             return null
         }
         TraceContext.formatTraceParent(summary.traceId, summary.rootSpanId)
+    }
+
+    internal fun currentActivityFingerprint(): String = lock.withLock {
+        val handle = active ?: return ""
+        val s = handle.summary
+        "${s.sessionId}|${s.totalEvents}|${handle.spanMutationSeq}|${handle.nonPeriodicOrAlertMetricSeq}|${s.lastRuntimeState}|${handle.lastServerAlive}|${s.status}"
     }
 
     /**
@@ -817,6 +833,7 @@ class SessionLogStore(
             attributes = sanitizeSpanAttributes(attributes),
         )
         handle.spansById[effectiveSpanId] = record
+        handle.spanMutationSeq++
         writeSpanLineLocked(handle, record)
         record
     }
@@ -841,6 +858,7 @@ class SessionLogStore(
             attributes = mergedAttributes,
         )
         handle.spansById[spanId] = updated
+        handle.spanMutationSeq++
         writeSpanLineLocked(handle, updated)
         updated
     }
@@ -890,6 +908,7 @@ class SessionLogStore(
             attributes = sanitizeSpanAttributes(attributes),
         )
         handle.spansById[effectiveSpanId] = record
+        handle.spanMutationSeq++
         writeSpanLineLocked(handle, record)
         record
     }
@@ -951,6 +970,17 @@ class SessionLogStore(
             handle.metricsStream?.flush()
             handle.metricsCountWritten++
         }
+        val isPeriodic = snapshot.trigger.startsWith("periodic_")
+        val normThermal = snapshot.thermalStatus.trim().uppercase(Locale.US)
+        val isElevatedThermal = normThermal !in NORMAL_THERMAL_STATUSES
+        val serverAliveChanged = snapshot.serverAlive != handle.lastServerAlive
+        val thermalChanged = isElevatedThermal || handle.lastElevatedThermal.isNotEmpty()
+        if (!isPeriodic || snapshot.lowMemory || serverAliveChanged || thermalChanged) {
+            handle.nonPeriodicOrAlertMetricSeq++
+        }
+        handle.lastServerAlive = snapshot.serverAlive
+        handle.lastElevatedThermal = if (isElevatedThermal) normThermal else ""
+
         val now = clockMs()
         if (now - handle.lastMetaPersistMs >= META_FLUSH_INTERVAL_MS) {
             handle.summary = handle.summary.copy(updatedAtMs = now)
@@ -1499,6 +1529,7 @@ class SessionLogStore(
                 statusMessage = finalSpanMsg ?: openSpan.statusMessage,
             )
             handle.spansById[spanId] = closed
+            handle.spanMutationSeq++
             writeSpanLineLocked(handle, closed)
         }
 
@@ -1540,6 +1571,7 @@ class SessionLogStore(
         val tailEvents = readEventsJsonl(File(dir, FILE_EVENTS_TAIL))
         val alertEvents = readEventsJsonl(File(dir, FILE_EVENTS_ALERTS))
         val metrics = readMetricsJsonl(File(dir, FILE_METRICS))
+        val spans = collapseSpans(readSpansJsonl(File(dir, FILE_SPANS)))
         val subLogs = readOptionalText(File(dir, FILE_VSCODE_SUBLOGS))
         val exitTrace = readOptionalText(File(dir, FILE_EXIT_TRACE))
 
@@ -1609,12 +1641,18 @@ class SessionLogStore(
         if (metrics.isEmpty()) {
             sb.appendLine("`(no metrics recorded)`")
         } else {
-            sb.appendLine("| Offset | Trigger | Avail/Total RAM | PSS | Host CPU ms | JVM Heap | Native | FDs | Thr | DiskFree | Thermal | Bat | Net | State / View / Focus |")
-            sb.appendLine("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+            sb.appendLine("| Offset | Trigger | Avail/Total RAM | PSS | Guest | Host CPU ms | JVM Heap | Native | FDs | Thr | DiskFree | Thermal | Bat | Net | State / View / Focus |")
+            sb.appendLine("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
             val selectedMetrics = selectRepresentativeMetrics(metrics, maxRows = 25)
             for (m in selectedMetrics) {
                 val ram = if (m.availMemMb >= 0 && m.totalMemMb >= 0) "${m.availMemMb}/${m.totalMemMb}MB${if (m.lowMemory) "!" else ""}" else "-"
                 val pss = if (m.pssMb >= 0) "${m.pssMb}MB" else "-"
+                val guest = when {
+                    m.guestRssMb >= 0L && m.guestProcessCount >= 0 -> "${m.guestRssMb}MB(${m.guestProcessCount})"
+                    m.guestRssMb >= 0L -> "${m.guestRssMb}MB"
+                    m.guestProcessCount >= 0 -> "${m.guestProcessCount}p"
+                    else -> "-"
+                }
                 val cpu = if (m.hostCpuTimeMs >= 0) m.hostCpuTimeMs.toString() else "unknown"
                 val jvm = if (m.jvmHeapUsedMb >= 0) "${m.jvmHeapUsedMb}/${m.jvmHeapMaxMb}MB" else "-"
                 val nat = if (m.nativeHeapMb >= 0) "${m.nativeHeapMb}MB" else "-"
@@ -1624,7 +1662,7 @@ class SessionLogStore(
                 val bat = if (m.batteryPct >= 0) "${m.batteryPct}%${if (m.isCharging) "+" else ""}${if (m.powerSaveMode) "(PS)" else ""}" else "-"
                 val viewFocus = "${m.runtimeState}/${m.activeView}/focus=${m.windowFocus}/srv=${m.serverAlive}"
                 sb.appendLine(
-                    "| +${formatOffset(m.offsetMs)} | `${m.trigger}` | $ram | $pss | $cpu | $jvm | $nat | $fds | $thr | $disk | ${m.thermalStatus} | $bat | ${m.networkSummary} | `$viewFocus` |",
+                    "| +${formatOffset(m.offsetMs)} | `${m.trigger}` | $ram | $pss | $guest | $cpu | $jvm | $nat | $fds | $thr | $disk | ${m.thermalStatus} | $bat | ${m.networkSummary} | `$viewFocus` |",
                 )
             }
         }
@@ -1669,6 +1707,36 @@ class SessionLogStore(
             sb.appendLine("```text")
             sb.appendLine(subLogs.trim())
             sb.appendLine("```")
+            sb.appendLine()
+        }
+
+        // Section 6: Spans Summary
+        if (spans.isNotEmpty()) {
+            sb.appendLine("## 6. スパン要約 (Spans Summary)")
+            sb.appendLine("| Span | Count | OK | ERR | Open/Unset | Avg ms | Max ms |")
+            sb.appendLine("|---|---|---|---|---|---|---|")
+            val grouped = spans.groupBy { it.name }
+            for ((spanName, group) in grouped) {
+                val safeName = LogRedactor.redact(spanName).replace("|", "\\|").replace("\n", " ")
+                val count = group.size
+                val okCount = group.count { it.status == SpanStatus.OK }
+                val errCount = group.count { it.status == SpanStatus.ERROR }
+                val openOrUnsetCount = group.count { it.status == SpanStatus.UNSET || it.endMs == null }
+                val durations = group.mapNotNull { sp -> sp.endMs?.let { (it - sp.startMs).coerceAtLeast(0L) } }
+                val avgMs = if (durations.isNotEmpty()) (durations.sum() / durations.size).toString() else "-"
+                val maxMs = if (durations.isNotEmpty()) durations.max().toString() else "-"
+                sb.appendLine("| `$safeName` | $count | $okCount | $errCount | $openOrUnsetCount | $avgMs | $maxMs |")
+            }
+            val errorSpans = spans.filter { it.status == SpanStatus.ERROR && !it.statusMessage.isNullOrBlank() }
+            if (errorSpans.isNotEmpty()) {
+                sb.appendLine("- Error Spans (${errorSpans.size}):")
+                for (sp in errorSpans.takeLast(20)) {
+                    val dur = sp.endMs?.let { "${(it - sp.startMs).coerceAtLeast(0L)}ms" } ?: "open"
+                    val safeName = LogRedactor.redact(sp.name).replace('\n', ' ')
+                    val safeMsg = LogRedactor.redact(sp.statusMessage.orEmpty()).replace('\n', ' ')
+                    sb.appendLine("  - `$safeName` ($dur): $safeMsg")
+                }
+            }
         }
 
         return sb.toString()
@@ -2081,8 +2149,14 @@ class SessionLogStore(
             return byId.values.sortedBy { it.startMs }
         }
 
+        private val NORMAL_THERMAL_STATUSES = setOf("NONE", "LIGHT", "UNKNOWN")
+
         private val UNRECOGNIZED_FEATURE_REGEX = Regex(
             "(?i)Unrecognized feature:\\s*'(?:usb|serial|hid|local-network-access)'",
+        )
+
+        private val VENDOR_FRAMEWORK_DM_REGEX = Regex(
+            "(?i)Unable to open '/system/framework/(?:QXPerformance|tcmiface)\\.dm'",
         )
 
         internal fun classifyBenignReason(message: String): String? = when {
@@ -2119,6 +2193,24 @@ class SessionLogStore(
                 "benign: OpenVSCode Web same-origin extension host iframe sandbox notice"
             message.contains("toggleFullScreen(): requestFullscreen failed", ignoreCase = true) ->
                 "benign: WebView requestFullscreen unsupported in XR panel mode"
+            message.contains("Not starting debugger since process cannot load the jdwp agent", ignoreCase = true) ->
+                "benign: Android ART release build JDWP agent disabled"
+            (message.contains("AudioCapabilities", ignoreCase = true) ||
+                message.contains("VideoCapabilities", ignoreCase = true)) &&
+                message.contains("Unsupported mime", ignoreCase = true) ->
+                "benign: Android MediaCodec unsupported MIME probe"
+            message.contains("ClassLoader referenced unknown path: /system/framework/tcmclient.jar", ignoreCase = true) ||
+                VENDOR_FRAMEWORK_DM_REGEX.containsMatchIn(message) ->
+                "benign: vendor framework optional library probe"
+            message.contains("cr_media", ignoreCase = true) &&
+                (message.contains("BLUETOOTH_CONNECT permission is missing", ignoreCase = true) ||
+                    message.contains("Requires BLUETOOTH permission", ignoreCase = true)) ->
+                "benign: Chromium WebView optional Bluetooth media check"
+            (message.contains("InputEventReceiver", ignoreCase = true) &&
+                message.contains("Attempted to finish an input event but the input event receiver has already been disposed", ignoreCase = true)) ||
+                (message.contains("VRI[PopupWindow:", ignoreCase = true) &&
+                    message.contains("Dropping event due to root view being removed", ignoreCase = true)) ->
+                "benign: Android PopupWindow dismiss hover/input race"
             else -> null
         }
 
@@ -2245,11 +2337,83 @@ class SessionLogStore(
             return runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
         }
 
-        private fun selectRepresentativeMetrics(all: List<MetricSnapshot>, maxRows: Int): List<MetricSnapshot> {
+        internal fun selectRepresentativeMetrics(all: List<MetricSnapshot>, maxRows: Int): List<MetricSnapshot> {
+            if (maxRows <= 0 || all.isEmpty()) return emptyList()
             if (all.size <= maxRows) return all
-            val headCount = maxRows / 3
-            val tailCount = maxRows - headCount
-            return (all.take(headCount) + all.takeLast(tailCount)).distinctBy { it.timestampMs to it.trigger }
+            if (maxRows == 1) return listOf(all.first())
+
+            val selected = linkedSetOf<Int>()
+            selected.add(0)
+            selected.add(all.lastIndex)
+
+            val priorityIndices = mutableListOf<Int>()
+            val highPriorityIndices = mutableListOf<Int>()
+            for (i in 1 until all.lastIndex) {
+                val cur = all[i]
+                val prev = all[i - 1]
+                val nonPeriodic = !cur.trigger.startsWith("periodic_")
+                val lowMem = cur.lowMemory
+                val serverTransition = cur.serverAlive != prev.serverAlive
+                val thermalTransition = !cur.thermalStatus.equals(prev.thermalStatus, ignoreCase = true)
+                val stateTransition = !cur.runtimeState.equals(prev.runtimeState, ignoreCase = true)
+                if (lowMem || serverTransition || nonPeriodic) {
+                    highPriorityIndices.add(i)
+                    priorityIndices.add(i)
+                } else if (thermalTransition || stateTransition) {
+                    priorityIndices.add(i)
+                }
+            }
+
+            if (selected.size + priorityIndices.size <= maxRows) {
+                selected.addAll(priorityIndices)
+            } else {
+                val budget = maxRows - selected.size
+                if (selected.size + highPriorityIndices.size <= maxRows) {
+                    selected.addAll(highPriorityIndices)
+                    val remBudget = maxRows - selected.size
+                    val secondary = priorityIndices.filter { it !in selected }
+                    addEvenlySpaced(selected, secondary, remBudget)
+                } else {
+                    addEvenlySpaced(selected, highPriorityIndices, budget)
+                }
+            }
+
+            val remaining = maxRows - selected.size
+            if (remaining > 0) {
+                if (remaining >= 3 && 1 !in selected && all.lastIndex > 1) {
+                    selected.add(1)
+                }
+                if (maxRows - selected.size >= 2 && (all.lastIndex - 1) !in selected && all.lastIndex > 2) {
+                    selected.add(all.lastIndex - 1)
+                }
+                val middleBudget = maxRows - selected.size
+                if (middleBudget > 0) {
+                    val candidates = (1 until all.lastIndex).filter { it !in selected }
+                    addEvenlySpaced(selected, candidates, middleBudget)
+                }
+            }
+
+            return selected.sorted().map { all[it] }
+        }
+
+        private fun addEvenlySpaced(target: MutableSet<Int>, candidates: List<Int>, count: Int) {
+            if (count <= 0 || candidates.isEmpty()) return
+            if (candidates.size <= count) {
+                target.addAll(candidates)
+                return
+            }
+            val startSize = target.size
+            for (k in 0 until count) {
+                val pos = (((k.toLong() + 1L) * candidates.size) / (count + 1L)).toInt()
+                    .coerceIn(0, candidates.lastIndex)
+                target.add(candidates[pos])
+            }
+            if (target.size < startSize + count) {
+                for (c in candidates) {
+                    if (target.size >= startSize + count) break
+                    target.add(c)
+                }
+            }
         }
 
         private fun formatEventLine(ev: RecordedEvent): String {

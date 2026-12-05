@@ -336,6 +336,42 @@ class RuntimeInstallerTest {
         }
     }
 
+    @Test
+    fun prepareRuntimeDirectories_syncsAndLogsBothBuiltInExtensionsByDefault() {
+        val base = Files.createTempDirectory("xr-dual-ext-test").toFile()
+        try {
+            val paths = testPaths(base)
+            paths.openvscodeDir.mkdirs()
+            File(paths.openvscodeDir, "node").writeText("#!/bin/sh\n")
+
+            val logs = mutableListOf<String>()
+            val installer = RuntimeInstaller(
+                openAsset = { assetName ->
+                    when (assetName) {
+                        "kucode-cli.cjs" -> ByteArrayInputStream("#!/usr/bin/env node\n".toByteArray())
+                        "kucode-android/package.json" -> ByteArrayInputStream("""{"name":"kucode-android"}""".toByteArray())
+                        "kucode-android/extension.js" -> ByteArrayInputStream("'use strict';\n".toByteArray())
+                        in VsCodeExtensionAsset.ASSET_FILES.map { "kucode-tools/$it" } ->
+                            ByteArrayInputStream("/* $assetName */\n".toByteArray())
+                        else -> throw AssertionError("Unexpected asset request: $assetName")
+                    }
+                },
+                querySystemDnsServers = { listOf("1.1.1.1") },
+                loadHostCaCertificates = { emptyList() },
+                onLog = { logs.add(it) },
+            )
+
+            installer.prepareRuntimeDirectories(paths, availableProcessors = 4)
+
+            assertTrue(File(paths.openvscodeDir, "extensions/kucode-android/package.json").isFile)
+            assertTrue(File(paths.openvscodeDir, "extensions/kucode-tools/package.json").isFile)
+            assertTrue(logs.any { it.contains("[runtime] Synced built-in extension:") && it.contains("kucode-android") })
+            assertTrue(logs.any { it.contains("[runtime] Synced built-in extension:") && it.contains("kucode-tools") })
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
     private fun testPaths(base: File): PosixRuntimeConfig.Paths = PosixRuntimeConfig.Paths(
         runtimeRoot = File(base, "runtime"),
         workspaceDir = File(base, "workspace"),

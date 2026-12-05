@@ -178,6 +178,8 @@ object OtlpJsonSerializer {
 
         val specs = listOf(
             MetricExtractor("kucode.process.pss_mb", "MiBy") { if (it.pssMb >= 0L) it.pssMb else null },
+            MetricExtractor("kucode.guest.rss_mb", "MiBy") { if (it.guestRssMb >= 0L) it.guestRssMb else null },
+            MetricExtractor("kucode.guest.process_count", "1") { if (it.guestProcessCount >= 0) it.guestProcessCount.toLong() else null },
             MetricExtractor("kucode.process.avail_mem_mb", "MiBy") { if (it.availMemMb >= 0L) it.availMemMb else null },
             MetricExtractor("kucode.process.total_mem_mb", "MiBy") { if (it.totalMemMb >= 0L) it.totalMemMb else null },
             MetricExtractor("kucode.process.jvm_heap_used_mb", "MiBy") { if (it.jvmHeapUsedMb >= 0L) it.jvmHeapUsedMb else null },

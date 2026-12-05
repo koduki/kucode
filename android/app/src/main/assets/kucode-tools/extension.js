@@ -4,7 +4,10 @@ const http = require('http');
 const { AcpChatViewProvider } = require('./acp-webview');
 const { parseTraceParent } = require('./acp-client');
 
+const EXTENSION_VERSION = '0.10.4';
 const DOCKED_STATE_KEY = 'kucode.acpChatView.dockedInSecondarySideBar';
+const BATTERY_PROMPT_DISMISSED_KEY = 'kucode.batteryPromptDismissed';
+const BATTERY_PROMPT_LAST_VERSION_KEY = 'kucode.batteryPromptLastVersion';
 
 let acpProviderInstance = null;
 let activeExtensionContext = null;
@@ -490,6 +493,103 @@ async function requestStorageCommand() {
   }
 }
 
+async function openBatterySettingsCommand() {
+  try {
+    await callHost('POST', '/battery-settings');
+  } catch (err) {
+    vscode.window.showErrorMessage('バッテリー最適化設定を開けませんでした: ' + err.message);
+  }
+}
+
+async function maybePromptBatteryOptimization(context, options) {
+  const port = Number(process.env.KUCODE_ADMIN_PORT || 0);
+  const token = process.env.KUCODE_ADMIN_TOKEN || '';
+  if (!Number.isInteger(port) || port <= 0 || !token) {
+    return false;
+  }
+  if (
+    !context ||
+    !context.globalState ||
+    typeof context.globalState.get !== 'function' ||
+    typeof context.globalState.update !== 'function'
+  ) {
+    return false;
+  }
+  const opts = options && typeof options === 'object' ? options : {};
+  const version = typeof opts.version === 'string' && opts.version ? opts.version : EXTENSION_VERSION;
+  const hostCall = typeof opts.callHost === 'function' ? opts.callHost : callHost;
+  const myGen = activationGen;
+
+  if (context.globalState.get(BATTERY_PROMPT_DISMISSED_KEY) === true) {
+    return false;
+  }
+  if (context.globalState.get(BATTERY_PROMPT_LAST_VERSION_KEY) === version) {
+    return false;
+  }
+
+  let rawStatus;
+  try {
+    rawStatus = await hostCall('GET', '/host-status', null, { timeoutMs: 5000 });
+  } catch (_) {
+    return false;
+  }
+  if (activationGen !== myGen) {
+    return false;
+  }
+
+  let status;
+  try {
+    status = JSON.parse(rawStatus || '{}');
+  } catch (_) {
+    return false;
+  }
+  if (!status || typeof status !== 'object' || status.batteryOptIgnored !== false) {
+    return false;
+  }
+
+  if (
+    context.globalState.get(BATTERY_PROMPT_DISMISSED_KEY) === true ||
+    context.globalState.get(BATTERY_PROMPT_LAST_VERSION_KEY) === version
+  ) {
+    return false;
+  }
+
+  try {
+    await context.globalState.update(BATTERY_PROMPT_LAST_VERSION_KEY, version);
+  } catch (_) {
+    // Best-effort version persistence
+  }
+  if (activationGen !== myGen) {
+    return false;
+  }
+  if (!vscode.window || typeof vscode.window.showInformationMessage !== 'function') {
+    return false;
+  }
+
+  const choice = await vscode.window.showInformationMessage(
+    'Android のバッテリー最適化が有効のため、バックグラウンド時に KuCode サーバーが停止される場合があります。最適化から除外することをおすすめします。',
+    '設定を開く',
+    '今後表示しない'
+  );
+  if (activationGen !== myGen) {
+    return false;
+  }
+  if (choice === '設定を開く') {
+    try {
+      await hostCall('POST', '/battery-settings');
+    } catch (_) {
+      // Best-effort settings launch
+    }
+  } else if (choice === '今後表示しない') {
+    try {
+      await context.globalState.update(BATTERY_PROMPT_DISMISSED_KEY, true);
+    } catch (_) {
+      // Best-effort dismissal persistence
+    }
+  }
+  return true;
+}
+
 function createSnapshotContentProvider() {
   const snapshots = new Map();
   const emitter = typeof vscode.EventEmitter === 'function' ? new vscode.EventEmitter() : null;
@@ -857,6 +957,11 @@ async function openMenuCommand() {
       description: '/workspace/android/sdcard マウント用の権限設定を開く',
       action: requestStorageCommand,
     },
+    {
+      label: '$(shield) バッテリー最適化除外を開く',
+      description: 'バックグラウンド停止を防ぐため Android バッテリー最適化除外を設定',
+      action: openBatterySettingsCommand,
+    },
   ];
   const picked = await vscode.window.showQuickPick(items, {
     title: 'KuCode 実機チェック & 空間設定メニュー',
@@ -965,6 +1070,12 @@ function createSidebarMenuProvider() {
       icon: 'folder-opened',
       command: 'kucode.requestStorage',
     },
+    {
+      label: 'バッテリー最適化除外',
+      description: 'バックグラウンド停止防止',
+      icon: 'shield',
+      command: 'kucode.openBatterySettings',
+    },
   ];
 
   return {
@@ -1035,7 +1146,7 @@ function activate(context) {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.10.3',
+    extensionVersion: '0.10.4',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
   });
@@ -1061,6 +1172,7 @@ function activate(context) {
     vscode.commands.registerCommand('kucode.selectOpticalTheme', selectOpticalThemeCommand),
     vscode.commands.registerCommand('kucode.openManager', openManagerCommand),
     vscode.commands.registerCommand('kucode.requestStorage', requestStorageCommand),
+    vscode.commands.registerCommand('kucode.openBatterySettings', openBatterySettingsCommand),
     vscode.window.registerTreeDataProvider('kucode.menuView', createSidebarMenuProvider()),
     {
       dispose() {
@@ -1161,6 +1273,8 @@ function activate(context) {
       startupDockTimer.unref();
     }
   }
+
+  maybePromptBatteryOptimization(context).catch(() => {});
 }
 
 function deactivate() {
@@ -1170,6 +1284,7 @@ function deactivate() {
 module.exports = {
   activate,
   deactivate,
+  EXTENSION_VERSION,
   OST_COLORS,
   VST_COLORS,
   AcpChatViewProvider,
@@ -1187,4 +1302,6 @@ module.exports = {
   openAcpChatCommand,
   toggleAcpChatCommand,
   askAcpFixDiagnosticsCommand,
+  openBatterySettingsCommand,
+  maybePromptBatteryOptimization,
 };

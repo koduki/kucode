@@ -1,0 +1,150 @@
+{
+  "schema": 1,
+  "slug": "xr-diagnostics-improvements",
+  "specPath": "docs/specs/xr-diagnostics-improvements/spec.md",
+  "deployTarget": "release-tag",
+  "targetVersion": "0.10.4",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "area": "Area 1: Ligatures & UnhandledRejection Event Details",
+      "description": "PosixRuntimeConfig.buildMinimalVsCodeSettingsObject() sets terminal.integrated.fontLigatures.enabled=false and merges into strict JSON without overwriting user overrides or JSONC; PosixRuntimeConfig.buildEditorDiagnosticHookScript() serializes DOM Event promise rejections with type/target/src instead of '[object Event]', allowing addon-ligatures rejections to classify as benign while keeping raw '[unhandledrejection] [object Event]' as a real alert.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt",
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-2",
+      "area": "Area 2: Battery Optimization Host Status & API",
+      "description": "PosixRuntimeManager.StatusSnapshot / RuntimeStatusStore expose batteryOptIgnored and notificationsEnabled in JSON; LocalDiagnosticsServer serves authenticated GET /host-status and POST /battery-settings with token/Origin/Host guards and audit logging.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-3",
+      "area": "Area 2: Battery Optimization UI & Extension Prompt",
+      "description": "boot.html shows a CSS-class-controlled warning banner (zero inline style= or innerHTML) when batteryOptIgnored===false and hides it when true/undefined; kucode-tools registers kucode.openBatterySettings (calling POST /battery-settings) and prompts at most once per version or until permanently dismissed when batteryOptIgnored===false.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-4",
+      "area": "Area 3: Persist & Restore Last Workspace",
+      "description": "PosixRuntimeConfig extracts, sanitizes, and validates folder=/workspace= loopback queries while strictly stripping tkn and rejecting traversal/control chars/untrusted schemes/symlink escapes; maps /workspace/android/shared and /workspace/android/sdcard; falls back to folder=/workspace when missing on disk; RuntimeStatusStore preserves default folder=/workspace and reflects valid custom workspace queries.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-5",
+      "area": "Area 4: Batched Diagnostics PRoot Probes",
+      "description": "DiagnosticsRunner batches bind-mount probes and simple shell checks (CA/apt, DNS, CLI) into single PRoot invocations using isolated subshells and delimiter framing while emitting individual CheckItems and preserving nativeProbeCommand/networkChecks helper signatures.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-6",
+      "area": "Area 4: Guest Process RSS/Count Observability",
+      "description": "SessionTelemetryManager.readGuestProcessStats computes descendant RSS/count from /proc/<pid>/stat using explicit pageSizeBytes (4KB and 16KB), handles spaces/parens in comm, excludes hostPid, and returns (-1,-1) on unreadable/missing /proc; MetricSnapshot and OtlpJsonSerializer emit guestRssMb/guestProcessCount (kucode.guest.rss_mb, kucode.guest.process_count) only when >= 0.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-7",
+      "area": "Area 4: Dirty-Check & Thermal-Aware Periodic Refresh",
+      "description": "SessionLogStore.currentActivityFingerprint ignores routine stable periodic_* metrics and changes on events/spans/non-periodic metrics/thermal or serverAlive transitions; SessionTelemetryManager periodic refresh helpers skip unchanged fingerprints and extend refresh/PSS interval from 3 to 9 ticks under Thermal >= MODERATE.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-8",
+      "area": "Area 5: Logcat ImeTracker Noise Suppression",
+      "description": "SessionTelemetryManager.filterAndClassifyLogcatLine drops routine I/ImeTracker onRequestShow/onRequestHide lines while retaining I/cr_Ime and all W/E/F ImeTracker lines.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-9",
+      "area": "Area 5: Real-Device OS/XR Benign Classifiers (Preserving Locked Genuine Alerts)",
+      "description": "SessionLogStore.classifyBenignReason classifies jdwp agent, Audio/VideoCapabilities unsupported mime, vendor tcmclient/QXPerformance/tcmiface, cr_media Bluetooth permission, and PopupWindow dismiss InputEventReceiver/hover-drop as benign, while strictly returning null for '[unhandledrejection] [object Event]', 'Unable to read file ... (Canceled: Canceled)', 'An unknown error occurred', and CSP inline style violations.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-10",
+      "area": "Area 5: Event-Preserving Metrics Sampling & Section 6 Span Summary",
+      "description": "SessionLogStore.selectRepresentativeMetrics preserves anomaly/event-triggered rows and spaced middle rows chronologically within maxRows; buildAiMarkdownReportInternal renders '## 6. スパン要約 (Spans Summary)' after Section 5 without breaking analyze-flight-recorder.mjs Sections 1..5 parsing.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt",
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-11",
+      "area": "Area 5 & 6: Dual Extension Sync Logging & v0.10.4 Version Parity",
+      "description": "RuntimeInstaller logs both kucode-android and kucode-tools sync paths by default while preserving custom installExtension test overrides; all 6 production version files agree on 0.10.4 / versionCode=15 / 0.10.4-debian12-openvscode-1.109.5.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/XrDiagnosticsImprovementsOracleTest.kt",
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-12",
+      "area": "Area 7: ACP Auto Permission Fix, Copilot Bypass Mode (allowAll) & Agent Modes",
+      "description": "acp-client.js expands PATH_INPUT_KEYS (snake_case & Antigravity keys), decodes local file:// URIs while rejecting remote/other URI schemes, validates all location fields, and exports monotonic tamper-proof mergeToolCallMetadata/mergeToolCallParams; AcpChatViewProvider caches tool_call metadata per session, merges before classifyAutoApprove, exports selectAllowOptionForMode (auto uses allow_once only and never allow_always; allowAll auto-approves commands/tools via normalized allow_once -> allow_always -> allow -> safe approval option fallback with redacted audit logging and strict per-request Workspace Trust enforcement), supports session-only switchToAllowAllSession (blocked in untrusted workspaces, never calls cfg.update), surfaces redacted auto-pause reason to #permBar and reportHostEvent, and syncs ACP modes/setMode with untrusted-workspace enforcement.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-13",
+      "area": "Area 8: GitHub Copilot Chat UI Overhaul & Strict CSP Compliance",
+      "description": "acp-webview.js renders a GitHub Copilot Chat-aligned pure-black XR sidebar UI (borderless SVG icon header, #emptyState with starter chips, subtle user bubble vs flat assistant stream with Copy, unified collapsible working/thinking timeline, Copilot Files Changed card with Keep/Undo/Diff, unified rounded .composer-box with footer pills including #permSelect labels Ask/Auto/Bypass (コマンド含む) & .perm-bypass highlight class / modeSelect / circular send-stop / keyboard-navigable slash-mention popover, rounded #permBar with Auto pause reason and inline 'コマンドも自動承認 (このセッション)' escalation button, and safe DOM-only Markdown) while kucode-tools/package.json describes allowAll Bypass cleanly and strict nonce-CSP, zero inline style/innerHTML, sandbox compatibility, and all existing DOM/CSS contracts remain preserved.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-14",
+      "area": "Physical Device Acceptance (spec.md §5.5)",
+      "description": "XREAL AURA / Android XR physical-device verification of v0.10.4 APK upgrade, battery optimization settings flow, workspace persistence, batched diagnostics, Flight Recorder output, ACP auto mode, and Copilot Chat UI.",
+      "verification": "physical-device-not-run",
+      "status": "NOT RUN",
+      "passed": false
+    }
+  ]
+}
