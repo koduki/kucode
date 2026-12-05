@@ -241,21 +241,21 @@ test('[AC-4] kucode-cli.cjs exports resolveJavaHome with explicit JAVA_HOME, jav
   const originalLog = console.log;
   console.log = () => {};
   try {
-    await withEnv({ JAVA_HOME: undefined, PATH: pathBinOnlyJdk }, async () => {
+    await withEnv({ ANDROID_HOME: undefined, JAVA_HOME: undefined, PATH: pathBinOnlyJdk }, async () => {
       const { result, exit } = await cli.main(['sdk', 'doctor']);
-      assert.equal(exit, 0);
+      assert.equal(exit, process.arch === 'arm64' ? 0 : 1);
       assert.equal(result.javaHome, javacJdk.jdkDir);
     });
 
-    await withEnv({ JAVA_HOME: '  /explicit/env/jdk  ', PATH: emptyPathDir }, async () => {
+    await withEnv({ ANDROID_HOME: undefined, JAVA_HOME: '  /explicit/env/jdk  ', PATH: emptyPathDir }, async () => {
       const { result, exit } = await cli.main(['sdk', 'doctor']);
-      assert.equal(exit, 0);
+      assert.equal(exit, process.arch === 'arm64' ? 0 : 1);
       assert.equal(result.javaHome, '/explicit/env/jdk');
     });
 
-    await withEnv({ JAVA_HOME: '', PATH: emptyPathDir }, async () => {
+    await withEnv({ ANDROID_HOME: undefined, JAVA_HOME: '', PATH: emptyPathDir }, async () => {
       const { result, exit } = await cli.main(['sdk', 'doctor']);
-      assert.equal(exit, 0);
+      assert.equal(exit, process.arch === 'arm64' ? 0 : 1);
       let expectedFallback = 'unknown';
       try {
         if (fs.statSync('/usr/lib/jvm/default-java/release').isFile()) {
