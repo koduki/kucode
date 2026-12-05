@@ -21,6 +21,18 @@ const {
   AcpSessionClient,
 } = require(acpClientPath);
 
+async function waitFor(predicate, { timeoutMs = 3000, intervalMs = 10, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 /**
  * Writes a self-contained mock ACP v1 agent script to disk.
  * Exercises initialize, authenticate, session/new (with configOptions),
@@ -571,25 +583,42 @@ test('AcpChatViewProvider defaults to antigravity, renders strict CSP OST webvie
   assert.equal(typeof messageListener, 'function');
   assert.equal(typeof disposeListener, 'function');
   messageListener({ type: 'ready' });
-  await new Promise((r) => setTimeout(r, 30));
-  const bootstrap = postedMessages.find((m) => m.type === 'bootstrap');
+  const bootstrap = await waitFor(
+    () => postedMessages.find((m) => m.type === 'bootstrap'),
+    { label: 'bootstrap message' },
+  );
   assert.ok(bootstrap);
   assert.equal(bootstrap.activeAgentId, 'antigravity');
   assert.ok(bootstrap.agents.some((a) => a.id === 'antigravity' && a.installed === true));
 
   // 2. Connect, update configOption (Thinking level -> Max), and verify prompt reflects updated option
   messageListener({ type: 'connect' });
-  await new Promise((r) => setTimeout(r, 250));
-  const cfgMsg = postedMessages.find((m) => m.type === 'configOptions' && m.items.length === 2);
+  const cfgMsg = await waitFor(
+    () => postedMessages.find((m) => m.type === 'configOptions' && m.items.length === 2),
+    { label: 'initial configOptions posted on connect' },
+  );
   assert.ok(cfgMsg, 'Expected initial configOptions posted on connect');
 
   messageListener({ type: 'setConfigOption', configId: 'thought_level', value: 'Max', optionType: 'select' });
-  await new Promise((r) => setTimeout(r, 120));
-  const updatedCfg = [...postedMessages].reverse().find((m) => m.type === 'configOptions' && m.items.length === 2);
+  const updatedCfg = await waitFor(
+    () =>
+      [...postedMessages]
+        .reverse()
+        .find(
+          (m) =>
+            m.type === 'configOptions' &&
+            m.items.length === 2 &&
+            m.items.some((c) => c.id === 'thought_level' && c.currentValue === 'Max'),
+        ),
+    { label: 'updated configOptions with thought_level=Max' },
+  );
   assert.equal(updatedCfg.items.find((c) => c.id === 'thought_level').currentValue, 'Max');
 
   messageListener({ type: 'sendPrompt', text: 'Hello Antigravity ACP' });
-  await new Promise((r) => setTimeout(r, 300));
+  await waitFor(
+    () => postedMessages.some((m) => m.type === 'turnEnd' && m.stopReason === 'end_turn'),
+    { label: 'turnEnd with end_turn' },
+  );
 
   const chunks = postedMessages
     .filter((m) => m.type === 'sessionUpdate' && m.update && m.update.sessionUpdate === 'agent_message_chunk')
@@ -601,8 +630,10 @@ test('AcpChatViewProvider defaults to antigravity, renders strict CSP OST webvie
   // 3. Verify -32000 Authentication required surfaces needsLogin banner with agy acp --login & authMethods
   requireAuth = true;
   messageListener({ type: 'connect' });
-  await new Promise((r) => setTimeout(r, 250));
-  const needsLogin = postedMessages.find((m) => m.type === 'needsLogin');
+  const needsLogin = await waitFor(
+    () => postedMessages.find((m) => m.type === 'needsLogin'),
+    { label: 'needsLogin message on -32000 Authentication required' },
+  );
   assert.ok(needsLogin, 'Expected needsLogin message on -32000 Authentication required');
   assert.equal(needsLogin.agentId, 'antigravity');
   assert.equal(needsLogin.loginCommand, 'agy acp --login');

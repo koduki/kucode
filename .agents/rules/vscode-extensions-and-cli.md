@@ -17,6 +17,7 @@ description: "Conventions, Workspace Trust, module boundary, and CLI contract ru
    - Output machine-readable JSON on stdout with `version: 1`.
    - Exit codes: `0` success/completed/cancelled, `10` pending (`operation-status`), `1` failed/interrupted/timed_out.
    - `kucode build -- <cmd>` must strip `KUCODE_ADMIN_TOKEN` and `KUCODE_ADMIN_PORT` from child env and never log command arguments or secrets to Flight Recorder events.
+   - `kucode sdk doctor` cross-architecture exit codes: exits `0` ONLY when `process.arch === 'arm64'` and all discovered `tools` and `buildTools` are `aarch64` or scripts (`script-or-unknown`, no `non-aarch64-elf`); it intentionally exits `1` on non-`arm64` (`x64`) CI/devbox hosts. Tests verifying `javaHome` or other fields across hosts must assert `process.arch === 'arm64' ? 0 : 1` and clear `ANDROID_HOME` when isolating fake JDKs/SDKs on `PATH`.
 4. **PATH & Runtime Parity**:
    - Keep user/SDK toolchains (`mise/shims`, `.cargo/bin`, `$ANDROID_HOME/...`, `~/.local/bin`) ahead of `/usr/local/bin` and `/usr/bin` in `acp-client.js` so ACP matches terminals and VS Code Tasks.
 5. **Zero External Dependencies**:

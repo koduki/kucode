@@ -14,3 +14,8 @@ Explicitly audit all touched stateful, IPC, host, or async code against:
 - Verify `NOFOLLOW_LINKS` path confinement, `LogRedactor` before persisting/exporting diagnostics or AI bundles, Stable (`dev.koduki.kucode`) isolation, and strict `kucode-android` vs `kucode-tools` module separation.
 - **Dangling Symlink & Webview XSS Audit**: Verify path-confinement and workspace file probes use `fs.lstatSync` (not `fs.existsSync`) to reject dangling symlinks, and verify Webview rendering uses DOM-only APIs without `.innerHTML`.
 - **Per-Request Auto-Approval Scope**: Verify automated permission modes (`auto` / classifier) never fall back to persistent grants (`allow_always`), restricting auto-selection strictly to `allow_once`.
+
+### Subprocess, Signal & PID-Reuse Hygiene
+- Audit Kotlin subprocess helpers for zero `java.lang.ProcessHandle` references in `android/app/src/main/**/*.kt` (unavailable on Android API 34–36).
+- Verify `/proc` walks are guarded with `!process.isAlive` and `startTimeTicks` PID-reuse checks.
+- Verify `Thread.interrupted()` is saved, cleared, and restored across all signaling and waiting loops, `outputStream`/`inputStream`/`errorStream` are closed in `finally`, and `destroyForcibly()` is called on helper `waitFor` timeout.

@@ -379,6 +379,319 @@ function stripJsCommentsForLine(lineText, state = createJsCommentStripState()) {
   return out;
 }
 
+function cloneJsCommentStripState(state) {
+  return {
+    inBlockComment: state.inBlockComment,
+    canStartRegex: state.canStartRegex,
+    templateStack: state.templateStack.map((entry) => ({ ...entry })),
+  };
+}
+
+function extractJsRegexLiterals(codeLine, initialState = null) {
+  const literals = [];
+  let canStartRegex = initialState ? initialState.canStartRegex : true;
+  const templateStack = initialState
+    ? initialState.templateStack.map((entry) => ({ ...entry }))
+    : [];
+  let quote = null;
+  let i = 0;
+
+  const topMode = () => templateStack[templateStack.length - 1];
+
+  while (i < codeLine.length) {
+    const mode = topMode();
+
+    if (mode && mode.kind === "template") {
+      const ch = codeLine[i];
+      const next = codeLine[i + 1];
+      if (ch === "\\" && i + 1 < codeLine.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        templateStack.pop();
+        canStartRegex = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        templateStack.push({ kind: "expr", braceDepth: 0 });
+        canStartRegex = true;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    const ch = codeLine[i];
+    const next = codeLine[i + 1];
+
+    if (quote) {
+      if (ch === "\\" && i + 1 < codeLine.length) {
+        i += 2;
+      } else if (ch === quote) {
+        quote = null;
+        canStartRegex = false;
+        i += 1;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "`") {
+      templateStack.push({ kind: "template" });
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      break;
+    }
+
+    if (ch === "/" && next === "*") {
+      const closeIdx = codeLine.indexOf("*/", i + 2);
+      if (closeIdx === -1) {
+        break;
+      }
+      i = closeIdx + 2;
+      continue;
+    }
+
+    if (ch === "/" && canStartRegex) {
+      // Scan JS regex literal (/.../flags) respecting character classes [...] and \ escapes.
+      i += 1;
+      const bodyStart = i;
+      let inCharClass = false;
+      let closed = false;
+      while (i < codeLine.length) {
+        const rch = codeLine[i];
+        i += 1;
+        if (rch === "\\" && i < codeLine.length) {
+          i += 1;
+          continue;
+        }
+        if (inCharClass) {
+          if (rch === "]") inCharClass = false;
+        } else if (rch === "[") {
+          inCharClass = true;
+        } else if (rch === "/") {
+          closed = true;
+          break;
+        }
+      }
+      if (closed) {
+        literals.push(codeLine.slice(bodyStart, i - 1));
+        while (i < codeLine.length && /[a-zA-Z]/.test(codeLine[i])) {
+          i += 1;
+        }
+      }
+      canStartRegex = false;
+      continue;
+    }
+
+    if (mode && mode.kind === "expr") {
+      if (ch === "{") {
+        mode.braceDepth += 1;
+        canStartRegex = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "}") {
+        if (mode.braceDepth === 0) {
+          templateStack.pop();
+        } else {
+          mode.braceDepth -= 1;
+          canStartRegex = true;
+        }
+        i += 1;
+        continue;
+      }
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < codeLine.length && /[A-Za-z0-9_$]/.test(codeLine[end])) {
+        end += 1;
+      }
+      const word = codeLine.slice(i, end);
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(word);
+      i = end;
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      canStartRegex = false;
+      i += 1;
+      continue;
+    }
+
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      canStartRegex = false;
+      i += 2;
+      continue;
+    }
+
+    if (JS_REGEX_PREFIX_PUNCT.has(ch) || ch === "/") {
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === ")" || ch === "]" || ch === ".") {
+      canStartRegex = false;
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return literals;
+}
+
+function createKotlinStripState() {
+  return {
+    blockCommentDepth: 0,
+    inRawString: false,
+  };
+}
+
+function stripKotlinCommentsAndStringsForLine(lineText, state = createKotlinStripState()) {
+  let out = "";
+  let inNormalString = false;
+  let inCharLiteral = false;
+  let i = 0;
+
+  while (i < lineText.length) {
+    const ch = lineText[i];
+    const next = lineText[i + 1];
+
+    if (state.blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        state.blockCommentDepth += 1;
+        i += 2;
+      } else if (ch === "*" && next === "/") {
+        state.blockCommentDepth -= 1;
+        if (state.blockCommentDepth === 0) {
+          out += " ";
+        }
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (state.inRawString) {
+      if (lineText.startsWith('"""', i)) {
+        while (i + 3 < lineText.length && lineText[i + 3] === '"') {
+          i += 1;
+        }
+        state.inRawString = false;
+        out += " ";
+        i += 3;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inNormalString) {
+      if (ch === "\\" && i + 1 < lineText.length) {
+        i += 2;
+      } else if (ch === '"') {
+        inNormalString = false;
+        out += " ";
+        i += 1;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inCharLiteral) {
+      if (ch === "\\" && i + 1 < lineText.length) {
+        i += 2;
+      } else if (ch === "'") {
+        inCharLiteral = false;
+        out += " ";
+        i += 1;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      break;
+    }
+
+    if (ch === "/" && next === "*") {
+      state.blockCommentDepth = 1;
+      i += 2;
+      continue;
+    }
+
+    if (lineText.startsWith('"""', i)) {
+      state.inRawString = true;
+      i += 3;
+      continue;
+    }
+
+    if (ch === '"') {
+      inNormalString = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'") {
+      inCharLiteral = true;
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+const ANDROID_MAIN_KT_RE = /^android\/app\/src\/main\/.+\.kt$/;
+const ORACLE_NODE_TEST_RE = /(^|\/)tests\/oracle\/.+\.oracle\.test\.cjs$/;
+const ORACLE_ASSERTION_OR_MATCH_CONTEXT_RE =
+  /\b(?:assert\.\w+|expect)\s*\(|\.(?:includes|indexOf|startsWith|endsWith|match|test)\s*\(|\bnew\s+RegExp\s*\(/;
+const ORACLE_EXACT_VERSION_PATTERNS = [
+  {
+    re: /versionCode(?:\s|\\{1,2}s[*+?]?)*=(?:\s|\\{1,2}s[*+?]?)*\d+/,
+    label: "hardcoded versionCode equality",
+    scoped: false,
+  },
+  {
+    re: /versionName(?:\s|\\{1,2}s[*+?]?)*=(?:\s|\\{1,2}s[*+?]?)*["']\d+(?:\\{0,2}\.)\d+(?:\\{0,2}\.)\d+["']/,
+    label: "hardcoded semver versionName equality",
+    scoped: false,
+  },
+  {
+    re: /RUNTIME_VERSION(?:\s|\\{1,2}s[*+?]?)*=(?:\s|\\{1,2}s[*+?]?)*["']\d+(?:\\{0,2}\.)\d+(?:\\{0,2}\.)\d+-debian12-openvscode-/,
+    label: "hardcoded RUNTIME_VERSION exact release string",
+    scoped: false,
+  },
+  {
+    re: /\bassert\.(?:strictEqual|equal)\s*\([^,\n]*\b(?:toolsPkg|pkg|manifest)\.version\b[^,\n]*,\s*["']\d+\.\d+\.\d+["']/,
+    label: "hardcoded package/manifest version equality assertion",
+    scoped: true,
+  },
+];
+
 export function runRepoGuards({
   repoRoot,
   files,
@@ -396,10 +709,17 @@ export function runRepoGuards({
     const skipSelf = SELF_GUARD_FILES.has(rel);
     const isKucodeToolsJs =
       rel.startsWith("android/app/src/main/assets/kucode-tools/") && rel.endsWith(".js");
-    const jsCommentState = isKucodeToolsJs ? createJsCommentStripState() : null;
+    const isAndroidMainKt = !skipSelf && ANDROID_MAIN_KT_RE.test(rel);
+    const isOracleNodeTest = !skipSelf && ORACLE_NODE_TEST_RE.test(rel);
+    const jsCommentState =
+      isKucodeToolsJs || isOracleNodeTest ? createJsCommentStripState() : null;
+    const kotlinStripState = isAndroidMainKt ? createKotlinStripState() : null;
 
     lines.forEach((lineText, idx) => {
       const lineNo = idx + 1;
+      const preOracleJsState =
+        isOracleNodeTest && jsCommentState ? cloneJsCommentStripState(jsCommentState) : null;
+      const jsCodeLine = jsCommentState ? stripJsCommentsForLine(lineText, jsCommentState) : null;
 
       // Guard 3: forbid new @Suppress / @SuppressLint in Kotlin
       if (rel.endsWith(".kt")) {
@@ -414,6 +734,42 @@ export function runRepoGuards({
               `Unapproved Kotlin suppression '${supMatch[0]}'`,
               "Resolve the compiler/lint warning cleanly instead of adding @Suppress/@SuppressLint. If an Android API fallback truly requires it, ask the human to audit and allowlist it.",
             );
+          }
+        }
+      }
+
+      // Guard A: forbid java.lang.ProcessHandle in Android main Kotlin sources (API 34-36 unsupported)
+      if (isAndroidMainKt) {
+        const kotlinCodeLine = stripKotlinCommentsAndStringsForLine(lineText, kotlinStripState);
+        if (/\bProcessHandle\b/.test(kotlinCodeLine)) {
+          addViolation(
+            "no-android-unsupported-process-handle",
+            rel,
+            lineNo,
+            "Usage of 'ProcessHandle' is unsupported on Android API 34-36",
+            "Android API 34-36 lacks java.lang.ProcessHandle. Use pure-JVM /proc/<pid>/stat parsing and Process reflection/signals instead.",
+          );
+        }
+      }
+
+      // Guard B: forbid hardcoded exact release versions in Node oracle tests
+      if (isOracleNodeTest) {
+        const regexLiterals = extractJsRegexLiterals(jsCodeLine, preOracleJsState);
+        const hasAssertionOrMatchContext = ORACLE_ASSERTION_OR_MATCH_CONTEXT_RE.test(jsCodeLine);
+        for (const check of ORACLE_EXACT_VERSION_PATTERNS) {
+          const matched = check.scoped
+            ? check.re.test(jsCodeLine)
+            : (hasAssertionOrMatchContext && check.re.test(jsCodeLine)) ||
+              regexLiterals.some((body) => check.re.test(body));
+          if (matched) {
+            addViolation(
+              "no-hardcoded-exact-oracle-version",
+              rel,
+              lineNo,
+              `Exact-release version assertion (${check.label}) detected in oracle test`,
+              "Use forward-compatible version bounds (versionCode >= N, semver versionName >= X.Y.Z) with dynamic cross-file parity instead of hardcoding an exact release number.",
+            );
+            break;
           }
         }
       }
@@ -453,10 +809,8 @@ export function runRepoGuards({
 
       // Guard 12: ACP path confinement (no fs.existsSync dangling-symlink bypass) & WebView DOM-only XSS safety
       if (isKucodeToolsJs) {
-        const codeLine = stripJsCommentsForLine(lineText, jsCommentState);
-
         if (rel === "android/app/src/main/assets/kucode-tools/acp-client.js") {
-          if (/\bfs\.existsSync\s*\(/.test(codeLine)) {
+          if (/\bfs\.existsSync\s*\(/.test(jsCodeLine)) {
             addViolation(
               "no-exists-sync-symlink-bypass",
               rel,
@@ -465,7 +819,7 @@ export function runRepoGuards({
               "Use fs.lstatSync (catching ENOENT) or fs.statSync instead of fs.existsSync so dangling symlinks cannot bypass path confinement.",
             );
           }
-        } else if (/\bfs\.existsSync\s*\(\s*(?:safePath|probe|targetPath|validated)\b/.test(codeLine)) {
+        } else if (/\bfs\.existsSync\s*\(\s*(?:safePath|probe|targetPath|validated)\b/.test(jsCodeLine)) {
           addViolation(
             "no-exists-sync-symlink-bypass",
             rel,
@@ -475,7 +829,7 @@ export function runRepoGuards({
           );
         }
 
-        const xssMatch = codeLine.match(/(?:\.innerHTML\b|\.outerHTML\b|\.insertAdjacentHTML\s*\(|\bdocument\.write\s*\()/);
+        const xssMatch = jsCodeLine.match(/(?:\.innerHTML\b|\.outerHTML\b|\.insertAdjacentHTML\s*\(|\bdocument\.write\s*\()/);
         if (xssMatch) {
           addViolation(
             "no-webview-innerhtml",
