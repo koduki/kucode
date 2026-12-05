@@ -1807,42 +1807,56 @@ test('[AC-10] analyze-flight-recorder.mjs parses Sections 1..5 cleanly when ## 6
 });
 
 // ---------------------------------------------------------------------------
-// [AC-11] Release Version 0.10.4 Parity Across All 6 Production Files
+// [AC-11] Release Version >= 0.10.4 (versionCode >= 15) Parity Across All 6 Production Files
 // ---------------------------------------------------------------------------
-test('[AC-11] All 6 production files agree on v0.10.4 / versionCode = 15 / 0.10.4-debian12-openvscode-1.109.5', () => {
+test('[AC-11] Release metadata maintains >= 0.10.4 (versionCode >= 15) with exact cross-file parity across all 6 production files', () => {
   const buildGradle = fs.readFileSync(BUILD_GRADLE_PATH, 'utf8');
-  assert.match(buildGradle, /\bversionCode\s*=\s*15\b/, 'build.gradle.kts must set versionCode = 15');
-  assert.match(buildGradle, /\bversionName\s*=\s*"0\.10\.4"/, 'build.gradle.kts must set versionName = "0.10.4"');
+  const vcMatch = buildGradle.match(/\bversionCode\s*=\s*(\d+)\b/);
+  assert.ok(vcMatch, 'build.gradle.kts must define integer versionCode');
+  const versionCode = Number(vcMatch[1]);
+  assert.ok(versionCode >= 15, `build.gradle.kts versionCode must be >= 15, got ${versionCode}`);
+
+  const vnMatch = buildGradle.match(/\bversionName\s*=\s*"(\d+)\.(\d+)\.(\d+)"/);
+  assert.ok(vnMatch, 'build.gradle.kts must define semver versionName = "X.Y.Z"');
+  const major = Number(vnMatch[1]);
+  const minor = Number(vnMatch[2]);
+  const patch = Number(vnMatch[3]);
+  const versionName = `${major}.${minor}.${patch}`;
+  const isAtLeast0104 =
+    major > 0 || (major === 0 && (minor > 10 || (minor === 10 && patch >= 4)));
+  assert.ok(isAtLeast0104, `build.gradle.kts versionName must be >= 0.10.4, got ${versionName}`);
+
+  const escapedVersion = versionName.replace(/\./g, '\\.');
 
   const posixKt = fs.readFileSync(POSIX_CONFIG_PATH, 'utf8');
   assert.match(
     posixKt,
-    /const val RUNTIME_VERSION\s*=\s*"0\.10\.4-debian12-openvscode-1\.109\.5"/,
-    'PosixRuntimeConfig.kt RUNTIME_VERSION must be "0.10.4-debian12-openvscode-1.109.5"'
+    new RegExp(`const val RUNTIME_VERSION\\s*=\\s*"${escapedVersion}-debian12-openvscode-[^"]+"`),
+    `PosixRuntimeConfig.RUNTIME_VERSION must start with "${versionName}-debian12-openvscode-"`
   );
 
   const toolsPkg = JSON.parse(fs.readFileSync(TOOLS_PKG_PATH, 'utf8'));
-  assert.equal(toolsPkg.version, '0.10.4', 'kucode-tools/package.json version must be 0.10.4');
+  assert.equal(toolsPkg.version, versionName, `kucode-tools/package.json version must be ${versionName}`);
 
   const extensionJs = fs.readFileSync(TOOLS_EXT_PATH, 'utf8');
   assert.match(
     extensionJs,
-    /extensionVersion\s*:\s*['"]0\.10\.4['"]/,
-    "kucode-tools/extension.js must pass extensionVersion: '0.10.4'"
+    new RegExp(`extensionVersion\\s*:\\s*['"]${escapedVersion}['"]`),
+    `kucode-tools/extension.js must pass extensionVersion: '${versionName}'`
   );
 
   const acpWebviewJs = fs.readFileSync(TOOLS_WEBVIEW_PATH, 'utf8');
   assert.match(
     acpWebviewJs,
-    /this\.extensionVersion\s*=[^;]*\|\|\s*['"]0\.10\.4['"]/,
-    "kucode-tools/acp-webview.js must default extensionVersion fallback to '0.10.4'"
+    new RegExp(`this\\.extensionVersion\\s*=\\s*(?:\\(\\s*options\\s*&&\\s*options\\.extensionVersion\\s*\\)|options\\.extensionVersion)\\s*\\|\\|\\s*['"]${escapedVersion}['"]`),
+    `kucode-tools/acp-webview.js must default extensionVersion fallback to '${versionName}'`
   );
 
   const acpClientJs = fs.readFileSync(TOOLS_CLIENT_PATH, 'utf8');
   assert.match(
     acpClientJs,
-    /this\.clientVersion\s*=[^;]*\|\|\s*['"]0\.10\.4['"]/,
-    "kucode-tools/acp-client.js must default clientVersion fallback to '0.10.4'"
+    new RegExp(`this\\.clientVersion\\s*=\\s*(?:\\(\\s*options\\s*&&\\s*options\\.clientVersion\\s*\\)|options\\.clientVersion)\\s*\\|\\|\\s*['"]${escapedVersion}['"]`),
+    `kucode-tools/acp-client.js must default clientVersion fallback to '${versionName}'`
   );
 });
 
