@@ -111,7 +111,7 @@ class PosixRuntimeConfigTest {
 
     @Test
     fun buildMinimalVsCodeSettingsJson_setsOstHighContrastCursorZoomAndTerminalDom() {
-        assertEquals("0.10.4-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
+        assertEquals("0.10.5-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
         val json = JSONObject(PosixRuntimeConfig.buildMinimalVsCodeSettingsJson())
         assertEquals(false, json.getBoolean("editor.minimap.enabled"))
         assertEquals(false, json.getBoolean("breadcrumbs.enabled"))
@@ -278,6 +278,22 @@ class PosixRuntimeConfigTest {
         assertTrue(profileD.contains(".local/bin"))
         val profile = PosixRuntimeConfig.buildDefaultProfile()
         assertTrue(profile.contains(".local/bin"))
+    }
+
+    @Test
+    fun buildDefaultBashrc_sourcesProfileDEnvWhenReadableBeforeLocalBinFallback() {
+        val bashrc = PosixRuntimeConfig.buildDefaultBashrc()
+        val envSourceIdx = bashrc.indexOf("/etc/profile.d/kucode-env.sh")
+        val localBinIdx = bashrc.indexOf("\$HOME/.local/bin")
+        assertTrue(envSourceIdx >= 0)
+        assertTrue(localBinIdx > envSourceIdx)
+        assertTrue(bashrc.contains("if [ -r /etc/profile.d/kucode-env.sh ]; then"))
+        assertTrue(bashrc.contains(". /etc/profile.d/kucode-env.sh"))
+
+        val proc = ProcessBuilder("bash", "-n").redirectErrorStream(true).start()
+        proc.outputStream.use { it.write(bashrc.toByteArray(Charsets.UTF_8)) }
+        val out = proc.inputStream.bufferedReader().readText()
+        assertEquals("bashrc failed bash -n: $out", 0, proc.waitFor())
     }
 
     @Test

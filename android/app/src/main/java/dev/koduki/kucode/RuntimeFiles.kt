@@ -7,6 +7,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
@@ -79,28 +80,48 @@ internal fun ensureDirectoryWithMode(dir: File, mode: Int) {
  * without traversing into their targets.
  */
 internal fun deleteTreeNoFollow(root: Path) {
+    deleteTreeNoFollowWithHook(root)
+}
+
+internal fun deleteTreeNoFollow(root: File) {
+    deleteTreeNoFollow(root.toPath())
+}
+
+/**
+ * Deletes [root] and any descendants without following symbolic links, invoking [onBeforeDelete]
+ * right before each deletion attempt and tolerating [NoSuchFileException] caused by PRoot
+ * `--link2symlink` reference-count cleanup of `.l2s.*` shadow files during traversal.
+ */
+internal fun deleteTreeNoFollowWithHook(
+    root: Path,
+    onBeforeDelete: (Path) -> Unit = {},
+) {
     if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return
     if (Files.isSymbolicLink(root) || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
-        Files.delete(root)
+        onBeforeDelete(root)
+        Files.deleteIfExists(root)
         return
     }
     Files.walkFileTree(
         root,
         object : SimpleFileVisitor<Path>() {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                Files.delete(file)
+                onBeforeDelete(file)
+                Files.deleteIfExists(file)
                 return FileVisitResult.CONTINUE
             }
 
+            override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                if (exc is NoSuchFileException) return FileVisitResult.CONTINUE
+                throw exc
+            }
+
             override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
-                if (exc != null) throw exc
-                Files.delete(dir)
+                if (exc != null && exc !is NoSuchFileException) throw exc
+                onBeforeDelete(dir)
+                Files.deleteIfExists(dir)
                 return FileVisitResult.CONTINUE
             }
         },
     )
-}
-
-internal fun deleteTreeNoFollow(root: File) {
-    deleteTreeNoFollow(root.toPath())
 }

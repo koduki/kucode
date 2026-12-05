@@ -462,7 +462,7 @@ class AcpChatViewProvider {
     this.reportHostEvent = opts.reportHostEvent || (() => {});
     this.reportHostSpan = opts.reportHostSpan || null;
     this.writeHostClipboard = opts.writeHostClipboard || null;
-    this.extensionVersion = (options && options.extensionVersion) || '0.10.4';
+    this.extensionVersion = (options && options.extensionVersion) || '0.10.5';
     this.extensionContext = opts.extensionContext || null;
     this.snapshotProvider = opts.snapshotProvider || null;
 

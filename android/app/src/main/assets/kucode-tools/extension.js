@@ -4,7 +4,7 @@ const http = require('http');
 const { AcpChatViewProvider } = require('./acp-webview');
 const { parseTraceParent } = require('./acp-client');
 
-const EXTENSION_VERSION = '0.10.4';
+const EXTENSION_VERSION = '0.10.5';
 const DOCKED_STATE_KEY = 'kucode.acpChatView.dockedInSecondarySideBar';
 const BATTERY_PROMPT_DISMISSED_KEY = 'kucode.batteryPromptDismissed';
 const BATTERY_PROMPT_LAST_VERSION_KEY = 'kucode.batteryPromptLastVersion';
@@ -1146,7 +1146,7 @@ function activate(context) {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.10.4',
+    extensionVersion: '0.10.5',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
   });

@@ -148,6 +148,36 @@ function androidPlatforms() {
   } catch (_) { return []; }
 }
 
+function resolveJavaHome(tools = {}, env = process.env, options = {}) {
+  if (typeof env?.JAVA_HOME === 'string' && env.JAVA_HOME.trim()) {
+    return env.JAVA_HOME.trim();
+  }
+  for (const real of [tools?.javac?.real, tools?.java?.real]) {
+    if (typeof real === 'string' && path.isAbsolute(real) && path.basename(path.dirname(real)) === 'bin') {
+      const jdk = path.dirname(path.dirname(real));
+      if (jdk && jdk !== '/') {
+        try {
+          if (fs.statSync(path.join(jdk, 'release')).isFile()) {
+            return jdk;
+          }
+        } catch (_) {}
+      }
+    }
+  }
+  const defaultJavaHome = options?.defaultJavaHome || '/usr/lib/jvm/default-java';
+  if (typeof defaultJavaHome === 'string' && defaultJavaHome) {
+    try {
+      const releaseOk = fs.statSync(path.join(defaultJavaHome, 'release')).isFile();
+      const javaBin = path.join(defaultJavaHome, 'bin', 'java');
+      if (releaseOk && fs.statSync(javaBin).isFile()) {
+        fs.accessSync(javaBin, fs.constants.X_OK);
+        return defaultJavaHome;
+      }
+    } catch (_) {}
+  }
+  return 'unknown';
+}
+
 // Use the existing Flight Recorder event route; never include command arguments or secrets.
 async function event(level, message, traceparent) {
   const port = Number(process.env.KUCODE_ADMIN_PORT);
@@ -242,7 +272,7 @@ async function main(args) {
     const tools = Object.fromEntries(names.map(name => [name, findTool(name)]));
     const buildTools = androidBuildTools();
     const platforms = androidPlatforms();
-    const result = {version: 1, architecture: process.arch, buildTools, platforms, home: process.env.HOME, androidHome: process.env.ANDROID_HOME, javaHome: process.env.JAVA_HOME || 'unknown', tools};
+    const result = {version: 1, architecture: process.arch, buildTools, platforms, home: process.env.HOME, androidHome: process.env.ANDROID_HOME, javaHome: resolveJavaHome(tools, process.env), tools};
     return {result, exit: process.arch === 'arm64' && [...Object.values(tools), ...Object.values(buildTools).flatMap(Object.values)].every(x => !x || x.abi !== 'non-aarch64-elf') ? 0 : 1};
   }
   if (group !== 'android') throw new Error('Usage: kucode sdk doctor | kucode android capabilities|install <apk> [package]|launch <package>|operation-status <id>|cancel <id>');
@@ -282,4 +312,4 @@ if (require.main === module) {
     console.log(JSON.stringify({version: 1, state: 'failed', message: error.message})); process.exitCode = 1;
   });
 }
-module.exports = {findTool, main, build, parseTraceParent, deriveChildTraceParent};
+module.exports = {findTool, resolveJavaHome, main, build, parseTraceParent, deriveChildTraceParent};

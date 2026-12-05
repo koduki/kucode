@@ -11,6 +11,11 @@
 5. Run `bash scripts/aura-self-host-e2e.sh`. This verifies runtime assets, runs Node/JVM tests, builds the APK, records its hash, requests Android's native installation confirmation and launches the Dev app. Allow unknown-app installation for Stable and enable its notifications in Android Settings. Approve the installation in Android's system UI; keep Stable focused to launch. Do not sideload unreviewed APKs.
 6. After installing the other language SDKs, run `bash scripts/aura-language-smoke.sh`. Collect results.tsv, individual version/fixture logs and failures. Missing tooling is NOT RUN, not success. These are baseline smoke tests, not complete language compatibility tests.
 
+### Observed Debian 12 (`glibc 2.36`) toolchain findings
+
+- Google SDK `cmdline-tools;24.0` invokes an embedded `x86_64` `android` binary (exit `127` / Exec format error on ARM64); Java-based `cmdline-tools;19.0` works cleanly on Debian 12 ARM64.
+- Google Android CLI (`linux_arm64`) currently links against `GLIBC_2.38`, so it fails on Debian 12's `glibc 2.36`.
+- Google Maven `aapt2:8.9.1` lacks a `linux_arm64` artifact (`404`), and `aapt2:9.5.3-16666295:linux_arm64` bundles/requires sibling `lib64/libc_musl.so`; meanwhile static `aarch64` `aapt2`/`zipalign` (`lzhiyong/android-sdk-tools` `37.0.0`, ELF `AArch64`) verified `:app:assembleDebug` and `zipalign -c -P 16 4` alignment. Physical `kucode android install`/`launch`, all manual gates below, #18, and #17 remain `NOT RUN` / open.
 
 ### Signing prerequisite
 

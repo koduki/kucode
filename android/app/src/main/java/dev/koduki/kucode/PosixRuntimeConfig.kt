@@ -18,7 +18,7 @@ import java.util.Locale
  */
 object PosixRuntimeConfig {
 
-    const val RUNTIME_VERSION = "0.10.4-debian12-openvscode-1.109.5"
+    const val RUNTIME_VERSION = "0.10.5-debian12-openvscode-1.109.5"
     const val ASSET_ROOTFS = "runtime/debian-arm64-rootfs.tgz"
     const val ASSET_OPENVSCODE = "runtime/openvscode-server-linux-arm64.tgz"
 
@@ -1326,6 +1326,9 @@ object PosixRuntimeConfig {
         export LC_ALL=C.UTF-8
         export HISTCONTROL=ignoredups:erasedups
         export HISTSIZE=2000
+        if [ -r /etc/profile.d/kucode-env.sh ]; then
+          . /etc/profile.d/kucode-env.sh
+        fi
         if [ -d "${'$'}HOME/.local/bin" ]; then
           case ":${'$'}PATH:" in
             *":${'$'}HOME/.local/bin:"*) ;;
