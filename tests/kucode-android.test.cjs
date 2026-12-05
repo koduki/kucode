@@ -7,7 +7,7 @@ const os = require('node:os');
 const http = require('node:http');
 const Module = require('node:module');
 const root = '../android/app/src/main/assets/';
-const {main, findTool, build} = require(root + 'kucode-cli.cjs');
+const {main, findTool, resolveJavaHome, build} = require(root + 'kucode-cli.cjs');
 
 async function withMockHostServer(handler, fn) {
   const server = http.createServer(handler);
@@ -86,6 +86,149 @@ test('SDK doctor inspects paths without running commands', async () => {
   assert.equal(typeof result.tools, 'object');
   assert.ok(Array.isArray(result.platforms));
   assert.equal(findTool('unlikely-nonexistent-kucode-cli'), null);
+});
+
+test('resolveJavaHome handles env override, javac/java realpath derivation, guards, defaultJavaHome fallback, and unknown', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-javahome-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+
+  const missingDefault = path.join(base, 'no-such-default-java');
+
+  const jdkJavac = path.join(base, 'jdk-javac');
+  fs.mkdirSync(path.join(jdkJavac, 'bin'), {recursive: true});
+  fs.writeFileSync(path.join(jdkJavac, 'release'), 'JAVA_VERSION="17"\n');
+  const javacReal = path.join(jdkJavac, 'bin', 'javac');
+  fs.writeFileSync(javacReal, '#!/bin/sh\n', {mode: 0o755});
+
+  const jdkJava = path.join(base, 'jdk-java');
+  fs.mkdirSync(path.join(jdkJava, 'bin'), {recursive: true});
+  fs.writeFileSync(path.join(jdkJava, 'release'), 'JAVA_VERSION="21"\n');
+  const javaReal = path.join(jdkJava, 'bin', 'java');
+  fs.writeFileSync(javaReal, '#!/bin/sh\n', {mode: 0o755});
+
+  // 1. Trimmed env.JAVA_HOME overrides tools and defaults
+  assert.equal(
+    resolveJavaHome(
+      {javac: {real: javacReal}, java: {real: javaReal}},
+      {JAVA_HOME: '  /custom/jdk-home  '},
+      {defaultJavaHome: missingDefault},
+    ),
+    '/custom/jdk-home',
+  );
+
+  // Whitespace-only JAVA_HOME falls through to tool derivation
+  assert.equal(
+    resolveJavaHome(
+      {javac: {real: javacReal}, java: {real: javaReal}},
+      {JAVA_HOME: '   '},
+      {defaultJavaHome: missingDefault},
+    ),
+    jdkJavac,
+  );
+
+  // 2. Falls back from javac to java when javac is absent or lacks release file
+  const noReleaseJdk = path.join(base, 'no-release-jdk');
+  fs.mkdirSync(path.join(noReleaseJdk, 'bin'), {recursive: true});
+  const noReleaseJavac = path.join(noReleaseJdk, 'bin', 'javac');
+  fs.writeFileSync(noReleaseJavac, '#!/bin/sh\n', {mode: 0o755});
+  assert.equal(
+    resolveJavaHome(
+      {javac: {real: noReleaseJavac}, java: {real: javaReal}},
+      {},
+      {defaultJavaHome: missingDefault},
+    ),
+    jdkJava,
+  );
+
+  // 3. Guards: non-bin parent, directory named release, relative path, and root '/' are rejected
+  const nonBinDir = path.join(base, 'non-bin-jdk');
+  fs.mkdirSync(path.join(nonBinDir, 'tools'), {recursive: true});
+  fs.writeFileSync(path.join(nonBinDir, 'release'), 'JAVA_VERSION="17"\n');
+  const nonBinJavac = path.join(nonBinDir, 'tools', 'javac');
+  fs.writeFileSync(nonBinJavac, '#!/bin/sh\n', {mode: 0o755});
+
+  const dirReleaseJdk = path.join(base, 'dir-release-jdk');
+  fs.mkdirSync(path.join(dirReleaseJdk, 'bin'), {recursive: true});
+  fs.mkdirSync(path.join(dirReleaseJdk, 'release'), {recursive: true});
+  const dirReleaseJava = path.join(dirReleaseJdk, 'bin', 'java');
+  fs.writeFileSync(dirReleaseJava, '#!/bin/sh\n', {mode: 0o755});
+
+  assert.equal(
+    resolveJavaHome(
+      {javac: {real: nonBinJavac}, java: {real: dirReleaseJava}},
+      {},
+      {defaultJavaHome: missingDefault},
+    ),
+    'unknown',
+  );
+  assert.equal(
+    resolveJavaHome(
+      {javac: {real: '/bin/javac'}, java: {real: 'relative/bin/java'}},
+      {},
+      {defaultJavaHome: missingDefault},
+    ),
+    'unknown',
+  );
+
+  // 4. defaultJavaHome fallback requires release file + executable bin/java file
+  const validDefault = path.join(base, 'default-java');
+  fs.mkdirSync(path.join(validDefault, 'bin'), {recursive: true});
+  fs.writeFileSync(path.join(validDefault, 'release'), 'JAVA_VERSION="17"\n');
+  const validDefaultJava = path.join(validDefault, 'bin', 'java');
+  fs.writeFileSync(validDefaultJava, '#!/bin/sh\n', {mode: 0o755});
+  assert.equal(resolveJavaHome({}, {}, {defaultJavaHome: validDefault}), validDefault);
+
+  // Non-executable bin/java in defaultJavaHome is rejected
+  const nonExecDefault = path.join(base, 'nonexec-default-java');
+  fs.mkdirSync(path.join(nonExecDefault, 'bin'), {recursive: true});
+  fs.writeFileSync(path.join(nonExecDefault, 'release'), 'JAVA_VERSION="17"\n');
+  const nonExecJava = path.join(nonExecDefault, 'bin', 'java');
+  fs.writeFileSync(nonExecJava, '#!/bin/sh\n', {mode: 0o644});
+  fs.chmodSync(nonExecJava, 0o644);
+  assert.equal(resolveJavaHome({}, {}, {defaultJavaHome: nonExecDefault}), 'unknown');
+
+  // Missing release file in defaultJavaHome is rejected
+  const noReleaseDefault = path.join(base, 'norelease-default-java');
+  fs.mkdirSync(path.join(noReleaseDefault, 'bin'), {recursive: true});
+  fs.writeFileSync(path.join(noReleaseDefault, 'bin', 'java'), '#!/bin/sh\n', {mode: 0o755});
+  assert.equal(resolveJavaHome({}, {}, {defaultJavaHome: noReleaseDefault}), 'unknown');
+
+  // 5. Null/empty inputs return 'unknown' when defaultJavaHome is missing
+  assert.equal(resolveJavaHome(null, null, {defaultJavaHome: missingDefault}), 'unknown');
+});
+
+test('sdk doctor sets javaHome from resolveJavaHome using symlinked tool realpath and JAVA_HOME env', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-doctor-javahome-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+
+  const jdkDir = path.join(base, 'jdk-17');
+  const jdkBin = path.join(jdkDir, 'bin');
+  const pathBin = path.join(base, 'usr-bin');
+  fs.mkdirSync(jdkBin, {recursive: true});
+  fs.mkdirSync(pathBin, {recursive: true});
+  fs.writeFileSync(path.join(jdkDir, 'release'), 'JAVA_VERSION="17.0.10"\n');
+  const realJava = path.join(jdkBin, 'java');
+  fs.writeFileSync(realJava, '#!/bin/sh\nexit 1\n', {mode: 0o755});
+  fs.symlinkSync(realJava, path.join(pathBin, 'java'));
+
+  const prevPath = process.env.PATH;
+  const prevJavaHome = process.env.JAVA_HOME;
+  t.after(() => {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevJavaHome === undefined) delete process.env.JAVA_HOME;
+    else process.env.JAVA_HOME = prevJavaHome;
+  });
+
+  process.env.PATH = pathBin;
+  delete process.env.JAVA_HOME;
+  const derived = await main(['sdk', 'doctor']);
+  assert.equal(derived.result.javaHome, fs.realpathSync(jdkDir));
+  assert.equal(derived.result.tools.java.real, fs.realpathSync(realJava));
+
+  process.env.JAVA_HOME = ' /opt/override-jdk ';
+  const overridden = await main(['sdk', 'doctor']);
+  assert.equal(overridden.result.javaHome, '/opt/override-jdk');
 });
 
 test('Android extension detects nested projects, registers tasks/commands, checks API version, and retries launch', async (t) => {

@@ -222,25 +222,282 @@ internal suspend fun awaitServerStartup(
     return ServerStartup.TIMED_OUT
 }
 
-internal fun terminateServer(process: Process) {
-    process.destroy()
-    if (!process.waitFor(2, TimeUnit.SECONDS)) {
-        process.destroyForcibly()
-        process.waitFor(2, TimeUnit.SECONDS)
+internal data class ProcStatInfo(
+    val pid: Long,
+    val ppid: Long,
+    val state: Char,
+    val startTimeTicks: Long,
+)
+
+internal data class ProcTarget(
+    val pid: Long,
+    val startTimeTicks: Long,
+)
+
+private val PROC_WHITESPACE_REGEX = Regex("\\s+")
+
+internal fun parseProcStatLine(statText: String, expectedPid: Long? = null): ProcStatInfo? {
+    val openIdx = statText.indexOf('(')
+    val closeIdx = statText.lastIndexOf(')')
+    if (openIdx <= 0 || closeIdx <= openIdx) return null
+    val pid = statText.substring(0, openIdx).trim().toLongOrNull() ?: return null
+    if (pid <= 0L) return null
+    if (expectedPid != null && pid != expectedPid) return null
+
+    val afterParen = statText.substring(closeIdx + 1).trim()
+    if (afterParen.isEmpty()) return null
+    val tokens = afterParen.split(PROC_WHITESPACE_REGEX)
+    if (tokens.size <= 19) return null
+
+    val state = tokens[0].firstOrNull() ?: return null
+    val ppid = tokens[1].toLongOrNull() ?: return null
+    val startTimeTicks = tokens[19].toLongOrNull() ?: return null
+    return ProcStatInfo(
+        pid = pid,
+        ppid = ppid,
+        state = state,
+        startTimeTicks = startTimeTicks,
+    )
+}
+
+internal fun readSelfPid(procDir: File = File("/proc")): Long? {
+    val selfFile = File(procDir, "self")
+    val canonicalPid = runCatching {
+        selfFile.canonicalFile.name.toLongOrNull()?.takeIf { it > 0L }
+    }.getOrNull()
+    if (canonicalPid != null) return canonicalPid
+
+    val symlinkPid = runCatching {
+        val selfPath = selfFile.toPath()
+        if (Files.isSymbolicLink(selfPath)) {
+            Files.readSymbolicLink(selfPath).fileName?.toString()?.toLongOrNull()?.takeIf { it > 0L }
+        } else {
+            null
+        }
+    }.getOrNull()
+    if (symlinkPid != null) return symlinkPid
+
+    val selfStat = File(selfFile, "stat")
+    if (!selfStat.isFile) return null
+    return runCatching {
+        val text = selfStat.readText(Charsets.UTF_8).trim()
+        val firstField = text.substringBefore('(').trim().split(PROC_WHITESPACE_REGEX).firstOrNull()
+        firstField?.toLongOrNull()?.takeIf { it > 0L }
+    }.getOrNull()
+}
+
+internal fun readProcStatSnapshot(procDir: File = File("/proc")): Map<Long, ProcStatInfo> {
+    val entries = procDir.listFiles() ?: return emptyMap()
+    val snapshot = LinkedHashMap<Long, ProcStatInfo>()
+    for (entry in entries) {
+        val pid = entry.name.toLongOrNull() ?: continue
+        if (pid <= 0L || !entry.isDirectory) continue
+        val statFile = File(entry, "stat")
+        val text = runCatching {
+            if (statFile.isFile) statFile.readText(Charsets.UTF_8) else null
+        }.getOrNull() ?: continue
+        val info = parseProcStatLine(text, expectedPid = pid) ?: continue
+        if (info.state == 'Z' || info.state == 'X') continue
+        snapshot[pid] = info
     }
+    return snapshot
+}
+
+internal fun collectDescendantTargets(
+    rootPid: Long,
+    nodes: Map<Long, ProcStatInfo>,
+    hostPid: Long?,
+): List<ProcTarget> {
+    if (rootPid <= 1L || (hostPid != null && rootPid == hostPid) || rootPid !in nodes) {
+        return emptyList()
+    }
+    val childrenByPpid = HashMap<Long, MutableList<ProcStatInfo>>()
+    for (info in nodes.values) {
+        if (info.pid <= 1L) continue
+        if (hostPid != null && info.pid == hostPid) continue
+        childrenByPpid.getOrPut(info.ppid) { mutableListOf() }.add(info)
+    }
+
+    val targets = mutableListOf<ProcTarget>()
+    val visited = HashSet<Long>().apply { add(rootPid) }
+    val queue = ArrayDeque<Long>().apply { addLast(rootPid) }
+    while (queue.isNotEmpty()) {
+        val current = queue.removeFirst()
+        val children = childrenByPpid[current] ?: continue
+        for (child in children) {
+            if (child.pid == rootPid || child.pid <= 1L || (hostPid != null && child.pid == hostPid)) {
+                continue
+            }
+            if (!visited.add(child.pid)) continue
+            targets.add(ProcTarget(pid = child.pid, startTimeTicks = child.startTimeTicks))
+            queue.addLast(child.pid)
+        }
+    }
+    return targets
+}
+
+private fun isProcTargetLive(
+    target: ProcTarget,
+    procDir: File,
+    hostPid: Long?,
+): Boolean {
+    if (target.pid <= 1L || (hostPid != null && target.pid == hostPid)) return false
+    val statFile = File(procDir, "${target.pid}/stat")
+    val text = runCatching {
+        if (statFile.isFile) statFile.readText(Charsets.UTF_8) else null
+    }.getOrNull() ?: return false
+    val info = parseProcStatLine(text, expectedPid = target.pid) ?: return false
+    if (info.state == 'Z' || info.state == 'X') return false
+    return info.startTimeTicks == target.startTimeTicks
+}
+
+private fun waitForProcessTreeExit(
+    process: Process,
+    targets: List<ProcTarget>,
+    procDir: File,
+    hostPid: Long?,
+    timeoutMs: Long,
+): Boolean {
+    fun allExited(): Boolean =
+        !process.isAlive && targets.none { isProcTargetLive(it, procDir, hostPid) }
+
+    var wasInterrupted = Thread.interrupted()
+    try {
+        if (allExited()) return true
+        if (timeoutMs <= 0L) return false
+
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (!allExited()) {
+            val remainingNanos = deadlineNanos - System.nanoTime()
+            if (remainingNanos <= 0L) return false
+            val sleepMs = TimeUnit.NANOSECONDS.toMillis(remainingNanos).coerceIn(1L, 25L)
+            try {
+                Thread.sleep(sleepMs)
+            } catch (_: InterruptedException) {
+                wasInterrupted = true
+            }
+        }
+        return true
+    } finally {
+        if (wasInterrupted) {
+            Thread.currentThread().interrupt()
+        }
+    }
+}
+
+internal fun terminateProcessTree(
+    process: Process,
+    procDir: File = File("/proc"),
+    sendSignal: (Long, String) -> Boolean = ::sendPosixSignal,
+    hostPid: Long? = readSelfPid(procDir),
+    graceTimeoutMs: Long = 750L,
+    forceTimeoutMs: Long = 750L,
+) {
+    if (!process.isAlive) return
+
+    var wasInterrupted = Thread.interrupted()
+    try {
+        val validRootPid = extractProcessPid(process)?.takeIf { it > 1L && (hostPid == null || it != hostPid) }
+        val initialNodes = if (validRootPid != null) readProcStatSnapshot(procDir) else emptyMap()
+        val rootStartTime = if (validRootPid != null) initialNodes[validRootPid]?.startTimeTicks else null
+        val initialTargets = if (validRootPid != null) {
+            collectDescendantTargets(validRootPid, initialNodes, hostPid)
+        } else {
+            emptyList()
+        }
+
+        process.destroy()
+        for (target in initialTargets) {
+            if (isProcTargetLive(target, procDir, hostPid)) {
+                sendSignal(target.pid, "TERM")
+            }
+        }
+
+        val exitedGracefully = waitForProcessTreeExit(
+            process = process,
+            targets = initialTargets,
+            procDir = procDir,
+            hostPid = hostPid,
+            timeoutMs = graceTimeoutMs,
+        )
+        if (exitedGracefully) return
+
+        if (Thread.interrupted()) {
+            wasInterrupted = true
+        }
+
+        if (process.isAlive || initialTargets.any { isProcTargetLive(it, procDir, hostPid) }) {
+            val resnap = readProcStatSnapshot(procDir)
+            val killTargetsByPid = LinkedHashMap<Long, ProcTarget>()
+            for (target in initialTargets) {
+                if (target.pid <= 1L || (hostPid != null && target.pid == hostPid)) continue
+                val liveInfo = resnap[target.pid] ?: continue
+                if (liveInfo.startTimeTicks != target.startTimeTicks) continue
+                killTargetsByPid.putIfAbsent(target.pid, target)
+                for (descendant in collectDescendantTargets(target.pid, resnap, hostPid)) {
+                    killTargetsByPid.putIfAbsent(descendant.pid, descendant)
+                }
+            }
+            if (validRootPid != null && rootStartTime != null) {
+                val liveRoot = resnap[validRootPid]
+                if (liveRoot != null && liveRoot.startTimeTicks == rootStartTime) {
+                    for (descendant in collectDescendantTargets(validRootPid, resnap, hostPid)) {
+                        killTargetsByPid.putIfAbsent(descendant.pid, descendant)
+                    }
+                }
+            }
+
+            val killTargets = killTargetsByPid.values.toList()
+            process.destroyForcibly()
+            for (target in killTargets) {
+                if (isProcTargetLive(target, procDir, hostPid)) {
+                    sendSignal(target.pid, "KILL")
+                }
+            }
+            waitForProcessTreeExit(
+                process = process,
+                targets = killTargets,
+                procDir = procDir,
+                hostPid = hostPid,
+                timeoutMs = forceTimeoutMs,
+            )
+        }
+    } finally {
+        if (wasInterrupted) {
+            Thread.currentThread().interrupt()
+        }
+    }
+}
+
+internal fun terminateServer(process: Process) {
+    if (!process.isAlive) return
+    terminateProcessTree(process)
 }
 
 internal fun extractProcessPid(process: Process): Long? {
     runCatching {
-        val m = process.javaClass.getMethod("pid")
-        val value = m.invoke(process) as? Long
+        val m = Process::class.java.getMethod("pid")
+        val value = (m.invoke(process) as? Number)?.toLong()
         if (value != null && value > 0L) return value
     }
     runCatching {
-        val f = process.javaClass.getDeclaredField("pid")
-        f.isAccessible = true
-        val value = (f.get(process) as? Number)?.toLong()
+        val m = process.javaClass.getMethod("pid")
+        runCatching { m.isAccessible = true }
+        val value = (m.invoke(process) as? Number)?.toLong()
         if (value != null && value > 0L) return value
+    }
+    runCatching {
+        var cls: Class<*>? = process.javaClass
+        while (cls != null) {
+            try {
+                val f = cls.getDeclaredField("pid")
+                f.isAccessible = true
+                val value = (f.get(process) as? Number)?.toLong()
+                if (value != null && value > 0L) return value
+            } catch (_: NoSuchFieldException) {
+            }
+            cls = cls.superclass
+        }
     }
     val match = Regex("\\bpid=(\\d+)\\b").find(process.toString())
     return match?.groupValues?.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L }
@@ -280,7 +537,8 @@ internal fun reclaimOrphanServerIfNeeded(
     val pidFile = paths.serverPidFile
     if (!pidFile.isFile) return false
     val recordedPid = runCatching { pidFile.readText(Charsets.US_ASCII).trim().toLongOrNull() }.getOrNull()
-    if (recordedPid == null || recordedPid <= 1L) {
+    val selfPid = readSelfPid()
+    if (recordedPid == null || recordedPid <= 1L || (selfPid != null && recordedPid == selfPid)) {
         runCatching { Files.deleteIfExists(pidFile.toPath()) }
         return false
     }
@@ -347,10 +605,51 @@ private fun readLinuxProcCmdline(pid: Long): String? = runCatching {
 private fun sendPosixSignal(pid: Long, signalName: String): Boolean {
     val killCandidates = listOf("/system/bin/kill", "/bin/kill", "/usr/bin/kill")
     val killBin = killCandidates.firstOrNull { File(it).canExecute() } ?: "kill"
-    return runCatching {
-        val p = ProcessBuilder(killBin, "-$signalName", pid.toString()).start()
-        p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0
-    }.getOrDefault(false)
+    var wasInterrupted = Thread.interrupted()
+    var proc: Process? = null
+    return try {
+        proc = ProcessBuilder(killBin, "-$signalName", pid.toString()).start()
+        val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        var finished = false
+        while (!finished) {
+            if (!proc.isAlive) {
+                finished = true
+                break
+            }
+            val remainingNanos = deadlineNanos - System.nanoTime()
+            if (remainingNanos <= 0L) break
+            try {
+                finished = proc.waitFor(remainingNanos, TimeUnit.NANOSECONDS)
+            } catch (_: InterruptedException) {
+                wasInterrupted = true
+            }
+        }
+        if (!finished) {
+            runCatching { proc.destroyForcibly() }
+            try {
+                proc.waitFor(200L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                wasInterrupted = true
+            }
+            false
+        } else {
+            proc.exitValue() == 0
+        }
+    } catch (_: Exception) {
+        false
+    } finally {
+        proc?.let { p ->
+            runCatching { p.outputStream.close() }
+            runCatching { p.inputStream.close() }
+            runCatching { p.errorStream.close() }
+            if (p.isAlive) {
+                runCatching { p.destroyForcibly() }
+            }
+        }
+        if (wasInterrupted) {
+            Thread.currentThread().interrupt()
+        }
+    }
 }
 
 /**

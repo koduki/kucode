@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "slug": "self-host-proot-and-shell-cleanup",
+  "specPath": "docs/specs/self-host-proot-and-shell-cleanup/spec.md",
+  "deployTarget": "release-tag",
+  "targetVersion": "0.10.5",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "area": "Area 1: RuntimeFiles deleteTreeNoFollow PRoot Shadow Tolerance",
+      "description": "RuntimeFiles.deleteTreeNoFollow and deleteTreeNoFollowWithHook tolerate NoSuchFileException on vanishing PRoot --link2symlink (.l2s.*) files during Files.walkFileTree (visitFile, visitFileFailed, postVisitDirectory), enforce strict NOFOLLOW_LINKS (never traverse directory symlinks or fail on dangling symlinks), and propagate genuine I/O failures.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-2",
+      "area": "Area 2: Pure-JVM /proc Process-Tree Reaping (OpenVsCodeLauncher)",
+      "description": "OpenVsCodeLauncher exports pure-JVM /proc/<pid>/stat parsing (handling spaces and parens in comm), readSelfPid, zombie-filtering readProcStatSnapshot, cycle-safe collectDescendantTargets (excluding pid <= 1 and hostPid), and terminateProcessTree (pre-kill snapshot, PID-reuse starttime check, TERM -> grace wait preserving interrupt status -> re-snapshot catching reparented children -> KILL) with zero ProcessHandle or new @Suppress annotations.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-3",
+      "area": "Area 2: PosixShellExecutor Non-Blocking Timeout, Cancel & Output Cap",
+      "description": "PosixShellExecutor.execute launches stream reading outside coroutineScope with leaf-locked output capture so real subprocess sh -c 'sleep 30' timeout (exit 124) and coroutine cancellation (CancellationException propagated) both reap parent+grandchild in < 3s, OpenVsCodeLauncher.terminateServer reaps descendants, maxOutputChars truncation works, and mock InputStreams ignoring close() do not deadlock timeout or cancel.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupOracleTest.kt",
+        "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupMediumOracleTest.kt"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-4",
+      "area": "Area 3: kucode-cli.cjs resolveJavaHome & sdk doctor",
+      "description": "kucode-cli.cjs exports resolveJavaHome(tools, env, options), respects explicit JAVA_HOME, derives JDK root from tools.javac.real then tools.java.real (verifying <jdk>/release and /bin/<tool>), falls back to defaultJavaHome/release + executable bin/java or 'unknown', and wires sdk doctor javaHome cleanly.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/self-host-proot-and-shell-cleanup.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-5",
+      "area": "Area 3: Bashrc Env Sourcing, Manifest Cleanup, Test Warnings & AURA Docs",
+      "description": "PosixRuntimeConfig.buildDefaultBashrc() passes bash -n and sources /etc/profile.d/kucode-env.sh before $HOME/.local/bin fallback while preserving user/SDK-first PATH ordering; AndroidManifest.xml removes redundant android:extractNativeLibs attribute while build.gradle.kts preserves Guard 7 invariants; RuntimeInstallerTest.kt uses parentFile?.mkdirs() with zero nullable warnings; AURA docs record verified Debian 12 (glibc 2.36) findings while keeping all physical/manual gates NOT RUN.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupOracleTest.kt",
+        "tests/oracle/self-host-proot-and-shell-cleanup.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-6",
+      "area": "Area 4: Release v0.10.5 (versionCode = 16) Cross-File Parity",
+      "description": "All 6 production version locations (build.gradle.kts versionCode>=16 & versionName>=0.10.5, PosixRuntimeConfig.RUNTIME_VERSION, kucode-tools/package.json, extension.js, acp-webview.js, acp-client.js) match exact semver parity for 0.10.5, and xr-diagnostics-improvements.oracle.test.cjs [AC-11] enforces >= 0.10.4 (versionCode >= 15) dynamic parity.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/self-host-proot-and-shell-cleanup.oracle.test.cjs",
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "passed": true
+    },
+    {
+      "id": "AC-7",
+      "area": "Physical Device Acceptance (spec.md §5.5)",
+      "description": "XREAL AURA / Android XR physical-device verification of v0.10.5 APK upgrade, BundledArchiveExtractionTest inside PRoot (--link2symlink), native APK install/launch, and manual AURA self-host acceptance gates.",
+      "verification": "physical-device-not-run",
+      "status": "NOT RUN",
+      "passed": false
+    }
+  ]
+}

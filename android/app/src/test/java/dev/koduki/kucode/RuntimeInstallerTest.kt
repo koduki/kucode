@@ -31,11 +31,11 @@ class RuntimeInstallerTest {
             v1.commitInstallation(paths)
             assertEquals("v1", paths.openvscodeVersionMarker.readText())
             val packageFile = File(paths.rootfsDir, "usr/local/lib/custom-package").apply {
-                parentFile.mkdirs()
+                parentFile?.mkdirs()
                 writeText("installed by apt")
             }
-            val sdk = File(paths.homeDir, ".sdk/cache").apply { parentFile.mkdirs(); writeText("sdk") }
-            val project = File(paths.workspaceDir, "source").apply { parentFile.mkdirs(); writeText("project") }
+            val sdk = File(paths.homeDir, ".sdk/cache").apply { parentFile?.mkdirs(); writeText("sdk") }
+            val project = File(paths.workspaceDir, "source").apply { parentFile?.mkdirs(); writeText("project") }
             val v2 = installer("v2")
             assertEquals(RuntimeInstaller.ExtractOutcome.STAGED_NEW_INSTALL, v2.ensureExtracted(paths))
             assertEquals("v1", paths.versionMarker.readText())
@@ -63,9 +63,9 @@ class RuntimeInstallerTest {
             val paths = testPaths(base)
             paths.backupRootfsDir.mkdirs()
             File(paths.backupRootfsDir, ".kucode-runtime-version").writeText("v1")
-            File(paths.backupRootfsDir, "bin/bash").apply { parentFile.mkdirs(); writeText("#!/bin/sh") }
+            File(paths.backupRootfsDir, "bin/bash").apply { parentFile?.mkdirs(); writeText("#!/bin/sh") }
             File(paths.backupRootfsDir, "opt/openvscode-server/bin/openvscode-server").apply {
-                parentFile.mkdirs()
+                parentFile?.mkdirs()
                 writeText("#!/bin/sh")
             }
             paths.rootfsDir.mkdirs()

@@ -17,3 +17,10 @@ bash scripts/probe-android-arm64.sh
 The probe checks host ABI and actual ELF headers, compiles a resource-bearing Java app with AGP 9.5.1, runs a JVM test, produces a signed debug APK, verifies signature/alignment and records checksums and logs. The fixture is separate from production KuCode; successful results do not prove Kotlin/PRoot/native runtime packaging compatibility. Record AURA model, Android build, runtime version, SDK download provenance and exact tool hashes with the report. Redact credentials before sharing logs.
 
 Next gates: Kotlin compilation, Gradle daemon/child processes/file watching, actual KuCode build using #20 assets, then #27 E2E. Do not mark #18 done before real AURA evidence. No ADB required.
+
+## Verified Debian 12 (`glibc 2.36`) XREAL AURA toolchain findings
+
+Partial diagnostics observed in KuCode's Debian 12 (`glibc 2.36`) ARM64 PRoot environment (full SH-01 probe checklist and #18 remain open / `NOT RUN` pending complete evidence):
+- Google SDK `cmdline-tools;24.0` invokes an embedded `x86_64` `android` binary (exit `127` / Exec format error on ARM64); Java-based `cmdline-tools;19.0` works cleanly on Debian 12 ARM64.
+- Google Android CLI (`linux_arm64`) currently links against `GLIBC_2.38`, so it fails on Debian 12's `glibc 2.36`.
+- Google Maven `aapt2:8.9.1` lacks a `linux_arm64` artifact (`404`), and `aapt2:9.5.3-16666295:linux_arm64` bundles/requires sibling `lib64/libc_musl.so`; meanwhile static `aarch64` `aapt2`/`zipalign` (`lzhiyong/android-sdk-tools` `37.0.0`, ELF `AArch64`) verified `:app:assembleDebug` and `zipalign -c -P 16 4` alignment. Physical `kucode android install`/`launch` and #18 acceptance remain `NOT RUN`.
