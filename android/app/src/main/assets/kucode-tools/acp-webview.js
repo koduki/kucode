@@ -3086,6 +3086,7 @@ class AcpSessionManager extends EventEmitter {
     const session = this._sessions.get(String(localId || ''));
     if (!session) return;
     session.draftText = String(text || '');
+    session.prefillPrompt = '';
   }
 
   async setSidebarFocus(localId, visible) {
@@ -4166,23 +4167,37 @@ class AcpChatViewProvider {
         return;
 
       case 'newSession': {
+        const nextAgentId = focused ? focused.agentId : undefined;
+        const nextPermMode = focused ? focused.permissionMode : undefined;
+        const nextImplicit = focused ? focused.implicitContextEnabled : true;
         if (focused) {
           focused.promptQueue = [];
           this.sessionManager.emit('queue', { localId: fid, items: [] });
+          await this.sessionManager.disconnectSession(fid, { preserveTitle: true });
+          const mcPinned = (this.sessionManager._missionControlPaneIds || []).includes(fid);
+          const isEmptyUnpersisted =
+            focused.turns.length === 0 &&
+            !focused.title &&
+            !focused.forkedFromLocalId &&
+            !focused.handoffFromLocalId &&
+            !focused.draftText &&
+            !mcPinned &&
+            !this.sessionManager.sessionStore.getSession(fid);
+          if (isEmptyUnpersisted) {
+            this.sessionManager._sessions.delete(fid);
+          }
         }
-        await this.sessionManager.disconnectSession(fid);
-        if (focused) {
-          focused.remoteSessionId = null;
-          focused.turns = [];
-          focused.turnSnapshots.clear();
-          focused.writtenPaths.clear();
-          focused.overlapFiles = [];
-          focused.title = '';
-          focused.pendingHandoffContext = '';
-          this.sessionManager._recomputeOverlaps();
-        }
+        const created = await this.sessionManager.createSession({
+          agentId: nextAgentId,
+          permissionMode: nextPermMode,
+          implicitContextEnabled: nextImplicit,
+          focus: false,
+        });
+        this.focusedSessionId = created.localId;
+        await this.sessionManager.setSidebarFocus(created.localId, this.isViewVisible());
+        this._postSessionFocused(created.localId);
         this._post({ type: 'cleared' });
-        await this.sessionManager.connectSession(fid, { forceReconnect: true, freshSession: true });
+        await this.sessionManager.connectSession(created.localId, { forceReconnect: true, freshSession: true });
         return;
       }
 
@@ -6200,8 +6215,15 @@ class AcpMissionControlPanel {
         return;
       }
 
+      case 'updateDraft':
+        if (this.sessionManager && msg.localId) {
+          this.sessionManager.setDraftText(String(msg.localId), String(msg.text || ''));
+        }
+        return;
+
       case 'sendPromptToPane':
         if (this.sessionManager && msg.localId) {
+          this.sessionManager.setDraftText(String(msg.localId), '');
           await this.sessionManager.sendPrompt(String(msg.localId), String(msg.text || ''));
         }
         return;
@@ -6389,6 +6411,69 @@ class AcpMissionControlPanel {
     { agentId: 'antigravity', prompt: '', permissionMode: 'ask' },
     { agentId: 'copilot', prompt: '', permissionMode: 'ask' },
   ];
+  let lastLauncherSig = '';
+  const paneDrafts = new Map();
+
+  function syncPeerSlots(targetId, value, sourceSlot) {
+    if (!targetId) return;
+    for (const s of paneSlots) {
+      if (s !== sourceSlot && s.boundLocalId === targetId && document.activeElement !== s.inputEl) {
+        s.inputEl.value = value;
+      }
+    }
+  }
+
+  function createPaneSlot() {
+    const paneEl = document.createElement('div');
+    paneEl.className = 'mc-pane';
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'mc-pane-body';
+    const composerEl = document.createElement('div');
+    composerEl.className = 'mc-pane-composer hidden';
+    const inputEl = document.createElement('input');
+    inputEl.className = 'search-input';
+    inputEl.value = '';
+    const sendBtn = document.createElement('button');
+    sendBtn.className = 'primary';
+    sendBtn.textContent = 'Send';
+    composerEl.appendChild(inputEl);
+    composerEl.appendChild(sendBtn);
+    paneEl.appendChild(bodyEl);
+    paneEl.appendChild(composerEl);
+
+    const slot = { paneEl, bodyEl, composerEl, inputEl, sendBtn, boundLocalId: '' };
+    let isComposingIme = false;
+
+    function submitSlotPrompt() {
+      const targetId = slot.boundLocalId;
+      if (!targetId) return;
+      const txt = slot.inputEl.value;
+      if (!txt || !txt.trim()) return;
+      slot.inputEl.value = '';
+      paneDrafts.set(targetId, '');
+      syncPeerSlots(targetId, '', slot);
+      postMsg({ type: 'sendPromptToPane', localId: targetId, text: txt });
+    }
+
+    inputEl.addEventListener('compositionstart', () => { isComposingIme = true; });
+    inputEl.addEventListener('compositionend', () => { isComposingIme = false; });
+    inputEl.addEventListener('input', () => {
+      if (!slot.boundLocalId) return;
+      paneDrafts.set(slot.boundLocalId, slot.inputEl.value);
+      syncPeerSlots(slot.boundLocalId, slot.inputEl.value, slot);
+      postMsg({ type: 'updateDraft', localId: slot.boundLocalId, text: slot.inputEl.value });
+    });
+    inputEl.addEventListener('keydown', (ev) => {
+      if (ev && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && !isComposingIme && ev.keyCode !== 229) {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        submitSlotPrompt();
+      }
+    });
+    sendBtn.addEventListener('click', submitSlotPrompt);
+    return slot;
+  }
+
+  const paneSlots = [createPaneSlot(), createPaneSlot()];
 
   function getKnownAgents() {
     if (Array.isArray(stateCache.agents) && stateCache.agents.length > 0) return stateCache.agents;
@@ -6524,10 +6609,15 @@ class AcpMissionControlPanel {
     }
   }
 
-  function renderLauncher() {
+  function renderLauncher(forceRebuild) {
     if (!mcLaunchList) return;
-    mcLaunchList.textContent = '';
     const agents = getKnownAgents();
+    const sig = launcherRows.length + '::' + agents.map((a) => a.id + '=' + a.label).join('|');
+    if (!forceRebuild && sig === lastLauncherSig && mcLaunchList.children.length === launcherRows.length) {
+      return;
+    }
+    lastLauncherSig = sig;
+    mcLaunchList.textContent = '';
     for (let i = 0; i < launcherRows.length; i++) {
       const rowData = launcherRows[i];
       const row = document.createElement('div');
@@ -6554,8 +6644,18 @@ class AcpMissionControlPanel {
   }
 
   function renderPanes() {
-    mcPanes.textContent = '';
     const count = stateCache.paneCount === 2 ? 2 : 1;
+    if (mcPanes.children.length !== count) {
+      mcPanes.textContent = '';
+      for (let i = 0; i < count; i++) {
+        mcPanes.appendChild(paneSlots[i].paneEl);
+      }
+    }
+    if (count === 1 && paneSlots[1].boundLocalId) {
+      paneSlots[1].boundLocalId = '';
+      paneSlots[1].inputEl.value = '';
+      paneSlots[1].composerEl.classList.add('hidden');
+    }
     mcPanes.classList.toggle('split', count === 2);
     if (mcSingleBtn && mcSplitBtn) {
       mcSingleBtn.classList.toggle('active', count === 1);
@@ -6569,8 +6669,9 @@ class AcpMissionControlPanel {
     for (let i = 0; i < count; i++) {
       const sid = paneIds[i] || (sessions[i] && sessions[i].localId) || (sessions[0] && sessions[0].localId) || '';
       const session = (sid && details[sid]) || sessions.find((s) => s && s.localId === sid) || null;
-      const pane = document.createElement('div');
-      pane.className = 'mc-pane';
+      const slot = paneSlots[i];
+      const bodyEl = slot.bodyEl;
+      bodyEl.textContent = '';
 
       const pHead = document.createElement('div');
       pHead.className = 'mc-pane-head';
@@ -6600,13 +6701,13 @@ class AcpMissionControlPanel {
         fk.addEventListener('click', () => postMsg({ type: 'forkSession', localId: session.localId }));
         pHead.appendChild(fk);
       }
-      pane.appendChild(pHead);
+      bodyEl.appendChild(pHead);
 
       if (session && Array.isArray(session.overlapFiles) && session.overlapFiles.length > 0) {
         const ov = document.createElement('div');
         ov.className = 'overlap-banner visible';
         ov.textContent = '⚠ Overlap: ' + session.overlapFiles.join(', ');
-        pane.appendChild(ov);
+        bodyEl.appendChild(ov);
       }
 
       const msgs = document.createElement('div');
@@ -6614,7 +6715,7 @@ class AcpMissionControlPanel {
       if (session && Array.isArray(session.turns)) {
         renderTurnCards(msgs, session.turns, { postMsg, agentLabel: session.agentId || 'ACP' });
       }
-      pane.appendChild(msgs);
+      bodyEl.appendChild(msgs);
 
       if (session && session.pendingPermission) {
         const p = session.pendingPermission;
@@ -6632,36 +6733,41 @@ class AcpMissionControlPanel {
         }
         pBar.appendChild(pt);
         pBar.appendChild(pa);
-        pane.appendChild(pBar);
+        bodyEl.appendChild(pBar);
       }
 
       if (session && session.latestTurnId && Array.isArray(session.latestChangedFiles) && session.latestChangedFiles.length > 0) {
         const cBar = document.createElement('div');
         cBar.className = 'changes-bar';
         renderChangesWidget(cBar, session.latestTurnId, session.latestChangedFiles, session.latestChangedFiles.every((f) => f.undone), Boolean(session.isPrompting), postMsg, session.localId);
-        pane.appendChild(cBar);
+        bodyEl.appendChild(cBar);
       }
 
-      if (session) {
-        const comp = document.createElement('div');
-        comp.className = 'mc-pane-composer';
-        const inp = document.createElement('input');
-        inp.className = 'search-input';
-        inp.placeholder = 'Send prompt to ' + (session.agentId || session.localId) + '...';
-        const sendB = document.createElement('button');
-        sendB.className = 'primary';
-        sendB.textContent = 'Send';
-        sendB.addEventListener('click', () => {
-          if (!inp.value.trim()) return;
-          const txt = inp.value;
-          inp.value = '';
-          postMsg({ type: 'sendPromptToPane', localId: session.localId, text: txt });
-        });
-        comp.appendChild(inp);
-        comp.appendChild(sendB);
-        pane.appendChild(comp);
+      const nextId = session ? session.localId : '';
+      if (!nextId) {
+        slot.boundLocalId = '';
+        slot.inputEl.value = '';
+        slot.composerEl.classList.add('hidden');
+      } else {
+        slot.composerEl.classList.remove('hidden');
+        slot.inputEl.placeholder = 'Send prompt to ' + (session.agentId || session.localId) + '...';
+        if (slot.boundLocalId !== nextId) {
+          slot.boundLocalId = nextId;
+          const restored = paneDrafts.has(nextId)
+            ? paneDrafts.get(nextId)
+            : String(session.draftText || session.prefillPrompt || '');
+          paneDrafts.set(nextId, restored);
+          slot.inputEl.value = restored;
+        } else if (
+          document.activeElement !== slot.inputEl &&
+          !slot.inputEl.value &&
+          session.draftText
+        ) {
+          const externalDraft = String(session.draftText);
+          paneDrafts.set(nextId, externalDraft);
+          slot.inputEl.value = externalDraft;
+        }
       }
-      mcPanes.appendChild(pane);
     }
   }
 
@@ -6683,7 +6789,7 @@ class AcpMissionControlPanel {
     mcLaunchAddBtn.addEventListener('click', () => {
       const agents = getKnownAgents();
       launcherRows.push({ agentId: (agents[0] && agents[0].id) || 'antigravity', prompt: '', permissionMode: 'ask' });
-      renderLauncher();
+      renderLauncher(true);
     });
   }
   if (mcLaunchRunBtn) {
@@ -6701,7 +6807,7 @@ class AcpMissionControlPanel {
       stateCache = msg;
       renderTriage();
       renderFleet();
-      renderLauncher();
+      renderLauncher(false);
       renderPanes();
     } else if (msg.type === 'error' && mcErrorBanner) {
       mcErrorBanner.textContent = msg.message || 'Error';
@@ -6947,9 +7053,11 @@ const SHARED_WEBVIEW_CSS = `
   .mc-panes { flex: 1 1 auto; display: grid; grid-template-columns: 1fr; gap: 8px; padding: 8px; min-height: 0; overflow: hidden; }
   .mc-panes.split { grid-template-columns: 1fr 1fr; }
   .mc-pane { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .mc-pane-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
   .mc-pane-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--card); }
   .mc-pane-messages { flex: 1 1 auto; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
   .mc-pane-composer { display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); background: var(--card); }
+  .mc-pane-composer.hidden { display: none; }
 `;
 
 function buildSharedWebviewDomHelpersScript() {

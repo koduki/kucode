@@ -4242,27 +4242,407 @@ rl.on('line', (line) => {
   const newBeforeNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/new').length;
   await provider.focusSession(s1Id);
   await sbListener({ type: 'newSession' });
+  const newS1Id = provider.focusedSessionId;
+  assert.notEqual(newS1Id, s1Id, 'newSession must allocate a fresh localId rather than mutating old session in-place');
   const resumeAfterNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume').length;
   const newAfterNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/new').length;
   assert.equal(resumeAfterNew, resumeBeforeNew, 'newSession must NOT resume old remoteSessionId');
   assert.equal(newAfterNew, newBeforeNew + 1, 'newSession must start a fresh session/new');
-  assert.equal(manager._sessions.get(s1Id).pendingHandoffContext, '', 'newSession must leave pendingHandoffContext empty');
+  assert.equal(manager._sessions.get(newS1Id).pendingHandoffContext, '', 'newSession must leave pendingHandoffContext empty');
+  await provider._handleWebviewMessage({ type: 'sendPrompt', text: 'Fresh session prompt' });
+  const s1History = manager.sessionStore.getSession(s1Id);
+  const newS1History = manager.sessionStore.getSession(newS1Id);
+  assert.ok(s1History && s1History.turns.some((turn) => String(turn.userText || '').includes('Remember ALPHA_42')), 'Old session History transcript must survive newSession');
+  assert.equal(s1History.turns.some((turn) => String(turn.userText || '').includes('Fresh session prompt')), false, 'Old session History must not be overwritten by prompts in new session');
+  assert.ok(newS1History && newS1History.turns.some((turn) => String(turn.userText || '').includes('Fresh session prompt')), 'New session prompt must persist under new localId');
 
   // Shared-manager AcpChatViewProvider.dispose() clears _sidebarVisible, and MC forkSession unpins replaced session so sendPromptToPane under cap=1 succeeds
   await provider.dispose();
   assert.equal(manager._sidebarVisible, false, 'AcpChatViewProvider.dispose with shared manager must clear _sidebarVisible');
   const mc2 = new AcpMissionControlPanel({ sessionManager: manager });
   t.after(() => mc2.dispose());
-  await mc2.openOrReveal({ mode: 'single', focusSessionId: s1Id });
-  assert.equal(manager._missionControlPaneIds.includes(s1Id), true);
-  await mcListener({ type: 'forkSession', localId: s1Id, targetAgentId: 'noresume' });
+  await mc2.openOrReveal({ mode: 'single', focusSessionId: newS1Id });
+  assert.equal(manager._missionControlPaneIds.includes(newS1Id), true);
+  await mcListener({ type: 'forkSession', localId: newS1Id, targetAgentId: 'noresume' });
   const forkedId = mc2.paneSessionIds[0];
-  assert.notEqual(forkedId, s1Id);
+  assert.notEqual(forkedId, newS1Id);
   assert.deepEqual(manager._missionControlPaneIds, [forkedId], 'MC forkSession must unpin replaced session in _missionControlPaneIds');
   await mcListener({ type: 'sendPromptToPane', localId: forkedId, text: 'Prompt forked pane under cap=1' });
-  assert.equal(manager.getSessionSnapshot(s1Id).connected, false, 'Replaced s1 must be evicted when forked pane connects under cap=1');
+  assert.equal(manager.getSessionSnapshot(newS1Id).connected, false, 'Replaced newS1Id must be evicted when forked pane connects under cap=1');
   assert.equal(manager.getSessionSnapshot(forkedId).connected, true, 'Forked pane must connect cleanly without POOL_CAPACITY_EXCEEDED');
 });
+
+test('Codex P1 Round 2 [newSession-history & mc-drafts] preserves History on newSession and preserves Mission Control pane & launcher drafts across background refreshes', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-r2-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const scriptPath = createHubMockAgentScript(base);
+
+  let sbListener = null;
+  let mcListener = null;
+  const sbPosted = [];
+  const mcPosted = [];
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'alpha', globalValue: 'alpha' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'ask', globalValue: 'ask' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 4, globalValue: 4 };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [scriptPath], env: { MOCK_LABEL: 'Alpha' } },
+                  beta: { label: 'Beta', command: process.execPath, args: [scriptPath], env: { MOCK_LABEL: 'Beta' } },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: {
+      activeTextEditor: null,
+      showInformationMessage() {},
+      showErrorMessage() {},
+      createWebviewPanel() {
+        return {
+          visible: true,
+          disposed: false,
+          webview: {
+            cspSource: 'vscode-webview://mc',
+            html: '',
+            options: {},
+            postMessage(m) { mcPosted.push(m); },
+            onDidReceiveMessage(fn) { mcListener = fn; return { dispose() {} }; },
+          },
+          onDidChangeViewState() { return { dispose() {} }; },
+          onDidDispose() { return { dispose() {} }; },
+          reveal() {},
+          dispose() { this.disposed = true; },
+        };
+      },
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpChatViewProvider, AcpMissionControlPanel } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  const provider = new AcpChatViewProvider({ sessionManager: manager });
+  const mc = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(async () => {
+    mc.dispose();
+    await provider.dispose();
+    await manager.dispose();
+  });
+
+  provider.resolveWebviewView({
+    visible: true,
+    webview: {
+      cspSource: 'vscode-webview://sb',
+      html: '',
+      options: {},
+      postMessage(m) { sbPosted.push(m); },
+      onDidReceiveMessage(fn) { sbListener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Part A: newSession preserves previous History entry, inherits session permissionMode, and avoids orphan empty records on repeated newSession
+  const s1Id = provider._ensureFocusedSessionId();
+  await sbListener({ type: 'setPermissionMode', mode: 'auto', persist: false });
+  await sbListener({ type: 'sendPrompt', text: 'First task for history' });
+  const s1StoredBefore = manager.sessionStore.getSession(s1Id);
+  assert.ok(s1StoredBefore && s1StoredBefore.turns.some((x) => x.userText === 'First task for history'));
+
+  await sbListener({ type: 'newSession' });
+  const transientId = provider.focusedSessionId;
+  assert.notEqual(transientId, s1Id);
+  assert.equal(manager.getSessionSnapshot(transientId).permissionMode, 'auto');
+
+  // Second consecutive newSession while transientId has no turns/title/draft -> cleans up empty transientId
+  await sbListener({ type: 'newSession' });
+  const s2Id = provider.focusedSessionId;
+  assert.notEqual(s2Id, transientId);
+  assert.notEqual(s2Id, s1Id);
+  assert.equal(manager._sessions.has(transientId), false, 'Consecutive newSession should clean up unused empty transient session');
+  assert.equal(manager.getSessionSnapshot(s2Id).permissionMode, 'auto', 'newSession must preserve session-only permissionMode');
+
+  await sbListener({ type: 'sendPrompt', text: 'Second independent task' });
+  const s1StoredAfter = manager.sessionStore.getSession(s1Id);
+  const s2StoredAfter = manager.sessionStore.getSession(s2Id);
+  assert.ok(s1StoredAfter && s1StoredAfter.turns.some((x) => x.userText === 'First task for history'), 's1 History must remain intact after prompting on s2');
+  assert.equal(s1StoredAfter.turns.some((x) => x.userText === 'Second independent task'), false);
+  assert.ok(s2StoredAfter && s2StoredAfter.turns.some((x) => x.userText === 'Second independent task'));
+
+  // Verify Mission Control _handleMessage handles updateDraft & clears draftText on sendPromptToPane
+  await mc.openOrReveal({ mode: 'split', focusSessionId: s2Id });
+  assert.equal(typeof mcListener, 'function');
+  await mcListener({ type: 'updateDraft', localId: s2Id, text: 'Persisted MC draft' });
+  assert.equal(manager.getSessionSnapshot(s2Id).draftText, 'Persisted MC draft');
+  await mcListener({ type: 'sendPromptToPane', localId: s2Id, text: 'Persisted MC draft' });
+  assert.equal(manager.getSessionSnapshot(s2Id).draftText, '');
+
+  // Part B: Mission Control Webview DOM preserves composer <input>, launcher <input>, and per-session drafts across background refreshes
+  function runMcDom(html) {
+    const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script>/i);
+    assert.ok(scriptMatch);
+    const elementsById = new Map();
+    const makeNode = (tagName, id = '') => {
+      const classes = new Set();
+      const listeners = new Map();
+      let textVal = '';
+      const node = {
+        tagName: String(tagName || 'DIV').toUpperCase(),
+        id,
+        value: '',
+        placeholder: '',
+        title: '',
+        disabled: false,
+        checked: false,
+        open: false,
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 0,
+        parentNode: null,
+        childNodes: [],
+        children: [],
+        options: [],
+        dataset: {},
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          contains(c) { return classes.has(c); },
+          toggle(c, f) { const n = f === undefined ? !classes.has(c) : Boolean(f); if (n) classes.add(c); else classes.delete(c); return n; },
+        },
+        get className() { return Array.from(classes).join(' '); },
+        set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+        get textContent() { return this.childNodes.length === 0 ? textVal : this.childNodes.map((c) => c.textContent || '').join(''); },
+        set textContent(v) { textVal = String(v ?? ''); this.childNodes = []; this.children = []; },
+        setAttribute() {},
+        getAttribute() { return null; },
+        appendChild(child) {
+          if (!child) return child;
+          child.parentNode = this;
+          this.childNodes.push(child);
+          if (child.tagName !== '#TEXT') {
+            this.children.push(child);
+            if (this.tagName === 'SELECT' && child.tagName === 'OPTION') this.options.push(child);
+          }
+          return child;
+        },
+        addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+        dispatchEvent(ev) {
+          const t = typeof ev === 'string' ? ev : ev.type;
+          const obj = typeof ev === 'object' ? { preventDefault() {}, ...ev } : { type: t, preventDefault() {} };
+          for (const fn of listeners.get(t) || []) fn(obj);
+        },
+        dispatchInput(val) {
+          this.value = val;
+          this.dispatchEvent({ type: 'input', target: this });
+        },
+        click() { this.dispatchEvent({ type: 'click' }); },
+        focus() { sandbox.document.activeElement = this; },
+      };
+      if (id) elementsById.set(id, node);
+      return node;
+    };
+    for (const m of html.matchAll(/<([a-z0-9]+)\b[^>]*id=["']([^"']+)["'][^>]*>/gi)) {
+      makeNode(m[1], m[2]);
+    }
+    const posted = [];
+    const windowListeners = new Map();
+    const sandbox = {
+      Date, Math, JSON, Array, String, Number, Boolean, RegExp, Map, Set, console,
+      acquireVsCodeApi: () => ({ postMessage(m) { posted.push(m); } }),
+      document: {
+        activeElement: null,
+        getElementById(id) { return elementsById.get(id) || makeNode('div', id); },
+        createElement(tag) { return makeNode(tag); },
+        createTextNode(txt) { const tn = makeNode('#TEXT'); tn.textContent = String(txt ?? ''); return tn; },
+      },
+      window: {
+        addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, []); windowListeners.get(type).push(fn); },
+      },
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    return {
+      sandbox,
+      elementsById,
+      posted,
+      deliver(data) { for (const fn of windowListeners.get('message') || []) fn({ data }); },
+      findAll(root, pred) {
+        const res = [];
+        (function walk(n) {
+          if (pred(n)) res.push(n);
+          for (const c of n.children || []) walk(c);
+        })(root);
+        return res;
+      },
+    };
+  }
+
+  const mcDom = runMcDom(mc.buildMissionControlHtml({ cspSource: 'vscode-webview://mc' }));
+  const makeState = (paneIds, sessions, waitingItems = []) => ({
+    type: 'missionControlState',
+    paneCount: 2,
+    paneSessionIds: paneIds,
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }, { id: 'beta', label: 'Beta', installed: true }],
+    fleet: { maxConcurrentSessions: 4, liveCount: 2, waitingCount: waitingItems.length, runningCount: 1, sessions, waitingItems },
+    paneDetails: Object.fromEntries(sessions.map((s) => [s.localId, s])),
+  });
+
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'running', connected: true, turns: [] },
+  ]));
+
+  const mcPanes = mcDom.elementsById.get('mcPanes');
+  const pane0 = mcPanes.children[0];
+  const pane0Composer = mcDom.findAll(pane0, (n) => n.classList.contains('mc-pane-composer'))[0];
+  const pane0Input = mcDom.findAll(pane0Composer, (n) => n.tagName === 'INPUT')[0];
+  const pane0SendBtn = mcDom.findAll(pane0Composer, (n) => n.tagName === 'BUTTON')[0];
+  assert.ok(pane0Input && pane0SendBtn);
+
+  const mcLaunchList = mcDom.elementsById.get('mcLaunchList');
+  const launcherInput0 = mcDom.findAll(mcLaunchList.children[0], (n) => n.tagName === 'INPUT')[0];
+  assert.ok(launcherInput0);
+
+  // Focus and type unsent drafts into pane 0 composer and launcher row 0
+  pane0Input.focus();
+  pane0Input.dispatchInput('Unsent draft in pane A');
+  assert.ok(mcDom.posted.some((m) => m.type === 'updateDraft' && m.localId === 's-a' && m.text === 'Unsent draft in pane A'));
+  launcherInput0.dispatchInput('Parallel task 1 draft');
+
+  // Background session updates arrive while typing -> DOM elements & drafts MUST remain intact!
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'awaiting_approval', connected: true, turns: [{ turnId: 't1', userText: 'Hi', blocks: [{ type: 'text', text: 'working' }] }] },
+  ], [{
+    localId: 's-b', agentId: 'beta', sessionTitle: 'Task B', permId: 'p1', title: 'Edit foo.js', options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+  }]));
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'completed_unread', unread: true, connected: true, turns: [{ turnId: 't1', userText: 'Hi', blocks: [{ type: 'text', text: 'Done!' }] }] },
+  ]));
+
+  const pane0InputAfter = mcDom.findAll(mcPanes.children[0], (n) => n.tagName === 'INPUT')[0];
+  const launcherInput0After = mcDom.findAll(mcLaunchList.children[0], (n) => n.tagName === 'INPUT')[0];
+  assert.strictEqual(pane0InputAfter, pane0Input, 'Background missionControlState must NOT destroy/recreate pane composer <input>');
+  assert.equal(pane0InputAfter.value, 'Unsent draft in pane A', 'Background missionControlState must preserve unsent pane draft');
+  assert.strictEqual(launcherInput0After, launcherInput0, 'Background missionControlState must NOT destroy/recreate launcher <input>');
+  assert.equal(launcherInput0After.value, 'Parallel task 1 draft', 'Background missionControlState must preserve launcher draft');
+
+  // Switching pane 0 to s-b and back to s-a must preserve per-session draft for s-a
+  mcDom.deliver(makeState(['s-b', 's-a'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'idle', connected: true, turns: [] },
+  ]));
+  assert.equal(pane0Input.value, '', 'Switching pane 0 to s-b clears s-b empty composer');
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'idle', connected: true, turns: [] },
+  ]));
+  assert.equal(pane0Input.value, 'Unsent draft in pane A', 'Switching pane 0 back to s-a must restore s-a draft');
+
+  // Sending clears draft and stays empty on subsequent state refresh
+  pane0SendBtn.click();
+  assert.ok(mcDom.posted.some((m) => m.type === 'sendPromptToPane' && m.localId === 's-a' && m.text === 'Unsent draft in pane A'));
+  assert.equal(pane0Input.value, '');
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'running', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'idle', connected: true, turns: [] },
+  ]));
+  assert.equal(pane0Input.value, '');
+
+  // IME guards (compositionstart, isComposing, keyCode=229) & Shift+Enter must NOT submit; compositionend + Enter submits
+  pane0Input.focus();
+  pane0Input.dispatchInput('日本語入力中');
+  const sendsBeforeIme = mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length;
+  pane0Input.dispatchEvent({ type: 'compositionstart' });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, keyCode: 13 });
+  assert.equal(mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length, sendsBeforeIme, 'Enter during active IME composition must not send');
+  pane0Input.dispatchEvent({ type: 'compositionend' });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true, keyCode: 13 });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, keyCode: 229 });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: true, isComposing: false, keyCode: 13 });
+  assert.equal(mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length, sendsBeforeIme, 'isComposing / keyCode=229 / Shift+Enter must not send');
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, keyCode: 13 });
+  assert.equal(mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length, sendsBeforeIme + 1, 'Plain Enter after compositionend must send');
+  assert.equal(pane0Input.value, '');
+
+  // Same session across both split panes -> sibling sync + 2->1 collapse preserves draft; cleared prefillPrompt must not resurrect
+  mcDom.deliver({
+    type: 'missionControlState',
+    paneCount: 2,
+    paneSessionIds: ['s-prefill', 's-prefill'],
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }],
+    fleet: {
+      maxConcurrentSessions: 4, liveCount: 1, waitingCount: 0, runningCount: 0,
+      sessions: [{ localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] }],
+      waitingItems: [],
+    },
+    paneDetails: {
+      's-prefill': { localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] },
+    },
+  });
+  const pane1Input = mcDom.findAll(mcPanes.children[1], (n) => n.tagName === 'INPUT')[0];
+  assert.equal(pane0Input.value, 'Initial handoff text');
+  assert.equal(pane1Input.value, 'Initial handoff text');
+
+  // Edit in pane 0 syncs sibling pane 1 and survives collapsing back to 1-Pane
+  pane0Input.focus();
+  pane0Input.dispatchInput('Edited shared draft');
+  assert.equal(pane1Input.value, 'Edited shared draft', 'Sibling pane bound to same session must stay synced');
+  mcDom.deliver({
+    type: 'missionControlState',
+    paneCount: 1,
+    paneSessionIds: ['s-prefill'],
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }],
+    fleet: {
+      maxConcurrentSessions: 4, liveCount: 1, waitingCount: 0, runningCount: 0,
+      sessions: [{ localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] }],
+      waitingItems: [],
+    },
+    paneDetails: {
+      's-prefill': { localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] },
+    },
+  });
+  assert.equal(pane0Input.value, 'Edited shared draft', 'Collapsing 2-Pane -> 1-Pane must preserve edited shared draft');
+
+  // Clearing prefill draft & blurring must keep '' even if background refresh still carries prefillPrompt
+  pane0Input.dispatchInput('');
+  mcDom.sandbox.document.activeElement = null;
+  mcDom.deliver({
+    type: 'missionControlState',
+    paneCount: 1,
+    paneSessionIds: ['s-prefill'],
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }],
+    fleet: {
+      maxConcurrentSessions: 4, liveCount: 1, waitingCount: 0, runningCount: 0,
+      sessions: [{ localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] }],
+      waitingItems: [],
+    },
+    paneDetails: {
+      's-prefill': { localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] },
+    },
+  });
+  assert.equal(pane0Input.value, '', 'Explicitly cleared draft must not resurrect stale prefillPrompt on blur+refresh');
+});
+
+
 
 
 
