@@ -128,6 +128,7 @@ function createIsolatedPosixBin(binDir, extraTools = {}) {
     'sleep',
     'mv',
     'env',
+    'chmod',
   ];
   for (const u of utils) {
     for (const dir of ['/usr/bin', '/bin']) {
@@ -1005,8 +1006,7 @@ test('[AC-5] Node tests and verification scripts isolate KUCODE_ADMIN_PORT, KUCO
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-ac5-verify-env-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const envCapturePath = path.join(tmp, 'captured-env.jsonl');
-  const assertNoTelemetryScript = `
-const fs = require('node:fs');
+  const assertNoTelemetryBody = `
 const rec = {
   port: process.env.KUCODE_ADMIN_PORT ?? null,
   token: process.env.KUCODE_ADMIN_TOKEN ?? null,
@@ -1018,8 +1018,8 @@ if (rec.port !== null || rec.token !== null || rec.tp !== null) {
 }
 `;
   const envStub = createStubVerifyWorkspace(tmp, {
-    oraclesJs: assertNoTelemetryScript,
-    nodeTestJs: `const test = require('node:test'); test('env-isolated', () => {\n${assertNoTelemetryScript}\n});\n`,
+    oraclesJs: `import fs from 'node:fs';\n${assertNoTelemetryBody}`,
+    nodeTestJs: `const test = require('node:test');\nconst fs = require('node:fs');\ntest('env-isolated', () => {\n${assertNoTelemetryBody}\n});\n`,
   });
 
   const outVerify = path.join(tmp, 'out-verify');
