@@ -1,0 +1,118 @@
+{
+  "slug": "acp-multi-agent-hub",
+  "version": "0.11.0",
+  "versionCode": 19,
+  "deployTarget": "release-tag",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "category": "manifest-and-runtime-config",
+      "description": "kucode-tools/package.json contributes kucode.openAgentMissionControl (Ctrl+Shift+A, editor/title), kucode.jumpToWaitingAcpSession (Alt+J), kucode.prevAcpSession (Ctrl+Alt+[), kucode.nextAcpSession (Ctrl+Alt+]), and kucode.acp.maxConcurrentSessions (integer 1..8, default 4, scope='application', restricted=true) while preserving untrustedWorkspaces='limited', ctrl+c unbound in terminalFocus, and all existing commands/settings; PosixRuntimeConfig appends the new commands after kucode.toggleAcpChat in commandsToSkipShell; RuntimeInstaller migrates strict JSON Machine settings once via .migrated-acp-hub-commands-v0110 without touching JSONC or user/User/settings.json.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs",
+        "android/app/src/test/java/dev/koduki/kucode/PosixRuntimeConfigTest.kt",
+        "android/app/src/test/java/dev/koduki/kucode/RuntimeInstallerTest.kt",
+        "android/app/src/test/java/dev/koduki/kucode/VsCodeExtensionAssetTest.kt"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (node=11, jvm=6), tests/oracle/acp-multi-agent-hub.oracle.test.cjs [AC-1], node scripts/guards/run-all-guards.mjs (223 files), and ./gradlew :app:testDebugUnitTest :app:testDebugMediumUnitTest :app:testReleaseUnitTest (259 pass, 0 fail).",
+      "passed": true
+    },
+    {
+      "id": "AC-2",
+      "category": "acp-client-resume-close-and-writelock",
+      "description": "acp-client.js exports extractToolCandidatePaths and implements capability-gated supportsResumeSession/resumeSession (session/resume) and supportsCloseSession/closeSession (session/close) with resume -> load -> fallbackToNew chain (never swallowing -32000 auth errors), and serializes _handleWriteTextFile snapshot+write through withWriteLock after resolveSafeWorkspacePath with zero fs.existsSync usage.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (tests/oracle/acp-multi-agent-hub.oracle.test.cjs [AC-2]), node --test tests/*.test.cjs (83 pass, 0 fail), and node scripts/guards/run-all-guards.mjs.",
+      "passed": true
+    },
+    {
+      "id": "AC-3",
+      "category": "session-manager-concurrency-and-pool",
+      "description": "AcpSessionManager manages multiple concurrent real ACP subprocesses across distinct agents, implements the 7-state lifecycle (completed_unread clears on focus), enforces application-scoped maxConcurrentSessions (clamped 1..8, default 4) via synchronous admission + LRU hibernation of idle/completed_unread sessions (sending session/close when supported, protecting running/awaiting_approval/queued/visible sessions, throwing POOL_CAPACITY_EXCEEDED without killing active work when full), preserves setAgentForSwitch vs focusSession semantics, and passes legacy AcpChatViewProvider [AC-5] behavior unchanged.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs",
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (tests/oracle/acp-multi-agent-hub.oracle.test.cjs [AC-3], acp-copilot-ux.oracle.test.cjs) and node --test tests/*.test.cjs (83 pass, 0 fail).",
+      "passed": true
+    },
+    {
+      "id": "AC-4",
+      "category": "shared-workspace-overlap-conflict-guard",
+      "description": "Without Git worktrees, AcpSessionManager serializes concurrent fs/write_text_file calls via per-canonical-safePath async mutexes, marks real-time overlapFiles badges across sessions touching the same path, fail-closes auto mode with reason='overlapping_session_edit' (formatAutoFallbackReason support) when targeting a file claimed by another active/unread session, and protects undoTurnChanges with lexicographically ordered file locks and atomic intervening-edit rejection.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (tests/oracle/acp-multi-agent-hub.oracle.test.cjs [AC-4]), node --test tests/*.test.cjs (83 pass, 0 fail), and ship-reviewer (NO P0/P1 FINDINGS).",
+      "passed": true
+    },
+    {
+      "id": "AC-5",
+      "category": "cross-agent-fork-handoff-and-redaction",
+      "description": "forkSession clones redacted conversation history into a parallel session (preserving source), handoffSession creates a draft session for targetAgentId with redacted handoff context and prefillPrompt for review before sending (never auto-sending), and all persisted store entries, live activity summaries, overlap warnings, and acp.turn spans redact secrets without leaking into logs or inflating kucode.acp.attachment_count.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs",
+        "tests/oracle/otel-flight-recorder.oracle.test.cjs"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (tests/oracle/acp-multi-agent-hub.oracle.test.cjs [AC-5], otel-flight-recorder.oracle.test.cjs), node --test tests/*.test.cjs (including redaction regression tests for turnChanges/listFleetSummaries), and ship-reviewer (NO P0/P1 FINDINGS).",
+      "passed": true
+    },
+    {
+      "id": "AC-6",
+      "category": "sidebar-hub-triage-and-strict-csp",
+      "description": "Right Sidebar Webview renders Live Session Strip, Cross-Session Approval Triage Bar, filterable/searchable Sessions Hub, Overview/Overlap markers, and preserves all legacy DOM IDs, exact single <script nonce='...'>, strict nonce CSP (zero inline style, innerHTML, .style.*, .childElementCount), OST #000000 theme, and strict DOM sandbox execution.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs",
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs",
+        "tests/oracle/diagnostics-csp-redactor-triage.oracle.test.cjs"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (tests/oracle/acp-multi-agent-hub.oracle.test.cjs [AC-6], xr-diagnostics-improvements.oracle.test.cjs, diagnostics-csp-redactor-triage.oracle.test.cjs), node scripts/guards/run-all-guards.mjs (223 files), and node --test tests/*.test.cjs.",
+      "passed": true
+    },
+    {
+      "id": "AC-7",
+      "category": "mission-control-split-panel-and-statusbar",
+      "description": "AcpMissionControlPanel opens/reveals a strict-CSP OST #000000 WebviewPanel with Fleet Inbox, Parallel Task Launcher (atomic POOL_CAPACITY_EXCEEDED pre-check), Cross-Session Triage Bar, and Single / 2-Pane Split View without killing background sessions on panel close; extension.js wires shared AcpSessionManager, live StatusBarItem telemetry (jumping to waiting session when approvals exist, else opening Mission Control), Alt+J / Ctrl+Shift+A / Ctrl+Alt+[ / ] commands, and stays compatible with minimal StatusBar mocks.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs",
+        "tests/oracle/otel-flight-recorder.oracle.test.cjs"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (tests/oracle/acp-multi-agent-hub.oracle.test.cjs [AC-7], otel-flight-recorder.oracle.test.cjs) and node --test tests/*.test.cjs (83 pass, 0 fail).",
+      "passed": true
+    },
+    {
+      "id": "AC-8",
+      "category": "release-version-parity-and-asset-lock",
+      "description": "Release metadata maintains >= 0.11.0 (versionCode >= 18, RUNTIME_VERSION >= '0.11.0-debian12-openvscode-...') with exact cross-file parity across build.gradle.kts, PosixRuntimeConfig.kt, kucode-tools/package.json, extension.js, acp-webview.js, and acp-client.js; VsCodeExtensionAsset.ASSET_FILES remains unchanged at 5 files and all repo guards and oracle suites pass.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/acp-multi-agent-hub.oracle.test.cjs",
+        "tests/oracle/acp-copilot-ux.oracle.test.cjs",
+        "tests/oracle/agy-installer-fix.oracle.test.cjs",
+        "tests/oracle/self-host-proot-and-shell-cleanup.oracle.test.cjs",
+        "tests/oracle/xr-diagnostics-improvements.oracle.test.cjs"
+      ],
+      "evidence": "Verified passing via node scripts/guards/run-oracle-tests.mjs (node=11, jvm=6), node scripts/guards/run-all-guards.mjs (223 files), python3 -m unittest discover -s tests -p test_runtime_assets.py -v (6 pass), ./gradlew :app:testDebugUnitTest :app:testDebugMediumUnitTest :app:testReleaseUnitTest (259 pass, 0 fail), and syntax checks.",
+      "passed": true
+    },
+    {
+      "id": "AC-9",
+      "category": "physical-device-aura-ux",
+      "description": "Physical XREAL AURA real-device verification of multi-agent concurrent sessions (agy acp + copilot/codex), Cross-Session Approval Triage (Alt+J), Mission Control 2-Pane Split View (Ctrl+Shift+A), OST #000000 legibility, and live StatusBar jump.",
+      "verification": "manual-hardware",
+      "oracleFile": null,
+      "status": "NOT RUN",
+      "evidence": "NOT RUN (Physical XREAL AURA hardware check cannot be executed on CI/remote Linux host per spec.md §5.5).",
+      "passed": false
+    }
+  ]
+}

@@ -127,6 +127,7 @@ class RuntimeInstallerTest {
             assertTrue(paths.machineSettingsFile.isFile)
             assertFalse(userSettings.exists())
             assertEquals(16, JSONObject(paths.machineSettingsFile.readText()).getInt("editor.fontSize"))
+            assertTrue(File(paths.vscodeDataDir, ".migrated-acp-hub-commands-v0110").isFile)
             assertTrue(paths.machineSettingsFile.parentFile!!.listFiles()!!.none { it.name.startsWith(".pending-") })
 
             // 2. Existing user settings with JSONC trailing comma remain completely untouched
@@ -248,6 +249,149 @@ class RuntimeInstallerTest {
             paths3.machineSettingsFile.writeText(jsoncWithHidden)
             installer.ensureMachineVsCodeSettings(paths3)
             assertEquals(jsoncWithHidden, paths3.machineSettingsFile.readText())
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun ensureMachineVsCodeSettingsMigratesAcpHubCommandsOnceAndPreservesUserEntriesAndJsonc() {
+        val base = Files.createTempDirectory("xr-settings-acp-hub-migrate").toFile()
+        try {
+            val installer = RuntimeInstaller(openAsset = { throw AssertionError("unexpected asset open") })
+
+            // Case 1: Upgrading from v0.10.6 (existing secondary-sidebar marker, missing ACP hub marker)
+            val paths = testPaths(base)
+            val secondaryMarker = File(paths.vscodeDataDir, ".migrated-secondary-sidebar-v0102")
+            val acpHubMarker = File(paths.vscodeDataDir, ".migrated-acp-hub-commands-v0110")
+            val userSettings = File(paths.vscodeDataDir, "user/User/settings.json")
+            secondaryMarker.parentFile!!.mkdirs()
+            secondaryMarker.writeText("1\n", Charsets.US_ASCII)
+            userSettings.parentFile!!.mkdirs()
+            val userContent = """{"terminal.integrated.commandsToSkipShell": ["user.userScopeOnly"]}"""
+            userSettings.writeText(userContent)
+
+            paths.machineSettingsFile.parentFile!!.mkdirs()
+            paths.machineSettingsFile.writeText(
+                """
+                {
+                  "workbench.secondarySideBar.defaultVisibility": "hidden",
+                  "terminal.integrated.commandsToSkipShell": [
+                    "kucode.terminalCopy",
+                    "kucode.terminalPaste",
+                    "kucode.toggleAcpChat",
+                    "user.customCommand"
+                  ]
+                }
+                """.trimIndent(),
+            )
+
+            installer.ensureMachineVsCodeSettings(paths)
+            val migrated = JSONObject(paths.machineSettingsFile.readText())
+            assertEquals("hidden", migrated.getString("workbench.secondarySideBar.defaultVisibility"))
+            val skipArr = migrated.getJSONArray("terminal.integrated.commandsToSkipShell")
+            val skipList = (0 until skipArr.length()).map { skipArr.getString(it) }
+            assertEquals(
+                listOf(
+                    "kucode.terminalCopy",
+                    "kucode.terminalPaste",
+                    "kucode.toggleAcpChat",
+                    "user.customCommand",
+                    "kucode.jumpToWaitingAcpSession",
+                    "kucode.openAgentMissionControl",
+                    "kucode.prevAcpSession",
+                    "kucode.nextAcpSession",
+                ),
+                skipList,
+            )
+            assertTrue("ACP hub migration marker must be created", acpHubMarker.isFile)
+            assertEquals("1\n", acpHubMarker.readText(Charsets.US_ASCII))
+            assertEquals("user/User/settings.json must never be touched", userContent, userSettings.readText())
+
+            // Case 2: Subsequent user removal is preserved once marker exists (idempotent one-time migration)
+            val filtered = org.json.JSONArray()
+            for (item in skipList) {
+                if (item != "kucode.prevAcpSession") filtered.put(item)
+            }
+            paths.machineSettingsFile.writeText(
+                JSONObject(paths.machineSettingsFile.readText())
+                    .put("terminal.integrated.commandsToSkipShell", filtered)
+                    .toString(2) + "\n",
+            )
+            installer.ensureMachineVsCodeSettings(paths)
+            val afterUserEdit = JSONObject(paths.machineSettingsFile.readText())
+                .getJSONArray("terminal.integrated.commandsToSkipShell")
+            val afterUserList = (0 until afterUserEdit.length()).map { afterUserEdit.getString(it) }
+            assertFalse(afterUserList.contains("kucode.prevAcpSession"))
+            assertTrue(afterUserList.contains("user.customCommand"))
+
+            // Case 3: Existing strict JSON missing even kucode.toggleAcpChat appends all 5 commands without overwriting user entry
+            val paths2 = testPaths(File(base, "case3"))
+            val acpHubMarker2 = File(paths2.vscodeDataDir, ".migrated-acp-hub-commands-v0110")
+            paths2.machineSettingsFile.parentFile!!.mkdirs()
+            paths2.machineSettingsFile.writeText(
+                """{"terminal.integrated.commandsToSkipShell": ["user.only"]}""",
+            )
+            installer.ensureMachineVsCodeSettings(paths2)
+            val arr2 = JSONObject(paths2.machineSettingsFile.readText())
+                .getJSONArray("terminal.integrated.commandsToSkipShell")
+            assertEquals(
+                listOf(
+                    "user.only",
+                    "kucode.toggleAcpChat",
+                    "kucode.jumpToWaitingAcpSession",
+                    "kucode.openAgentMissionControl",
+                    "kucode.prevAcpSession",
+                    "kucode.nextAcpSession",
+                ),
+                (0 until arr2.length()).map { arr2.getString(it) },
+            )
+            assertTrue(acpHubMarker2.isFile)
+
+            // Case 4: JSONC Machine settings are never mutated
+            val paths3 = testPaths(File(base, "case4"))
+            val acpHubMarker3 = File(paths3.vscodeDataDir, ".migrated-acp-hub-commands-v0110")
+            paths3.machineSettingsFile.parentFile!!.mkdirs()
+            val jsonc = "{\n  // keep user comments\n  \"terminal.integrated.commandsToSkipShell\": [\"kucode.terminalCopy\"],\n}\n"
+            paths3.machineSettingsFile.writeText(jsonc)
+            installer.ensureMachineVsCodeSettings(paths3)
+            assertEquals(jsonc, paths3.machineSettingsFile.readText())
+            assertFalse(acpHubMarker3.exists())
+
+            // Case 5: Non-array terminal.integrated.commandsToSkipShell is preserved untouched
+            val paths4 = testPaths(File(base, "case5"))
+            val acpHubMarker4 = File(paths4.vscodeDataDir, ".migrated-acp-hub-commands-v0110")
+            paths4.machineSettingsFile.parentFile!!.mkdirs()
+            paths4.machineSettingsFile.writeText("""{"terminal.integrated.commandsToSkipShell": "disabled"}""")
+            installer.ensureMachineVsCodeSettings(paths4)
+            assertEquals(
+                "disabled",
+                JSONObject(paths4.machineSettingsFile.readText()).getString("terminal.integrated.commandsToSkipShell"),
+            )
+            assertTrue(acpHubMarker4.isFile)
+
+            // Case 6: Existing array already containing all 5 commands writes marker without duplicates
+            val paths5 = testPaths(File(base, "case6"))
+            val acpHubMarker5 = File(paths5.vscodeDataDir, ".migrated-acp-hub-commands-v0110")
+            paths5.machineSettingsFile.parentFile!!.mkdirs()
+            val alreadyComplete = listOf(
+                "kucode.toggleAcpChat",
+                "kucode.jumpToWaitingAcpSession",
+                "kucode.openAgentMissionControl",
+                "kucode.prevAcpSession",
+                "kucode.nextAcpSession",
+                "user.extra",
+            )
+            paths5.machineSettingsFile.writeText(
+                JSONObject()
+                    .put("terminal.integrated.commandsToSkipShell", org.json.JSONArray(alreadyComplete))
+                    .toString(),
+            )
+            installer.ensureMachineVsCodeSettings(paths5)
+            val arr5 = JSONObject(paths5.machineSettingsFile.readText())
+                .getJSONArray("terminal.integrated.commandsToSkipShell")
+            assertEquals(alreadyComplete, (0 until arr5.length()).map { arr5.getString(it) })
+            assertTrue(acpHubMarker5.isFile)
         } finally {
             deleteTreeNoFollow(base)
         }

@@ -385,10 +385,13 @@ internal class RuntimeInstaller(
 
         val secondarySidebarMarker = File(paths.vscodeDataDir, ".migrated-secondary-sidebar-v0102")
         val needsSecondarySidebarMigration = !exists(secondarySidebarMarker)
+        val acpHubCommandsMarker = File(paths.vscodeDataDir, ".migrated-acp-hub-commands-v0110")
+        val needsAcpHubCommandsMigration = !exists(acpHubCommandsMarker)
 
-        // v0.9.x disabled Workspace Trust in the generated Machine defaults, and
-        // v0.10.1 defaulted workbench.secondarySideBar.defaultVisibility to "hidden".
-        // Change only these app-managed settings; user/User/settings.json is untouched.
+        // v0.9.x disabled Workspace Trust in the generated Machine defaults,
+        // v0.10.1 defaulted workbench.secondarySideBar.defaultVisibility to "hidden", and
+        // v0.11.0 adds Multi-Agent Hub commands to terminal.integrated.commandsToSkipShell.
+        // Change only these app-managed Machine settings; user settings remain untouched.
         val migrated = existing?.let { text ->
             if (text.isNotBlank() && !PosixRuntimeConfig.hasJsoncSyntaxOrTrailingContent(text)) {
                 val obj = runCatching { org.json.JSONObject(text) }.getOrNull()
@@ -403,6 +406,30 @@ internal class RuntimeInstaller(
                     ) {
                         obj.put("workbench.secondarySideBar.defaultVisibility", "visible")
                         changed = true
+                    }
+                    if (needsAcpHubCommandsMigration) {
+                        val skipShellArray = obj.optJSONArray("terminal.integrated.commandsToSkipShell")
+                        if (skipShellArray != null) {
+                            val existingCommands = HashSet<String>(skipShellArray.length())
+                            for (i in 0 until skipShellArray.length()) {
+                                val entry = skipShellArray.opt(i)
+                                if (entry is String) {
+                                    existingCommands.add(entry)
+                                }
+                            }
+                            for (cmd in listOf(
+                                "kucode.toggleAcpChat",
+                                "kucode.jumpToWaitingAcpSession",
+                                "kucode.openAgentMissionControl",
+                                "kucode.prevAcpSession",
+                                "kucode.nextAcpSession",
+                            )) {
+                                if (existingCommands.add(cmd)) {
+                                    skipShellArray.put(cmd)
+                                    changed = true
+                                }
+                            }
+                        }
                     }
                     if (changed) obj.toString(2) + "\n" else text
                 } else {
@@ -428,6 +455,9 @@ internal class RuntimeInstaller(
         }
         if (needsSecondarySidebarMigration) {
             writeTextAtomically(secondarySidebarMarker, "1\n", Charsets.US_ASCII)
+        }
+        if (needsAcpHubCommandsMigration) {
+            writeTextAtomically(acpHubCommandsMarker, "1\n", Charsets.US_ASCII)
         }
     }
 

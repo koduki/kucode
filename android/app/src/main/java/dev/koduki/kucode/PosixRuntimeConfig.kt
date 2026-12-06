@@ -18,7 +18,7 @@ import java.util.Locale
  */
 object PosixRuntimeConfig {
 
-    const val RUNTIME_VERSION = "0.10.7-debian12-openvscode-1.109.5"
+    const val RUNTIME_VERSION = "0.11.0-debian12-openvscode-1.109.5"
     const val ASSET_ROOTFS = "runtime/debian-arm64-rootfs.tgz"
     const val ASSET_OPENVSCODE = "runtime/openvscode-server-linux-arm64.tgz"
 
@@ -681,7 +681,11 @@ object PosixRuntimeConfig {
                 JSONArray()
                     .put("kucode.terminalCopy")
                     .put("kucode.terminalPaste")
-                    .put("kucode.toggleAcpChat"),
+                    .put("kucode.toggleAcpChat")
+                    .put("kucode.jumpToWaitingAcpSession")
+                    .put("kucode.openAgentMissionControl")
+                    .put("kucode.prevAcpSession")
+                    .put("kucode.nextAcpSession"),
             )
     }
 
