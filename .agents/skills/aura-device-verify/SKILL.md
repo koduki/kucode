@@ -79,8 +79,16 @@ Once Step 2 built `app-debug.apk`, ask the user if they are ready to install KuC
 ```bash
 bash scripts/aura-real-device-verify.sh --phase bridge --interactive-install --out "<SAME_OR_NEW_OUT_DIR>"
 ```
-1. On `v0.10.6+` (`installMode: "files_app"`): `kucode android install` exposes the built APK under `KuCode/...` and opens Android's **Files** app (`state: "manual_install_required"`). Have the user tap the APK in Android Files to install KuCode Dev.
-2. Have the user return focus to Stable KuCode so `kucode android launch dev.koduki.kucode.debug` launches KuCode Dev in an adjacent XR window.
+1. **On `v0.10.6+` (`installMode: "files_app"`)**:
+   - `kucode android install` exposes the built APK under `KuCode/...`, writes a SHA-256 handoff receipt, and opens Android's **Files** app (`state: "manual_install_required"`).
+   - In an interactive TTY, the script prompts `[y/N]` to confirm installation before launching Dev.
+   - In non-TTY execution (e.g. ACP chat), the script intentionally marks `bridge-install-launch` as `NOT RUN` and does **NOT** launch Dev until the user confirms installation. Pause here, show the user the `filesAppPath` and SHA-256 prefix, and ask them to tap the APK in Android Files and return focus to Stable KuCode.
+   - **Only after the user explicitly confirms installation completed**, run the confirmation & launch step:
+     ```bash
+     bash scripts/aura-real-device-verify.sh --phase bridge --interactive-install --confirm-files-install --out "<SAME_OR_NEW_OUT_DIR>"
+     ```
+     Never pass `--confirm-files-install` before the human confirms they installed the newly built APK.
+2. **On `v0.10.5` and earlier (`installMode: "package_installer"`)**: approve the Android PackageInstaller prompt from KuCode's notification, then return focus to Stable KuCode so `kucode android launch dev.koduki.kucode.debug` launches KuCode Dev.
 
 ---
 

@@ -19,9 +19,11 @@ OUT_DIR=""
 CREATE_SENTINELS=false
 VERIFY_SENTINELS=false
 INTERACTIVE_INSTALL=false
+CONFIRM_FILES_INSTALL=false
 SKIP_GRADLE=false
 EXPLICIT_AAPT2="${KUCODE_AAPT2:-}"
 SENTINEL_MANIFEST="${KUCODE_SENTINEL_MANIFEST:-$HOME/.kucode-accept-sentinel-manifest.json}"
+FILES_INSTALL_HANDOFF="${KUCODE_FILES_INSTALL_HANDOFF:-$HOME/.kucode-files-install-handoff.json}"
 
 usage() {
   cat <<'EOF'
@@ -34,7 +36,8 @@ Options:
                           (default: $HOME/kucode-self-host-evidence/verify-<UTC>)
   --create-sentinels      Create persistence sentinel files before an APK update (#19)
   --verify-sentinels      Verify existing persistence sentinel files after an APK update (#19)
-  --interactive-install   Run interactive Dev APK install + Android UI confirmation + launch (#22)
+  --interactive-install   Run interactive Dev APK install + confirmation/Files-app handoff + launch (#22)
+  --confirm-files-install Confirm manual Files-app installation completed (2nd step for non-TTY v0.10.6+ runs)
   --skip-gradle           Skip Gradle unit/medium/release tests & assembleDebug (marks NOT RUN)
   --aapt2 <path>          Explicit native aarch64 aapt2 binary path (overrides auto-detection)
   -h, --help              Show this help message
@@ -43,11 +46,14 @@ Examples:
   # 1. Before upgrading KuCode Stable APK (records persistence sentinels for #19):
   bash scripts/aura-real-device-verify.sh --phase preflight,persistence --create-sentinels
 
-  # 2. After upgrading KuCode to v0.10.5 (verifies persistence + full automated suite):
+  # 2. After upgrading KuCode (verifies persistence + full automated suite):
   bash scripts/aura-real-device-verify.sh --verify-sentinels
 
-  # 3. Full automated suite + interactive Dev APK install/launch (requires Unknown Apps ON):
-  bash scripts/aura-real-device-verify.sh --verify-sentinels --interactive-install
+  # 3. Interactive Dev APK install/launch (TTY confirms install; v0.10.6+ delegates to Android Files):
+  bash scripts/aura-real-device-verify.sh --phase bridge --interactive-install
+
+  # 4. Non-TTY (e.g. ACP chat) v0.10.6+ Files-app confirmation step after installing in Android Files:
+  bash scripts/aura-real-device-verify.sh --phase bridge --interactive-install --confirm-files-install
 EOF
 }
 
@@ -83,6 +89,10 @@ while [[ $# -gt 0 ]]; do
       INTERACTIVE_INSTALL=true
       shift
       ;;
+    --confirm-files-install)
+      CONFIRM_FILES_INSTALL=true
+      shift
+      ;;
     --skip-gradle)
       SKIP_GRADLE=true
       shift
@@ -110,6 +120,11 @@ done
 
 if [[ "$CREATE_SENTINELS" == true && "$VERIFY_SENTINELS" == true ]]; then
   echo "ERROR: --create-sentinels and --verify-sentinels are mutually exclusive." >&2
+  exit 1
+fi
+
+if [[ "$CONFIRM_FILES_INSTALL" == true && "$INTERACTIVE_INSTALL" != true ]]; then
+  echo "ERROR: --confirm-files-install requires --interactive-install." >&2
   exit 1
 fi
 
@@ -394,7 +409,7 @@ fi
 # ---------------------------------------------------------------------------
 # Phase 3: build (#18, #23, #25, #27)
 # ---------------------------------------------------------------------------
-BUILT_APK="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+BUILT_APK="${KUCODE_VERIFY_APK:-$ROOT/android/app/build/outputs/apk/debug/app-debug.apk}"
 if phase_enabled "build"; then
   # 3a. Guards
   t0="$SECONDS"
@@ -572,6 +587,25 @@ if phase_enabled "bridge"; then
   fi
 
   # 4b. Interactive Dev APK install + Android confirmation/Files app + foreground launch
+  launch_dev_and_verify() {
+    local attempts="${1:-15}"
+    local i
+    for i in $(seq 1 "$attempts"); do
+      if kucode android launch dev.koduki.kucode.debug >"$OUT_DIR/launch.json" 2>"$OUT_DIR/logs/launch.err"; then
+        if node -e '
+          try {
+            const o = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            process.exit(o.version === 1 && o.state === "launched" ? 0 : 1);
+          } catch { process.exit(1); }
+        ' "$OUT_DIR/launch.json"; then
+          return 0
+        fi
+      fi
+      sleep 2
+    done
+    return 1
+  }
+
   t0="$SECONDS"
   if [[ "$INTERACTIVE_INSTALL" != true ]]; then
     record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Re-run with --interactive-install when ready to install Dev APK and launch"
@@ -586,41 +620,96 @@ if phase_enabled "bridge"; then
       INSTALL_MODE="$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); console.log(c.installMode||(c.canInstall===true?"package_installer":"unknown"));' "$OUT_DIR/android-capabilities-bridge.json")"
     fi
     if [[ "$INSTALL_MODE" == "files_app" ]]; then
-      install_rc=0
-      op_json="$(kucode android install "$BUILT_APK" dev.koduki.kucode.debug 2>"$OUT_DIR/logs/install.err")" || install_rc=$?
-      printf '%s\n' "$op_json" > "$OUT_DIR/install-operation.json"
-      files_info="$(node -e '
-        try {
-          const o = JSON.parse(process.argv[1]);
-          if (o.version === 1 && o.state === "manual_install_required") {
-            console.log(`OK:${o.filesAppPath || o.workspacePath || ""}`);
-          } else {
-            console.log(`BAD:state=${o.state || "unknown"} msg=${o.message || ""}`);
+      built_sha256="$(node -e 'const fs=require("node:fs"), crypto=require("node:crypto"); console.log(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"));' "$BUILT_APK")"
+      built_sha_short="${built_sha256:0:12}"
+
+      if [[ "$CONFIRM_FILES_INSTALL" == true ]]; then
+        handoff_check="$(node -e '
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          const path = require("node:path");
+          const [outOpPath, homeHandoffPath, expectedSha] = process.argv.slice(1);
+          const candidates = [outOpPath, homeHandoffPath].filter((p) => p && fs.existsSync(p));
+          for (const candidate of candidates) {
+            try {
+              const rec = JSON.parse(fs.readFileSync(candidate, "utf8"));
+              if (rec.version !== 1 || rec.state !== "manual_install_required") continue;
+              if (rec.apkSha256 !== expectedSha) continue;
+              if (rec.workspacePath) {
+                if (fs.existsSync(rec.workspacePath)) {
+                  const wsSha = crypto.createHash("sha256").update(fs.readFileSync(rec.workspacePath)).digest("hex");
+                  if (wsSha !== expectedSha) {
+                    console.log("BAD:workspace APK SHA-256 mismatch");
+                    process.exit(0);
+                  }
+                } else if (fs.existsSync(path.dirname(rec.workspacePath))) {
+                  console.log("BAD:exposed workspace APK missing at " + rec.workspacePath);
+                  process.exit(0);
+                }
+              }
+              if (candidate !== outOpPath) {
+                fs.writeFileSync(outOpPath, JSON.stringify(rec, null, 2) + "\n", "utf8");
+              }
+              console.log(`OK:${rec.filesAppPath || rec.workspacePath || ""}`);
+              process.exit(0);
+            } catch {}
           }
-        } catch { console.log("BAD:non-JSON response"); }
-      ' "$op_json")"
-      if [[ "$install_rc" -ne 0 || "$files_info" != OK:* ]]; then
-        record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "files_app handoff failed (exit=$install_rc, $files_info)"
-      else
-        files_target="${files_info#OK:}"
-        echo "[aura-verify] >>> Open Android Files -> ${files_target} and tap the APK to install KuCode Dev."
-        if [[ -t 0 ]]; then
-          read -r -p "[aura-verify] >>> After installation completes and focus returns to Stable KuCode, press Enter to launch Dev..." _
+          console.log("MISSING:no matching manual_install_required handoff receipt for sha256=" + expectedSha.slice(0, 12));
+        ' "$OUT_DIR/install-operation.json" "$FILES_INSTALL_HANDOFF" "$built_sha256")"
+        if [[ "$handoff_check" != OK:* ]]; then
+          record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" "$((SECONDS - t0))" "Cannot confirm Files-app install (${handoff_check}); run --phase bridge --interactive-install first to expose the APK, install it in Android Files, then re-run with --confirm-files-install"
         else
-          echo "[aura-verify] >>> Waiting for installation and focus return to Stable KuCode (polling launch up to 60s)..."
-        fi
-        launched=false
-        for _ in $(seq 1 30); do
-          if kucode android launch dev.koduki.kucode.debug >"$OUT_DIR/launch.json" 2>"$OUT_DIR/logs/launch.err"; then
-            launched=true
-            break
+          files_target="${handoff_check#OK:}"
+          if launch_dev_and_verify 15; then
+            record_check "bridge-install-launch" "bridge" "17,22,24,27" "PASS" "$((SECONDS - t0))" "User confirmed Files-app install (${files_target}, sha256=${built_sha_short}) and launched dev.koduki.kucode.debug"
+          else
+            record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "User confirmed Files-app install (${files_target}, sha256=${built_sha_short}) but foreground launch failed/timed out"
           fi
-          sleep 2
-        done
-        if [[ "$launched" == true ]]; then
-          record_check "bridge-install-launch" "bridge" "17,22,24,27" "PASS" "$((SECONDS - t0))" "Exposed APK via Android Files (${files_target}) and launched dev.koduki.kucode.debug"
+        fi
+      else
+        install_rc=0
+        op_json="$(kucode android install "$BUILT_APK" dev.koduki.kucode.debug 2>"$OUT_DIR/logs/install.err")" || install_rc=$?
+        printf '%s\n' "$op_json" > "$OUT_DIR/install-operation.json"
+        files_info="$(node -e '
+          const fs = require("node:fs");
+          const [raw, outOpPath, homeHandoffPath, apkSha256, builtApk] = process.argv.slice(1);
+          try {
+            const o = JSON.parse(raw);
+            if (o.version === 1 && o.state === "manual_install_required") {
+              const receipt = Object.assign({}, o, {
+                apkSha256,
+                builtApk,
+                recordedAtUtc: new Date().toISOString(),
+              });
+              const serialized = JSON.stringify(receipt, null, 2) + "\n";
+              fs.writeFileSync(outOpPath, serialized, "utf8");
+              if (homeHandoffPath) fs.writeFileSync(homeHandoffPath, serialized, "utf8");
+              console.log(`OK:${o.filesAppPath || o.workspacePath || ""}`);
+            } else {
+              console.log(`BAD:state=${o.state || "unknown"} msg=${o.message || ""}`);
+            }
+          } catch { console.log("BAD:non-JSON response"); }
+        ' "$op_json" "$OUT_DIR/install-operation.json" "$FILES_INSTALL_HANDOFF" "$built_sha256" "$BUILT_APK")"
+        if [[ "$install_rc" -ne 0 || "$files_info" != OK:* ]]; then
+          record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "files_app handoff failed (exit=$install_rc, $files_info)"
         else
-          record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "APK exposed via Android Files (${files_target}) but launch timed out"
+          files_target="${files_info#OK:}"
+          echo "[aura-verify] >>> Open Android Files -> ${files_target} (sha256=${built_sha_short}) and tap the APK to install KuCode Dev."
+          if [[ -t 0 ]]; then
+            confirm_ans=""
+            read -r -p "[aura-verify] >>> Confirm you installed this APK (${built_sha_short}) via Android Files and returned focus to Stable KuCode [y/N]: " confirm_ans || confirm_ans=""
+            if [[ "$confirm_ans" =~ ^[yY]([eE][sS])?$ ]]; then
+              if launch_dev_and_verify 15; then
+                record_check "bridge-install-launch" "bridge" "17,22,24,27" "PASS" "$((SECONDS - t0))" "User confirmed Files-app install (${files_target}, sha256=${built_sha_short}) and launched dev.koduki.kucode.debug"
+              else
+                record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "User confirmed Files-app install (${files_target}, sha256=${built_sha_short}) but foreground launch failed/timed out"
+              fi
+            else
+              record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" "$((SECONDS - t0))" "APK exposed via Android Files (${files_target}, sha256=${built_sha_short}); installation not confirmed by user"
+            fi
+          else
+            record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" "$((SECONDS - t0))" "APK exposed via Android Files (${files_target}, sha256=${built_sha_short}); non-TTY cannot confirm manual install — install in Android Files, return to Stable KuCode, then re-run with --phase bridge --interactive-install --confirm-files-install"
+          fi
         fi
       fi
     elif [[ "$CAN_INSTALL" != "true" ]]; then
@@ -645,15 +734,7 @@ if phase_enabled "bridge"; then
           record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "Install operation did not complete cleanly (exit=$poll_rc, see install-status.jsonl)"
         else
           echo "[aura-verify] >>> Return focus to Stable KuCode to launch KuCode Dev (dev.koduki.kucode.debug)..."
-          launched=false
-          for _ in $(seq 1 15); do
-            if kucode android launch dev.koduki.kucode.debug >"$OUT_DIR/launch.json" 2>"$OUT_DIR/logs/launch.err"; then
-              launched=true
-              break
-            fi
-            sleep 2
-          done
-          if [[ "$launched" == true ]]; then
+          if launch_dev_and_verify 15; then
             record_check "bridge-install-launch" "bridge" "17,22,24,27" "PASS" "$((SECONDS - t0))" "Installed & launched dev.koduki.kucode.debug (operationId=$opid)"
           else
             record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "APK installed (operationId=$opid) but foreground launch timed out"
