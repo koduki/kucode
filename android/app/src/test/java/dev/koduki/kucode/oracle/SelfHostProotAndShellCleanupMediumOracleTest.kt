@@ -19,6 +19,7 @@ import org.junit.Test
 import org.junit.experimental.categories.Category
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -30,6 +31,34 @@ import kotlin.coroutines.cancellation.CancellationException
  */
 @Category(MediumTest::class)
 class SelfHostProotAndShellCleanupMediumOracleTest {
+
+    // [AC-2] Fallback cleanup via POSIX sh built-in kill (avoids external /bin/kill dependency)
+    private fun forceKillFallback(pid: Long) {
+        if (pid <= 1L) return
+        var wasInterrupted = Thread.interrupted()
+        var killer: Process? = null
+        try {
+            killer = ProcessBuilder("sh", "-c", "kill -KILL \"\$1\"", "kucode-kill", pid.toString()).start()
+            if (!killer.waitFor(2, TimeUnit.SECONDS)) {
+                runCatching { killer.destroyForcibly() }
+            }
+        } catch (_: InterruptedException) {
+            wasInterrupted = true
+            killer?.let { runCatching { it.destroyForcibly() } }
+        } catch (_: Exception) {
+            // Best-effort cleanup
+        } finally {
+            killer?.let { p ->
+                runCatching { p.outputStream.close() }
+                runCatching { p.inputStream.close() }
+                runCatching { p.errorStream.close() }
+                if (p.isAlive) runCatching { p.destroyForcibly() }
+            }
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
 
     private fun testPaths(base: File): PosixRuntimeConfig.Paths = PosixRuntimeConfig.Paths(
         runtimeRoot = File(base, "runtime"),
@@ -121,7 +150,7 @@ class SelfHostProotAndShellCleanupMediumOracleTest {
         } finally {
             startedProc.get()?.let { if (it.isAlive) runCatching { terminateServer(it) } }
             if (grandchildPid != null && !isProcessReapedOrDead(grandchildPid!!, grandchildStart)) {
-                runCatching { ProcessBuilder("kill", "-KILL", grandchildPid.toString()).start().waitFor() }
+                forceKillFallback(grandchildPid!!)
             }
             deleteTreeNoFollow(base)
         }
@@ -190,7 +219,7 @@ class SelfHostProotAndShellCleanupMediumOracleTest {
         } finally {
             startedProc.get()?.let { if (it.isAlive) runCatching { terminateServer(it) } }
             if (grandchildPid != null && !isProcessReapedOrDead(grandchildPid!!, grandchildStart)) {
-                runCatching { ProcessBuilder("kill", "-KILL", grandchildPid.toString()).start().waitFor() }
+                forceKillFallback(grandchildPid!!)
             }
             deleteTreeNoFollow(base)
         }
@@ -236,7 +265,7 @@ class SelfHostProotAndShellCleanupMediumOracleTest {
         } finally {
             proc?.let { if (it.isAlive) runCatching { it.destroyForcibly() } }
             if (grandchildPid != null && !isProcessReapedOrDead(grandchildPid!!, grandchildStart)) {
-                runCatching { ProcessBuilder("kill", "-KILL", grandchildPid.toString()).start().waitFor() }
+                forceKillFallback(grandchildPid!!)
             }
             deleteTreeNoFollow(base)
         }

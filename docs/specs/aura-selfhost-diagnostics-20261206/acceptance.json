@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "slug": "aura-selfhost-diagnostics-20261206",
+  "specPath": "docs/specs/aura-selfhost-diagnostics-20261206/spec.md",
+  "deployTarget": "release-tag",
+  "releaseTag": "v0.10.7",
+  "targetVersion": "0.10.7",
+  "targetVersionCode": 18,
+  "criteria": [
+    {
+      "id": "AC-1",
+      "area": "PRoot --link2symlink Safe Tree Deletion (RuntimeFiles)",
+      "description": "RuntimeFiles.deleteTreeNoFollowWithHook defers .l2s.* shadow entries during traversal, drains residual .l2s.* entries on DirectoryNotEmptyException up to a bounded retry limit, preserves NOFOLLOW_LINKS and NoSuchFileException tolerance, and rethrows genuine I/O or concurrent non-.l2s.* DirectoryNotEmptyException errors.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/AuraSelfhostDiagnosticsOracleTest.kt",
+        "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupOracleTest.kt"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-2",
+      "area": "External-kill-Independent POSIX Signaling (OpenVsCodeLauncher & Test Cleanup)",
+      "description": "OpenVsCodeLauncher.sendPosixSignal / sendPosixSignalWithCandidates validates pid > 1 and strict signal allowlist, falls back to POSIX shell built-in kill when external kill binaries are absent without breaking pure-JVM boundaries (no ProcessHandle, no android.*, no @Suppress), preserves interrupt status, and updates test finally cleanups in OpenVsCodeLauncherTest and SelfHostProotAndShellCleanupMediumOracleTest.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "android/app/src/test/java/dev/koduki/kucode/oracle/AuraSelfhostDiagnosticsOracleTest.kt",
+        "android/app/src/test/java/dev/koduki/kucode/oracle/AuraSelfhostDiagnosticsMediumOracleTest.kt",
+        "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupMediumOracleTest.kt",
+        "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-3",
+      "area": "Verification Script Stale-APK Truthfulness Guard",
+      "description": "scripts/aura-real-device-verify.sh refuses apk-verify (records NOT RUN without writing apk.sha256) and refuses --interactive-install (records NOT RUN) when gradle-build-and-tests fails, when apk.sha256 mismatches, or when standalone default app-debug.apk is older than modified Android sources (preserving --skip-gradle and KUCODE_VERIFY_APK).",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-4",
+      "area": "ACP session/prompt Activity-Based Idle Timeout + Hard Cap",
+      "description": "kucode-tools/acp-client.js implements activity-resetting idle timeout (paused during active session/request_permission waits) plus non-resetting promptMaxTimeoutMs hard cap with best-effort session/cancel and zero timer leaks; package.json declares restricted application-scoped kucode.acp.promptIdleTimeoutMs and acp-webview.js reads it via getApplicationSetting.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-5",
+      "area": "Self-Host Test Telemetry Isolation",
+      "description": "scripts/aura-real-device-verify.sh, scripts/aura-self-host-e2e.sh, tests/kucode-acp.test.cjs, and tests/kucode-extension.test.cjs strip/isolate KUCODE_ADMIN_PORT, KUCODE_ADMIN_TOKEN, and TRACEPARENT so self-tests emit zero spans/events to a running live KuCode host.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-6",
+      "area": "Language Smoke python3-venv Pre-Check & #26 Toolchain Docs",
+      "description": "scripts/aura-language-smoke.sh checks python3 -c 'import venv, ensurepip' and records NOT RUN with an actionable log message when python3-venv is missing instead of FAIL; docs/aura-self-host-acceptance.md and .agents/skills/aura-device-verify/SKILL.md document #26 ARM64 toolchain setup commands.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-7",
+      "area": "v0.10.6 files_app Spec/Doc Alignment & v0.10.7 (versionCode=18) Parity",
+      "description": "spec.md §5.3, docs/adr/0012-aura-self-host-standard-linux.md, and docs/aura-self-host-acceptance.md reflect v0.10.6+ files_app install delegation while keeping NOT RUN manual gates intact; all 6 production version locations agree on >=0.10.7 (versionCode >= 18) with exact cross-file parity.",
+      "verification": "automated-oracle",
+      "oracleFiles": [
+        "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs",
+        "tests/oracle/self-host-proot-and-shell-cleanup.oracle.test.cjs"
+      ],
+      "passed": false
+    },
+    {
+      "id": "AC-8",
+      "area": "Physical XREAL AURA Real-Device Acceptance Gate (spec.md §5.5)",
+      "description": "Physical XREAL AURA / Android XR hardware execution of v0.10.7 APK upgrade, BundledArchiveExtractionTest inside PRoot (--link2symlink), shell reaping medium tests, files_app Dev install/launch, and manual XR acceptance gates.",
+      "verification": "physical-device-not-run",
+      "status": "NOT RUN",
+      "passed": false
+    }
+  ]
+}
