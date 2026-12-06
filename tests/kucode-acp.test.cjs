@@ -4642,6 +4642,433 @@ test('Codex P1 Round 2 [newSession-history & mc-drafts] preserves History on new
   assert.equal(pane0Input.value, '', 'Explicitly cleared draft must not resurrect stale prefillPrompt on blur+refresh');
 });
 
+test('Codex P1 Round 3 [lock-dag] rejects whole-turn Undo on A->B->A interleaved writes, external mid-turn edits, and ABA mid-turn writes while allowing clean multi-write Undo and B-undo recovery', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-r3-aba-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const agentScript = path.join(base, 'interleave-agent.cjs');
+  fs.writeFileSync(agentScript, `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextReq = 1;
+let sessSeq = 1;
+const pending = new Map();
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+function callClient(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = 'il-' + (nextReq++);
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id !== undefined && !msg.method) {
+    const h = pending.get(msg.id);
+    if (h) { pending.delete(msg.id); if (msg.error) h.reject(new Error(msg.error.message || 'err')); else h.resolve(msg.result); }
+    return;
+  }
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentInfo: { name: 'InterleaveMock', version: '1.0.0' }, agentCapabilities: {} } });
+    return;
+  }
+  if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 'il-sess-' + (sessSeq++) } });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const txt = (params.prompt || []).map((b) => b.text || '').join('\\n');
+    const twoMatch = txt.match(/WRITE_TWO:([^:]+):([^:]+):([^:]+):([^\\s]+)/);
+    if (twoMatch) {
+      const target = path.isAbsolute(twoMatch[1]) ? twoMatch[1] : path.join(process.cwd(), twoMatch[1]);
+      await callClient('fs/write_text_file', { sessionId: params.sessionId, path: target, content: twoMatch[2] + '\\n' });
+      const flag = twoMatch[3];
+      while (!fs.existsSync(flag)) await new Promise((r) => setTimeout(r, 15));
+      await callClient('fs/write_text_file', { sessionId: params.sessionId, path: target, content: twoMatch[4] + '\\n' });
+    }
+    const oneMatch = txt.match(/WRITE1:([^:]+):([^\\s]+)/);
+    if (oneMatch) {
+      const target = path.isAbsolute(oneMatch[1]) ? oneMatch[1] : path.join(process.cwd(), oneMatch[1]);
+      await callClient('fs/write_text_file', { sessionId: params.sessionId, path: target, content: oneMatch[2] + '\\n' });
+    }
+    send({ jsonrpc: '2.0', id: undefined, method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'alpha', globalValue: 'alpha' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'allowAll', globalValue: 'allowAll' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 4, globalValue: '4' };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [agentScript], env: {} },
+                  beta: { label: 'Beta', command: process.execPath, args: [agentScript], env: {} },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const sA = await manager.createSession({ agentId: 'alpha', permissionMode: 'allowAll', focus: true });
+  const sB = await manager.createSession({ agentId: 'beta', permissionMode: 'allowAll', focus: false });
+  const idA = sA.localId;
+  const idB = sB.localId;
+  await manager.connectSession(idA);
+  await manager.connectSession(idB);
+
+  const lastTurnId = (id) => {
+    const turns = manager.getSessionSnapshot(id).turns;
+    return turns[turns.length - 1].id;
+  };
+
+  // Case 1: A -> B -> A cross-session interleave (exact Codex P1 4817402751 repro)
+  const file1 = path.join(workspace, 'case1.txt');
+  fs.writeFileSync(file1, 'ORIG\n', 'utf8');
+  const flag1 = path.join(base, 'c1.flag');
+  const pA1 = manager.sendPrompt(idA, `WRITE_TWO:${file1}:A1:${flag1}:A1+B+A2`);
+  await waitFor(() => fs.readFileSync(file1, 'utf8') === 'A1\n', { label: 'case1 A1' });
+  await manager.sendPrompt(idB, `WRITE1:${file1}:A1+B`);
+  assert.equal(fs.readFileSync(file1, 'utf8'), 'A1+B\n');
+  const turnB1 = lastTurnId(idB);
+  fs.writeFileSync(flag1, 'go', 'utf8');
+  await pA1;
+  const turnA1 = lastTurnId(idA);
+  assert.equal(fs.readFileSync(file1, 'utf8'), 'A1+B+A2\n');
+
+  await assert.rejects(() => manager.undoTurnChanges(idA, turnA1), (e) => e instanceof Error && e.message.length > 0, 'Case 1: undo(A) must reject when B wrote between A writes');
+  assert.equal(fs.readFileSync(file1, 'utf8'), 'A1+B+A2\n', 'Case 1: B work must not be deleted by undo(A)');
+  await assert.rejects(() => manager.undoTurnChanges(idB, turnB1), (e) => e instanceof Error && e.message.length > 0, 'Case 1: undo(B) must reject after A second write');
+  assert.equal(fs.readFileSync(file1, 'utf8'), 'A1+B+A2\n');
+
+  // Case 2: A(SAME) -> B(SAME identical bytes ABA) -> A(V2)
+  const file2 = path.join(workspace, 'case2.txt');
+  fs.writeFileSync(file2, 'ORIG_ABA\n', 'utf8');
+  const flag2 = path.join(base, 'c2.flag');
+  const pA2 = manager.sendPrompt(idA, `WRITE_TWO:${file2}:SAME:${flag2}:V2`);
+  await waitFor(() => fs.readFileSync(file2, 'utf8') === 'SAME\n', { label: 'case2 SAME' });
+  await manager.sendPrompt(idB, `WRITE1:${file2}:SAME`);
+  fs.writeFileSync(flag2, 'go', 'utf8');
+  await pA2;
+  const turnA2 = lastTurnId(idA);
+  assert.equal(fs.readFileSync(file2, 'utf8'), 'V2\n');
+  await assert.rejects(() => manager.undoTurnChanges(idA, turnA2), (e) => e instanceof Error && e.message.length > 0, 'Case 2: undo(A) must reject on identical-bytes ABA mid-turn interleave');
+  assert.equal(fs.readFileSync(file2, 'utf8'), 'V2\n');
+
+  // Case 3: A(A1) -> external manual disk edit -> A(MANUAL_EDIT+A2)
+  const file3 = path.join(workspace, 'case3.txt');
+  fs.writeFileSync(file3, 'ORIG_EXT\n', 'utf8');
+  const flag3 = path.join(base, 'c3.flag');
+  const pA3 = manager.sendPrompt(idA, `WRITE_TWO:${file3}:A1:${flag3}:MANUAL_EDIT+A2`);
+  await waitFor(() => fs.readFileSync(file3, 'utf8') === 'A1\n', { label: 'case3 A1' });
+  fs.writeFileSync(file3, 'MANUAL_EDIT\n', 'utf8');
+  fs.writeFileSync(flag3, 'go', 'utf8');
+  await pA3;
+  const turnA3 = lastTurnId(idA);
+  assert.equal(fs.readFileSync(file3, 'utf8'), 'MANUAL_EDIT+A2\n');
+  await assert.rejects(() => manager.undoTurnChanges(idA, turnA3), (e) => e instanceof Error && e.message.length > 0, 'Case 3: undo(A) must reject when external edit happened mid-turn');
+  assert.equal(fs.readFileSync(file3, 'utf8'), 'MANUAL_EDIT+A2\n');
+
+  // Case 4: Clean same-turn multi-write A(STEP1) -> A(STEP2) -> undo succeeds & restores ORIG_CLEAN
+  const file4 = path.join(workspace, 'case4.txt');
+  fs.writeFileSync(file4, 'ORIG_CLEAN\n', 'utf8');
+  const flag4 = path.join(base, 'c4.flag');
+  const pA4 = manager.sendPrompt(idA, `WRITE_TWO:${file4}:STEP1:${flag4}:STEP2`);
+  await waitFor(() => fs.readFileSync(file4, 'utf8') === 'STEP1\n', { label: 'case4 STEP1' });
+  fs.writeFileSync(flag4, 'go', 'utf8');
+  await pA4;
+  const turnA4 = lastTurnId(idA);
+  assert.equal(fs.readFileSync(file4, 'utf8'), 'STEP2\n');
+  await manager.undoTurnChanges(idA, turnA4);
+  assert.equal(fs.readFileSync(file4, 'utf8'), 'ORIG_CLEAN\n', 'Case 4: clean same-turn multi-write must remain undoable');
+
+  // Case 5: A(A1) -> B(B2) -> B undoes (restores A1) -> A(A3) -> undo(A) succeeds & restores ORIG_REC
+  const file5 = path.join(workspace, 'case5.txt');
+  fs.writeFileSync(file5, 'ORIG_REC\n', 'utf8');
+  const flag5 = path.join(base, 'c5.flag');
+  const pA5 = manager.sendPrompt(idA, `WRITE_TWO:${file5}:A1:${flag5}:A3`);
+  await waitFor(() => fs.readFileSync(file5, 'utf8') === 'A1\n', { label: 'case5 A1' });
+  await manager.sendPrompt(idB, `WRITE1:${file5}:B2`);
+  const turnB5 = lastTurnId(idB);
+  assert.equal(fs.readFileSync(file5, 'utf8'), 'B2\n');
+  await manager.undoTurnChanges(idB, turnB5);
+  assert.equal(fs.readFileSync(file5, 'utf8'), 'A1\n');
+  fs.writeFileSync(flag5, 'go', 'utf8');
+  await pA5;
+  const turnA5 = lastTurnId(idA);
+  assert.equal(fs.readFileSync(file5, 'utf8'), 'A3\n');
+  await manager.undoTurnChanges(idA, turnA5);
+  assert.equal(fs.readFileSync(file5, 'utf8'), 'ORIG_REC\n', 'Case 5: A->B->Undo(B)->A turn must remain undoable');
+});
+
+test('Codex P1 Round 3b [lock-dag] handles >256 evicted LIFO undo, aborted in-flight undo race + openDoc.save rollback, and clean openDoc vs disk divergence', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-r3b-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const agentScript = path.join(base, 'edge-agent.cjs');
+  fs.writeFileSync(agentScript, `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextReq = 1;
+let sessSeq = 1;
+const pending = new Map();
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+function callClient(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = 'ed-' + (nextReq++);
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id !== undefined && !msg.method) {
+    const h = pending.get(msg.id);
+    if (h) { pending.delete(msg.id); if (msg.error) h.reject(new Error(msg.error.message || 'err')); else h.resolve(msg.result); }
+    return;
+  }
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentInfo: { name: 'EdgeMock', version: '1.0.0' }, agentCapabilities: {} } });
+    return;
+  }
+  if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 'ed-sess-' + (sessSeq++) } });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const txt = (params.prompt || []).map((b) => b.text || '').join('\\n');
+    const manyMatch = txt.match(/WRITE_MANY:([^:]+):(\\d+):([^\\s]+)/);
+    if (manyMatch) {
+      const target = path.isAbsolute(manyMatch[1]) ? manyMatch[1] : path.join(process.cwd(), manyMatch[1]);
+      const cnt = Number(manyMatch[2]);
+      const tag = manyMatch[3];
+      for (let i = 1; i <= cnt; i++) {
+        await callClient('fs/write_text_file', { sessionId: params.sessionId, path: target, content: tag + '_' + i + '\\n' });
+      }
+    }
+    const oneMatch = txt.match(/WRITE1:([^:]+):([^\\s]+)/);
+    if (oneMatch) {
+      const target = path.isAbsolute(oneMatch[1]) ? oneMatch[1] : path.join(process.cwd(), oneMatch[1]);
+      try {
+        await callClient('fs/write_text_file', { sessionId: params.sessionId, path: target, content: oneMatch[2] + '\\n' });
+      } catch (err) {
+        send({ jsonrpc: '2.0', id: undefined, method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ERR:' + err.message } } } });
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+        return;
+      }
+    }
+    send({ jsonrpc: '2.0', id: undefined, method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+  class MockRange {
+    constructor(s, e) { this.start = s; this.end = e; }
+  }
+  class MockWorkspaceEdit {
+    constructor() { this.ops = []; }
+    replace(uri, range, text) { this.ops.push({ uri, range, text }); }
+  }
+  const textDocs = [];
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    Range: MockRange,
+    WorkspaceEdit: MockWorkspaceEdit,
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: textDocs,
+      async applyEdit(edit) {
+        for (const op of edit.ops) {
+          const doc = textDocs.find((d) => d.uri.fsPath === op.uri.fsPath);
+          if (!doc) return false;
+          doc._setText(op.text);
+        }
+        return true;
+      },
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'a1', globalValue: 'a1' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'allowAll', globalValue: 'allowAll' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 6, globalValue: 6 };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  a1: { label: 'A1', command: process.execPath, args: [agentScript], env: {} },
+                  b2: { label: 'B2', command: process.execPath, args: [agentScript], env: {} },
+                  c3: { label: 'C3', command: process.execPath, args: [agentScript], env: {} },
+                  d4: { label: 'D4', command: process.execPath, args: [agentScript], env: {} },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const lastTurnId = (id) => {
+    const turns = manager.getSessionSnapshot(id).turns;
+    return turns[turns.length - 1].id;
+  };
+
+  // 1. >256 evicted writes across 4 distinct sessions (3+ evicted turns) -> rejects non-LIFO, then LIFO undo restores ORIG_EVICT cleanly
+  const [sa, sb, sc, sd] = await Promise.all([
+    manager.createSession({ agentId: 'a1', permissionMode: 'allowAll', focus: true }),
+    manager.createSession({ agentId: 'b2', permissionMode: 'allowAll', focus: false }),
+    manager.createSession({ agentId: 'c3', permissionMode: 'allowAll', focus: false }),
+    manager.createSession({ agentId: 'd4', permissionMode: 'allowAll', focus: false }),
+  ]);
+  await Promise.all([
+    manager.connectSession(sa.localId),
+    manager.connectSession(sb.localId),
+    manager.connectSession(sc.localId),
+    manager.connectSession(sd.localId),
+  ]);
+
+  const evFile = path.join(workspace, 'evict256.txt');
+  fs.writeFileSync(evFile, 'ORIG_EVICT\n', 'utf8');
+  await manager.sendPrompt(sa.localId, `WRITE1:${evFile}:TURN_A`);
+  const tA = lastTurnId(sa.localId);
+  await manager.sendPrompt(sb.localId, `WRITE_MANY:${evFile}:260:TURN_B`);
+  const tB = lastTurnId(sb.localId);
+  await manager.sendPrompt(sc.localId, `WRITE_MANY:${evFile}:260:TURN_C`);
+  const tC = lastTurnId(sc.localId);
+  await manager.sendPrompt(sd.localId, `WRITE_MANY:${evFile}:260:TURN_D`);
+  const tD = lastTurnId(sd.localId);
+  assert.equal(fs.readFileSync(evFile, 'utf8'), 'TURN_D_260\n');
+
+  await assert.rejects(() => manager.undoTurnChanges(sa.localId, tA), /別セッション|編集/);
+  await assert.rejects(() => manager.undoTurnChanges(sb.localId, tB), /別セッション|編集/);
+  await assert.rejects(() => manager.undoTurnChanges(sc.localId, tC), /別セッション|編集/);
+
+  await manager.undoTurnChanges(sd.localId, tD);
+  assert.equal(fs.readFileSync(evFile, 'utf8'), 'TURN_C_260\n');
+  await manager.undoTurnChanges(sc.localId, tC);
+  assert.equal(fs.readFileSync(evFile, 'utf8'), 'TURN_B_260\n');
+  await manager.undoTurnChanges(sb.localId, tB);
+  assert.equal(fs.readFileSync(evFile, 'utf8'), 'TURN_A\n');
+  await manager.undoTurnChanges(sa.localId, tA);
+  assert.equal(fs.readFileSync(evFile, 'utf8'), 'ORIG_EVICT\n', 'LIFO undo after >256 evicted writes across 4 turns must restore original content');
+
+  // 2a. writeOpenEditorText rolls back mutated editor buffer when openDoc.save() throws
+  const saveFailPath = path.join(workspace, 'save-fail.txt');
+  fs.writeFileSync(saveFailPath, 'ORIG_EDITOR\n', 'utf8');
+  let editorBuf = 'ORIG_EDITOR\n';
+  const failDoc = {
+    uri: { fsPath: saveFailPath },
+    isDirty: false,
+    getText() { return editorBuf; },
+    positionAt(offset) { return offset; },
+    _setText(t) { editorBuf = t; this.isDirty = true; },
+    async save() { throw new Error('DISK_FULL'); },
+  };
+  textDocs.push(failDoc);
+  await manager.sendPrompt(sa.localId, `WRITE1:${saveFailPath}:MUTATED_SHOULD_ROLLBACK`);
+  assert.equal(failDoc.getText(), 'ORIG_EDITOR\n', 'openDoc buffer must roll back cleanly when openDoc.save() fails');
+  assert.equal(fs.readFileSync(saveFailPath, 'utf8'), 'ORIG_EDITOR\n');
+  textDocs.length = 0;
+
+  // 2b. Aborted in-flight write while undoTurnChanges waits for path lock must NOT overwrite/unlink file
+  const raceFile = path.join(workspace, 'abort-race.txt');
+  fs.writeFileSync(raceFile, 'KEEP_ME\n', 'utf8');
+  const rawA = manager._sessions.get(sa.localId);
+  const origWriteOpen = rawA.client.writeOpenEditorText;
+  let enterWrite;
+  const enteredWrite = new Promise((r) => { enterWrite = r; });
+  let releaseAbort;
+  const abortGate = new Promise((r) => { releaseAbort = r; });
+  rawA.client.writeOpenEditorText = async () => {
+    enterWrite();
+    await abortGate;
+    throw new Error('ABORTED_WRITE');
+  };
+  const turnAbortP = manager.sendPrompt(sa.localId, `WRITE1:${raceFile}:NEVER_COMMITTED`);
+  await enteredWrite;
+  const raceTurnId = rawA.activeTurnId;
+  // Simulate timeout/disconnect clearing isPrompting while in-flight write still holds path lock
+  rawA.isPrompting = false;
+  const undoRaceP = manager.undoTurnChanges(sa.localId, raceTurnId);
+  releaseAbort();
+  await turnAbortP;
+  await undoRaceP;
+  rawA.client.writeOpenEditorText = origWriteOpen;
+  assert.equal(fs.readFileSync(raceFile, 'utf8'), 'KEEP_ME\n', 'Aborted in-flight write must never let concurrent undoTurnChanges overwrite or unlink disk file');
+
+  // 3. Clean openDoc (isDirty === false) with stale buffer must NOT mask external disk edit
+  const cleanFile = path.join(workspace, 'clean-doc.txt');
+  fs.writeFileSync(cleanFile, 'INIT_DOC\n', 'utf8');
+  let cleanBuf = 'INIT_DOC\n';
+  const cleanDoc = {
+    uri: { fsPath: cleanFile },
+    isDirty: false,
+    getText() { return cleanBuf; },
+    positionAt(offset) { return offset; },
+    _setText(t) { cleanBuf = t; },
+    async save() { fs.writeFileSync(cleanFile, cleanBuf, 'utf8'); this.isDirty = false; return true; },
+  };
+  textDocs.push(cleanDoc);
+  await manager.sendPrompt(sa.localId, `WRITE1:${cleanFile}:AGENT_WROTE`);
+  const tClean = lastTurnId(sa.localId);
+  assert.equal(cleanDoc.getText(), 'AGENT_WROTE\n');
+  assert.equal(cleanDoc.isDirty, false);
+  // External process writes on disk while cleanDoc buffer hasn't reloaded yet
+  fs.writeFileSync(cleanFile, 'EXT_ON_DISK\n', 'utf8');
+  await assert.rejects(() => manager.undoTurnChanges(sa.localId, tClean), /編集/);
+  assert.equal(fs.readFileSync(cleanFile, 'utf8'), 'EXT_ON_DISK\n', 'External disk edit behind clean openDoc must reject undo');
+});
+
+
+
 
 
 

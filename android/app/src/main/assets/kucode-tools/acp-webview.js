@@ -625,6 +625,7 @@ class AcpSessionManager extends EventEmitter {
     this._sessions = new Map();
     this._pathLocks = new Map();
     this._pathWriteHistory = new Map();
+    this._pathEvictedActiveRev = new Map();
     this._nextWriteRev = 1;
     this._pendingPermissions = new Map();
     this._remoteSessionsCache = new Map();
@@ -1280,15 +1281,33 @@ class AcpSessionManager extends EventEmitter {
               (d) => d && d.uri && d.uri.fsPath === absPath
             );
             if (!openDoc) return false;
+            const prevText = String(openDoc.getText());
             const fullRange = new vscode.Range(
               openDoc.positionAt(0),
-              openDoc.positionAt(openDoc.getText().length)
+              openDoc.positionAt(prevText.length)
             );
             const edit = new vscode.WorkspaceEdit();
             edit.replace(openDoc.uri, fullRange, content);
             const applied = await vscode.workspace.applyEdit(edit);
             if (applied && typeof openDoc.save === 'function') {
-              await openDoc.save();
+              try {
+                const saved = await openDoc.save();
+                if (saved === false) {
+                  throw new Error('Failed to save editor document');
+                }
+              } catch (saveErr) {
+                try {
+                  const curText = String(openDoc.getText());
+                  const rollbackRange = new vscode.Range(
+                    openDoc.positionAt(0),
+                    openDoc.positionAt(curText.length)
+                  );
+                  const rollbackEdit = new vscode.WorkspaceEdit();
+                  rollbackEdit.replace(openDoc.uri, rollbackRange, prevText);
+                  await vscode.workspace.applyEdit(rollbackEdit);
+                } catch (_) {}
+                throw saveErr;
+              }
             }
             return applied;
           },
@@ -1598,6 +1617,17 @@ class AcpSessionManager extends EventEmitter {
     const live = this._sessions.get(delId);
     if (live) {
       await this.disconnectSession(delId);
+      const ownerPrefix = delId + '\0';
+      for (const evState of this._pathEvictedActiveRev.values()) {
+        for (const [k, rev] of Array.from(evState.byOwner.entries())) {
+          if (k.startsWith(ownerPrefix)) {
+            evState.byOwner.delete(k);
+            if (rev > evState.permanentMaxRev) {
+              evState.permanentMaxRev = rev;
+            }
+          }
+        }
+      }
       this._sessions.delete(delId);
     }
     const deleted = this.sessionStore.deleteSession(delId);
@@ -1737,9 +1767,40 @@ class AcpSessionManager extends EventEmitter {
       (d) => d && d.uri && d.uri.fsPath === safePath
     );
     if (openDoc && typeof openDoc.getText === 'function') {
-      return String(openDoc.getText());
+      const docText = String(openDoc.getText());
+      if (openDoc.isDirty === false) {
+        const diskText = readFileTextNoFollow(safePath);
+        if (diskText !== docText) {
+          return diskText;
+        }
+      }
+      return docText;
     }
     return readFileTextNoFollow(safePath);
+  }
+
+  _hasActiveForeignWriteSince(safePath, baseRev, ownerLocalId, ownerTurnId) {
+    if (baseRev === undefined || baseRev === null) return false;
+    const ownerKey = String(ownerLocalId || '') + '\0' + String(ownerTurnId || '');
+    const evState = this._pathEvictedActiveRev.get(safePath);
+    if (evState) {
+      if (evState.permanentMaxRev > baseRev) {
+        return true;
+      }
+      for (const [k, rev] of evState.byOwner.entries()) {
+        if (rev > baseRev && k !== ownerKey) {
+          return true;
+        }
+      }
+    }
+    const hist = this._pathWriteHistory.get(safePath);
+    if (!Array.isArray(hist) || hist.length === 0) return false;
+    return hist.some(
+      (rec) =>
+        !rec.undone &&
+        rec.rev > baseRev &&
+        (rec.localId !== ownerLocalId || rec.turnId !== ownerTurnId)
+    );
   }
 
   async _recordPreTurnSnapshot(localId, absPath, fromClient = false) {
@@ -1762,37 +1823,65 @@ class AcpSessionManager extends EventEmitter {
       while (session.turnSnapshots.size > MAX_SNAPSHOT_TURNS) {
         const oldestKey = session.turnSnapshots.keys().next().value;
         if (oldestKey === turnId) break;
+        const oldestMap = session.turnSnapshots.get(oldestKey);
+        if (oldestMap) {
+          const evictedOwnerKey = String(session.localId || '') + '\0' + String(oldestKey || '');
+          for (const [evPath, evSnap] of oldestMap.entries()) {
+            const evState = this._pathEvictedActiveRev.get(evPath);
+            if (evState && evState.byOwner.has(evictedOwnerKey)) {
+              const ownerRev = evState.byOwner.get(evictedOwnerKey);
+              evState.byOwner.delete(evictedOwnerKey);
+              if (evSnap && !evSnap.undone && ownerRev > evState.permanentMaxRev) {
+                evState.permanentMaxRev = ownerRev;
+              }
+            }
+          }
+        }
         session.turnSnapshots.delete(oldestKey);
       }
     }
     if (map.has(safePath)) {
       const existing = map.get(safePath);
+      let interveningWrite = false;
       if (fromClient) {
         existing.fromClient = true;
         existing.inFlightCount = (existing.inFlightCount || 0) + 1;
+        if (this._hasActiveForeignWriteSince(safePath, existing.baseRev, session.localId, turnId)) {
+          interveningWrite = true;
+        } else {
+          let currentNow;
+          try {
+            currentNow = this._readCurrentFileContent(safePath);
+          } catch (_) {
+            interveningWrite = true;
+          }
+          if (!interveningWrite) {
+            const expected =
+              existing.writeCommitted && existing.afterContent !== undefined
+                ? existing.afterContent
+                : existing.existed
+                  ? existing.beforeContent
+                  : null;
+            if (currentNow !== expected) {
+              interveningWrite = true;
+            }
+          }
+        }
       }
-      return { turnId, safePath };
+      return { turnId, safePath, interveningWrite };
     }
 
-    const openDoc = ((vscode.workspace && vscode.workspace.textDocuments) || []).find(
-      (d) => d && d.uri && d.uri.fsPath === safePath
-    );
     let existed = false;
     let beforeContent = '';
-    if (openDoc && typeof openDoc.getText === 'function') {
-      existed = true;
-      beforeContent = String(openDoc.getText());
-    } else {
-      try {
-        const diskContent = readFileTextNoFollow(safePath);
-        if (diskContent !== null) {
-          existed = true;
-          beforeContent = diskContent;
-        }
-      } catch (_) {
-        existed = false;
-        beforeContent = '';
+    try {
+      const initialContent = this._readCurrentFileContent(safePath);
+      if (initialContent !== null && initialContent !== undefined) {
+        existed = true;
+        beforeContent = initialContent;
       }
+    } catch (_) {
+      existed = false;
+      beforeContent = '';
     }
     const relPath = path.relative(canonicalRoot, safePath).replace(/\\/g, '/');
     map.set(safePath, {
@@ -1806,10 +1895,12 @@ class AcpSessionManager extends EventEmitter {
       fromClient: Boolean(fromClient),
       inFlightCount: fromClient ? 1 : 0,
       writeCommitted: false,
+      baseRev: this._nextWriteRev - 1,
+      interveningForeignWrite: false,
       writeRev: undefined,
       afterContent: undefined,
     });
-    return { turnId, safePath };
+    return { turnId, safePath, interveningWrite: false };
   }
 
   _recordPostTurnWrite(localId, absPath, writtenContent, writeToken = null) {
@@ -1837,13 +1928,43 @@ class AcpSessionManager extends EventEmitter {
       undone: false,
     });
     if (hist.length > 256) {
-      hist.splice(0, hist.length - 256);
+      const evicted = hist.splice(0, hist.length - 256);
+      let evState = this._pathEvictedActiveRev.get(safePath);
+      for (const oldRec of evicted) {
+        if (oldRec.undone) continue;
+        if (!evState) {
+          evState = { byOwner: new Map(), permanentMaxRev: 0 };
+          this._pathEvictedActiveRev.set(safePath, evState);
+        }
+        const oldOwnerSession = oldRec.localId ? this._sessions.get(oldRec.localId) : null;
+        const oldTurnMap =
+          oldOwnerSession && oldRec.turnId ? oldOwnerSession.turnSnapshots.get(oldRec.turnId) : null;
+        const oldSnap = oldTurnMap ? oldTurnMap.get(safePath) : null;
+        if (oldSnap && !oldSnap.undone) {
+          const ownerKey = String(oldRec.localId || '') + '\0' + String(oldRec.turnId || '');
+          const prevRev = evState.byOwner.get(ownerKey) || 0;
+          if (oldRec.rev > prevRev) {
+            evState.byOwner.set(ownerKey, oldRec.rev);
+          }
+        } else if (oldRec.rev > evState.permanentMaxRev) {
+          evState.permanentMaxRev = oldRec.rev;
+        }
+      }
     }
     if (session && turnId) {
       const map = session.turnSnapshots.get(turnId);
       const entry = map ? map.get(safePath) : null;
       if (entry) {
         entry.inFlightCount = Math.max(0, (entry.inFlightCount || 0) - 1);
+        if (writeToken && writeToken.interveningWrite) {
+          entry.interveningForeignWrite = true;
+        }
+        if (
+          entry.baseRev !== undefined &&
+          this._hasActiveForeignWriteSince(safePath, entry.baseRev, session.localId, turnId)
+        ) {
+          entry.interveningForeignWrite = true;
+        }
         entry.afterContent = String(writtenContent ?? '');
         entry.writeRev = rev;
         entry.writeCommitted = true;
@@ -2040,6 +2161,10 @@ class AcpSessionManager extends EventEmitter {
     }
 
     const runUnderLocks = async () => {
+      if (session.isPrompting) {
+        throw new Error('エージェント応答中は元に戻せません');
+      }
+      const liveMap = session.turnSnapshots.get(tid);
       const validated = [];
       for (const { entry, safePath } of rawEntries) {
         const safeRel = redactSensitiveText(entry.relPath || '');
@@ -2049,6 +2174,19 @@ class AcpSessionManager extends EventEmitter {
         const lockedPath = resolveSafeWorkspacePath(root, entry.absPath);
         if (lockedPath !== safePath || isSymbolicLinkPath(lockedPath)) {
           throw new Error('シンボリックリンクへの Undo は安全のため拒否しました: ' + safeRel);
+        }
+        const liveEntry = liveMap ? liveMap.get(lockedPath) : null;
+        if (liveEntry !== entry) {
+          if (!entry.writeCommitted) {
+            continue;
+          }
+          throw new Error('スナップショットが古いため元に戻せませんでした: ' + safeRel);
+        }
+        if (entry.undone === true) {
+          continue;
+        }
+        if (entry.fromClient && (!entry.writeCommitted || (entry.inFlightCount || 0) > 0)) {
+          throw new Error('ファイル書き込みが進行中または未完了のため元に戻せませんでした: ' + safeRel);
         }
         let stat = null;
         try {
@@ -2062,12 +2200,15 @@ class AcpSessionManager extends EventEmitter {
         if (stat && stat.isSymbolicLink()) {
           throw new Error('シンボリックリンクへの Undo は安全のため拒否しました: ' + safeRel);
         }
-        if (entry.writeRev !== undefined) {
-          const hist = this._pathWriteHistory.get(lockedPath) || [];
-          const hasNewerWrite = hist.some((rec) => !rec.undone && rec.rev > entry.writeRev);
-          if (hasNewerWrite) {
-            throw new Error('ターン終了後に別セッションでファイルが編集されているため元に戻せませんでした: ' + safeRel);
-          }
+        if (entry.interveningForeignWrite === true) {
+          throw new Error('ターン中に別セッションまたは外部からファイルが編集されているため元に戻せませんでした: ' + safeRel);
+        }
+        const checkSinceRev = entry.baseRev !== undefined ? entry.baseRev : entry.writeRev;
+        if (
+          checkSinceRev !== undefined &&
+          this._hasActiveForeignWriteSince(lockedPath, checkSinceRev, session.localId, tid)
+        ) {
+          throw new Error('ターン開始以降に別セッションでファイルが編集されているため元に戻せませんでした: ' + safeRel);
         }
         if (entry.afterContent !== undefined) {
           const currentContent = this._readCurrentFileContent(lockedPath);
@@ -2076,6 +2217,9 @@ class AcpSessionManager extends EventEmitter {
           }
         }
         validated.push({ entry, safePath: lockedPath, stat });
+      }
+      if (validated.length === 0) {
+        return;
       }
       for (const { entry, safePath } of validated) {
         const safeRel = redactSensitiveText(entry.relPath || '');
@@ -2143,6 +2287,10 @@ class AcpSessionManager extends EventEmitter {
               rec.undone = true;
             }
           }
+        }
+        const evState = this._pathEvictedActiveRev.get(iterPath);
+        if (evState) {
+          evState.byOwner.delete(String(session.localId || '') + '\0' + tid);
         }
       }
       this._recomputeSessionWrittenPaths(session);
@@ -3333,6 +3481,7 @@ class AcpSessionManager extends EventEmitter {
     await Promise.all(disposeTasks);
     this._sessions.clear();
     this._pathWriteHistory.clear();
+    this._pathEvictedActiveRev.clear();
     this._pendingPermissions.clear();
     try {
       await this.sessionStore.flush();
