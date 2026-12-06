@@ -2,7 +2,7 @@
   "name": "kucode-tools",
   "displayName": "KuCode Diagnostics & Tools",
   "description": "Built-in Android XR ACP AI agent chat, diagnostics, clipboard bridge, optical presets, log viewer, and storage menu for KuCode",
-  "version": "0.10.6",
+  "version": "0.10.7",
   "publisher": "koduki",
   "engines": {
     "vscode": "^1.80.0"
@@ -281,6 +281,15 @@
           "restricted": true,
           "default": {},
           "description": "カスタム ACP エージェント定義マップ（キー: ID, 値: { label, command, args, env, installCommand, loginCommand }）"
+        },
+        "kucode.acp.promptIdleTimeoutMs": {
+          "type": "number",
+          "scope": "application",
+          "restricted": true,
+          "default": 300000,
+          "minimum": 10000,
+          "maximum": 1800000,
+          "description": "Activity-based idle timeout (ms) for ACP session/prompt turns (resets on updates, tool/terminal output, and pauses during permission prompts), capped by a 30-minute hard cap (1800000ms). / ACP session/prompt のアクティビティ基準アイドルタイムアウト (ミリ秒)"
         }
       }
     }

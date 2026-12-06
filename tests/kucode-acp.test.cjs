@@ -8,12 +8,32 @@ const path = require('node:path');
 const vm = require('node:vm');
 const Module = require('node:module');
 
+const TELEMETRY_ENV_KEYS = ['KUCODE_ADMIN_PORT', 'KUCODE_ADMIN_TOKEN', 'TRACEPARENT'];
+function clearInheritedTelemetryEnv() {
+  for (const key of TELEMETRY_ENV_KEYS) {
+    delete process.env[key];
+  }
+}
+clearInheritedTelemetryEnv();
+
+test.beforeEach(() => {
+  clearInheritedTelemetryEnv();
+});
+
+test.afterEach(() => {
+  clearInheritedTelemetryEnv();
+});
+
 const extDir = path.resolve(__dirname, '../android/app/src/main/assets/kucode-tools');
 const acpClientPath = path.join(extDir, 'acp-client.js');
 const acpWebviewPath = path.join(extDir, 'acp-webview.js');
 
 const {
   PROTOCOL_VERSION,
+  DEFAULT_INIT_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
+  DEFAULT_PROMPT_MAX_TIMEOUT_MS,
   DEFAULT_AGENT_PRESETS,
   resolveSafeWorkspacePath,
   sliceLines,
@@ -2157,6 +2177,485 @@ test('AcpChatViewProvider fails closed with tool_metadata_evicted when an evicte
 
   await listener({ type: 'permissionDecision', permId: req.permId, optionId: 'reject-1' });
   assert.deepEqual(await permPromise, { outcome: { outcome: 'selected', optionId: 'reject-1' } });
+});
+
+function createTimeoutTestAgentScript(tempDir) {
+  const scriptPath = path.join(tempDir, 'timeout-acp-agent.cjs');
+  const script = `'use strict';
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+let nextReqId = 1;
+const pendingClientCalls = new Map();
+const cancelLogPath = process.env.MOCK_CANCEL_LOG || '';
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+function callClient(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = 't-agent-' + (nextReqId++);
+    pendingClientCalls.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+function recordCancel() {
+  if (cancelLogPath) {
+    try { fs.appendFileSync(cancelLogPath, 'cancel\\n', 'utf8'); } catch (_) {}
+  }
+}
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+
+  if (msg.id !== undefined && msg.method === undefined) {
+    const p = pendingClientCalls.get(msg.id);
+    if (p) {
+      pendingClientCalls.delete(msg.id);
+      if (msg.error) p.reject(Object.assign(new Error(msg.error.message), { code: msg.error.code }));
+      else p.resolve(msg.result);
+    }
+    return;
+  }
+
+  if (msg.method === 'initialize') {
+    if (process.env.MOCK_HANG_INIT === '1') {
+      setInterval(() => {
+        process.stderr.write('init still running\\n');
+      }, 30).unref();
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Timeout Mock ACP', version: '1.0.0' },
+        agentCapabilities: { loadSession: false },
+      },
+    });
+    return;
+  }
+
+  if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'sess-timeout-1' },
+    });
+    return;
+  }
+
+  if (msg.method === 'session/cancel') {
+    recordCancel();
+    return;
+  }
+
+  if (msg.method === 'session/prompt') {
+    const text = ((msg.params && msg.params.prompt) || []).map((b) => b.text || '').join('\\n');
+
+    if (text === 'SILENT') {
+      return;
+    }
+
+    if (text === 'MISMATCHED_SESSION') {
+      const iv = setInterval(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-other-999',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'wrong-session' } },
+          },
+        });
+      }, 35);
+      iv.unref();
+      return;
+    }
+
+    if (text === 'ACTIVE_MULTI_SOURCE') {
+      // Phase 1: session/update heartbeats beyond 1x idleTimeout
+      for (let i = 1; i <= 4; i++) {
+        await new Promise((r) => setTimeout(r, 95));
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-timeout-1',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step-' + i + ' ' } },
+          },
+        });
+      }
+      // Phase 2: stderr heartbeats
+      await new Promise((r) => setTimeout(r, 110));
+      process.stderr.write('working on compilation...\\n');
+      await new Promise((r) => setTimeout(r, 110));
+      process.stderr.write('running terminal...\\n');
+      // Phase 3: fs/read_text_file + terminal stdout/exit spanning > idleTimeout
+      await callClient('fs/read_text_file', { sessionId: 'sess-timeout-1', path: 'note.txt' });
+      const created = await callClient('terminal/create', {
+        sessionId: 'sess-timeout-1',
+        command: process.execPath,
+        args: ['-e', 'setTimeout(() => { console.log("tick-1"); }, 50); setTimeout(() => { console.log("tick-2"); process.exit(0); }, 150);'],
+      });
+      await callClient('terminal/wait_for_exit', {
+        sessionId: 'sess-timeout-1',
+        terminalId: created.terminalId,
+      });
+      await callClient('terminal/release', {
+        sessionId: 'sess-timeout-1',
+        terminalId: created.terminalId,
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (text === 'STREAM_FOREVER') {
+      const iv = setInterval(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-timeout-1',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '.' } },
+          },
+        });
+      }, 35);
+      iv.unref();
+      return;
+    }
+
+    if (text === 'PERM_WAIT_THEN_COMPLETE') {
+      const perm = await callClient('session/request_permission', {
+        sessionId: 'sess-timeout-1',
+        toolCall: { toolCallId: 'tc-perm-1', kind: 'execute', title: 'Run slow check', rawInput: { command: 'echo ok' } },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { stopReason: perm && perm.outcome && perm.outcome.outcome === 'selected' ? 'end_turn' : 'cancelled' },
+      });
+      return;
+    }
+
+    if (text === 'PERM_WAIT_THEN_HANG') {
+      await callClient('session/request_permission', {
+        sessionId: 'sess-timeout-1',
+        toolCall: { toolCallId: 'tc-perm-hang', kind: 'execute', title: 'Approve then stall', rawInput: { command: 'echo hang' } },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      // Intentionally hang after permission response so re-armed idleTimer fires
+      return;
+    }
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, script, 'utf8');
+  return scriptPath;
+}
+
+test('AcpSessionClient resets session/prompt idle timeout on activity, rejects silent or mismatched turns with session/cancel, and enforces fixed init timer + hard cap', async (t) => {
+  assert.equal(DEFAULT_INIT_TIMEOUT_MS, 45_000);
+  assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 300_000);
+  assert.equal(DEFAULT_PROMPT_IDLE_TIMEOUT_MS, 300_000);
+  assert.equal(DEFAULT_PROMPT_MAX_TIMEOUT_MS, 1_800_000);
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-timeout-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'note.txt'), 'hello\n', 'utf8');
+  const cancelLog = path.join(base, 'cancels.log');
+  const agentScript = createTimeoutTestAgentScript(base);
+
+  // 1. Non-prompt initialize retains fixed wall-clock timer even if agent emits stderr
+  const initHangClient = new AcpSessionClient({
+    command: process.execPath,
+    args: [agentScript],
+    env: { MOCK_HANG_INIT: '1' },
+    workspaceRoot: workspace,
+    initTimeoutMs: 110,
+    promptIdleTimeoutMs: 2000,
+    promptMaxTimeoutMs: 5000,
+  });
+  t.after(async () => { await initHangClient.dispose(); });
+  await assert.rejects(() => initHangClient.connect(), /ACP request timed out \(initialize, 110ms\)/);
+
+  // 2. Active multi-source turn (session/update + stderr + fs + terminal stdout/exit) survives well past 300ms idleTimeout
+  const activeClient = new AcpSessionClient({
+    command: process.execPath,
+    args: [agentScript],
+    env: { MOCK_CANCEL_LOG: cancelLog },
+    workspaceRoot: workspace,
+    promptIdleTimeoutMs: 300,
+    promptMaxTimeoutMs: 5000,
+  });
+  t.after(async () => { await activeClient.dispose(); });
+  await activeClient.connect();
+
+  const activeStart = Date.now();
+  const activeRes = await activeClient.prompt('ACTIVE_MULTI_SOURCE');
+  assert.equal(activeRes.stopReason, 'end_turn');
+  assert.ok(Date.now() - activeStart >= 600, 'Expected active turn to outlive single 300ms idle window');
+  assert.equal(fs.existsSync(cancelLog), false, 'Active turn must not emit session/cancel');
+
+  // 3. Mismatched sessionId notifications must NOT reset idleTimer
+  const client = new AcpSessionClient({
+    command: process.execPath,
+    args: [agentScript],
+    env: { MOCK_CANCEL_LOG: cancelLog },
+    workspaceRoot: workspace,
+    promptIdleTimeoutMs: 110,
+    promptMaxTimeoutMs: 2500,
+  });
+  t.after(async () => { await client.dispose(); });
+  await client.connect();
+
+  await assert.rejects(
+    () => client.prompt('MISMATCHED_SESSION'),
+    /ACP request timed out \(session\/prompt, idle 110ms\)/
+  );
+  await waitFor(() => fs.existsSync(cancelLog), { label: 'session/cancel log after idle timeout' });
+
+  // 4. Silent turn times out at idle and emits session/cancel
+  fs.unlinkSync(cancelLog);
+  await assert.rejects(
+    () => client.prompt('SILENT'),
+    /ACP request timed out \(session\/prompt, idle 110ms\)/
+  );
+  await waitFor(() => fs.existsSync(cancelLog), { label: 'session/cancel log after silent timeout' });
+
+  // 5. Hard cap stops continuously streaming turn even when idle timer keeps resetting
+  const capClient = new AcpSessionClient({
+    command: process.execPath,
+    args: [agentScript],
+    env: { MOCK_CANCEL_LOG: cancelLog },
+    workspaceRoot: workspace,
+    promptIdleTimeoutMs: 150,
+    promptMaxTimeoutMs: 240,
+  });
+  t.after(async () => { await capClient.dispose(); });
+  await capClient.connect();
+  fs.unlinkSync(cancelLog);
+  await assert.rejects(
+    () => capClient.prompt('STREAM_FOREVER'),
+    /ACP request timed out \(session\/prompt, max 240ms\)/
+  );
+  await waitFor(() => fs.existsSync(cancelLog), { label: 'session/cancel log after hard cap' });
+});
+
+test('AcpSessionClient pauses prompt idle timer during session/request_permission, re-arms after response, and cleans up timers on disconnect', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-permpause-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const agentScript = createTimeoutTestAgentScript(base);
+
+  let permDelayMs = 260;
+  const client = new AcpSessionClient({
+    command: process.execPath,
+    args: [agentScript],
+    workspaceRoot: workspace,
+    promptIdleTimeoutMs: 110,
+    promptMaxTimeoutMs: 2000,
+    onPermissionRequest: async () => {
+      await new Promise((r) => setTimeout(r, permDelayMs));
+      return { outcome: { outcome: 'selected', optionId: 'allow-once' } };
+    },
+  });
+  t.after(async () => { await client.dispose(); });
+  await client.connect();
+
+  // 1. Permission wait (260ms > 110ms idle) must NOT abort turn
+  const res = await client.prompt('PERM_WAIT_THEN_COMPLETE');
+  assert.equal(res.stopReason, 'end_turn');
+  assert.equal(client._activePermissionWaits.size, 0);
+
+  // 2. After permission response is sent, idleTimer re-arms and fires if agent subsequently hangs
+  permDelayMs = 200;
+  const startHang = Date.now();
+  await assert.rejects(
+    () => client.prompt('PERM_WAIT_THEN_HANG'),
+    /ACP request timed out \(session\/prompt, idle 110ms\)/
+  );
+  const elapsedHang = Date.now() - startHang;
+  assert.ok(elapsedHang >= 280, `Expected permission wait (200ms) + fresh idle (110ms), got ${elapsedHang}ms`);
+  assert.equal(client._activePermissionWaits.size, 0);
+
+  // 3. Hard cap still bounds an unanswered permission wait
+  const cappedClient = new AcpSessionClient({
+    command: process.execPath,
+    args: [agentScript],
+    workspaceRoot: workspace,
+    promptIdleTimeoutMs: 100,
+    promptMaxTimeoutMs: 220,
+    onPermissionRequest: () => new Promise(() => {}), // never resolves
+  });
+  t.after(async () => { await cappedClient.dispose(); });
+  await cappedClient.connect();
+  await assert.rejects(
+    () => cappedClient.prompt('PERM_WAIT_THEN_HANG'),
+    /ACP request timed out \(session\/prompt, max 220ms\)/
+  );
+  await cappedClient.disconnect();
+  assert.equal(cappedClient._activePermissionWaits.size, 0);
+
+  // 4. disconnect() clears all pending idle/max timers immediately without waiting 1500ms
+  const cleanupClient = new AcpSessionClient({
+    command: process.execPath,
+    args: [agentScript],
+    workspaceRoot: workspace,
+    promptIdleTimeoutMs: 60_000,
+    promptMaxTimeoutMs: 120_000,
+  });
+  t.after(async () => { await cleanupClient.dispose(); });
+  await cleanupClient.connect();
+  const inflightPrompt = cleanupClient.prompt('SILENT');
+  const inflightExpectation = assert.rejects(() => inflightPrompt, /ACP session disconnected/);
+  assert.equal(cleanupClient.pendingRequests.size, 1);
+  const [pendingEntry] = Array.from(cleanupClient.pendingRequests.values());
+  assert.ok(pendingEntry.idleTimer);
+  assert.ok(pendingEntry.maxTimer);
+
+  const discStart = Date.now();
+  await cleanupClient.disconnect();
+  const discElapsed = Date.now() - discStart;
+  await inflightExpectation;
+  assert.equal(pendingEntry.idleTimer, null);
+  assert.equal(pendingEntry.maxTimer, null);
+  assert.equal(cleanupClient.pendingRequests.size, 0);
+  assert.equal(cleanupClient._activePermissionWaits.size, 0);
+  assert.ok(discElapsed < 1000, `Expected fast disconnect (<1000ms), took ${discElapsed}ms`);
+});
+
+test('AcpChatViewProvider enforces application-scoped promptIdleTimeoutMs, clamps bounds, and clears pending permissions on prompt timeout', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-acp-wv-timeout-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const agentScript = createTimeoutTestAgentScript(base);
+
+  let inspectIdleResult = { defaultValue: 300000, globalValue: undefined, workspaceValue: 15000 };
+  let getIdleResult = 15000;
+
+  const posted = [];
+  let listener = null;
+  const mockVscode = {
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.promptIdleTimeoutMs') return inspectIdleResult;
+            if (key === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  antigravity: {
+                    label: 'Timeout Mock',
+                    command: process.execPath,
+                    args: [agentScript],
+                    env: {},
+                  },
+                },
+              };
+            }
+            return { defaultValue: undefined };
+          },
+          get(key) {
+            if (key === 'acp.promptIdleTimeoutMs') return getIdleResult;
+            return undefined;
+          },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const {
+    AcpChatViewProvider,
+    getApplicationSetting,
+    normalizePromptIdleTimeoutMs,
+    getConfiguredPromptIdleTimeoutMs,
+  } = loadAcpWebviewWithMock(mockVscode);
+
+  // 1. Workspace override must be ignored in favor of defaultValue / globalValue / globalRemoteValue
+  const cfg = mockVscode.workspace.getConfiguration();
+  assert.equal(getApplicationSetting(cfg, 'acp.promptIdleTimeoutMs', 300000), 300000);
+  assert.equal(getConfiguredPromptIdleTimeoutMs(cfg), 300000);
+
+  inspectIdleResult = { defaultValue: 300000, globalRemoteValue: 45000, workspaceValue: 12000 };
+  assert.equal(getConfiguredPromptIdleTimeoutMs(cfg), 45000);
+
+  inspectIdleResult = { defaultValue: 300000, globalValue: 500, globalRemoteValue: 45000, workspaceValue: 12000 };
+  assert.equal(getConfiguredPromptIdleTimeoutMs(cfg), 10000);
+
+  inspectIdleResult = { defaultValue: 300000, globalValue: 9_999_999 };
+  assert.equal(getConfiguredPromptIdleTimeoutMs(cfg), 1_800_000);
+
+  for (const invalidVal of [NaN, Infinity, -100, 0, 'invalid', '', null, true, {}]) {
+    assert.equal(normalizePromptIdleTimeoutMs(invalidVal, 300000), 300000);
+  }
+  assert.equal(normalizePromptIdleTimeoutMs(25000.6, 300000), 25001);
+
+  // 2. Verify provider passes application-scoped setting (ignoring workspaceValue=15000) when no override given
+  inspectIdleResult = { defaultValue: 300000, globalValue: 42000, workspaceValue: 15000 };
+  const appProvider = new AcpChatViewProvider({ storageFilePath: path.join(base, 's1.json') });
+  t.after(async () => { await appProvider.dispose(); });
+  const appClient = await appProvider._ensureConnected(true);
+  assert.equal(appClient.promptIdleTimeoutMs, 42000);
+  assert.equal(appClient.promptMaxTimeoutMs, 1_800_000);
+  await appProvider._disconnectClient();
+
+  // 3. When prompt times out via hard cap while a WebView permission banner is pending, clearPermissions must be posted
+  const timeoutProvider = new AcpChatViewProvider({
+    storageFilePath: path.join(base, 's2.json'),
+    promptIdleTimeoutMs: 100,
+    promptMaxTimeoutMs: 220,
+  });
+  t.after(async () => { await timeoutProvider.dispose(); });
+  timeoutProvider.resolveWebviewView({
+    webview: {
+      cspSource: 'vscode-webview://test',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { listener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  await listener({ type: 'sendPrompt', text: 'PERM_WAIT_THEN_HANG' });
+  const permIdx = posted.findIndex((m) => m.type === 'permissionRequest');
+  const clearIdx = posted.findIndex((m, idx) => idx > permIdx && m.type === 'clearPermissions');
+  const errIdx = posted.findIndex((m) => m.type === 'turnError' && /max 220ms/.test(m.message));
+  assert.ok(permIdx >= 0, 'Expected permissionRequest before timeout');
+  assert.ok(clearIdx > permIdx, 'Expected clearPermissions after prompt timeout');
+  assert.ok(errIdx > permIdx, 'Expected turnError on prompt timeout');
+  assert.equal(timeoutProvider.pendingPermissions.size, 0);
+  assert.equal(timeoutProvider.isPrompting, false);
+});
+
+test('AC-5 test harness deletes inherited KUCODE_ADMIN_PORT, KUCODE_ADMIN_TOKEN, and TRACEPARENT', () => {
+  assert.equal(process.env.KUCODE_ADMIN_PORT, undefined);
+  assert.equal(process.env.KUCODE_ADMIN_TOKEN, undefined);
+  assert.equal(process.env.TRACEPARENT, undefined);
 });
 
 

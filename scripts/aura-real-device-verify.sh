@@ -24,6 +24,8 @@ SKIP_GRADLE=false
 EXPLICIT_AAPT2="${KUCODE_AAPT2:-}"
 SENTINEL_MANIFEST="${KUCODE_SENTINEL_MANIFEST:-$HOME/.kucode-accept-sentinel-manifest.json}"
 FILES_INSTALL_HANDOFF="${KUCODE_FILES_INSTALL_HANDOFF:-$HOME/.kucode-files-install-handoff.json}"
+BUILD_GRADLE_FAILED=false
+PRIOR_GRADLE_FAILED=false
 
 usage() {
   cat <<'EOF'
@@ -140,6 +142,27 @@ OUT_DIR="$(node -e 'const path=require("node:path"); console.log(path.resolve(pr
 mkdir -p "$OUT_DIR/logs" "$OUT_DIR/junit-highlights"
 
 RESULTS_JSONL="$OUT_DIR/results.jsonl"
+if [[ -f "$RESULTS_JSONL" ]]; then
+  if ! node -e '
+    const fs = require("node:fs");
+    let failPending = false;
+    for (const line of fs.readFileSync(process.argv[1], "utf8").split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const rec = JSON.parse(t);
+        if (rec && rec.id === "gradle-build-and-tests") {
+          const st = String(rec.status || "").trim().toUpperCase();
+          if (st === "FAIL") failPending = true;
+          else if (st === "PASS") failPending = false;
+        }
+      } catch {}
+    }
+    process.exit(failPending ? 1 : 0);
+  ' "$RESULTS_JSONL" 2>/dev/null; then
+    PRIOR_GRADLE_FAILED=true
+  fi
+fi
 : > "$RESULTS_JSONL"
 
 OVERALL_FAILED=0
@@ -421,7 +444,7 @@ if phase_enabled "build"; then
 
   # 3b. Node clean-room oracles
   t0="$SECONDS"
-  if (cd "$ROOT" && node scripts/guards/run-oracle-tests.mjs --require-non-empty) >"$OUT_DIR/logs/oracles-node.log" 2>&1; then
+  if (cd "$ROOT" && env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node scripts/guards/run-oracle-tests.mjs --require-non-empty) >"$OUT_DIR/logs/oracles-node.log" 2>&1; then
     record_check "oracles-node" "build" "27" "PASS" "$((SECONDS - t0))" "$(tail -n 1 "$OUT_DIR/logs/oracles-node.log")"
   else
     record_check "oracles-node" "build" "27" "FAIL" "$((SECONDS - t0))" "Oracle failures detected (see logs/oracles-node.log)"
@@ -454,7 +477,7 @@ if phase_enabled "build"; then
 
   # 3e. Node tests (strictly serial — never concurrent with Gradle!)
   t0="$SECONDS"
-  if (cd "$ROOT" && node --test tests/*.test.cjs) >"$OUT_DIR/logs/node-tests.log" 2>&1; then
+  if (cd "$ROOT" && env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node --test tests/*.test.cjs) >"$OUT_DIR/logs/node-tests.log" 2>&1; then
     record_check "node-tests" "build" "23,27" "PASS" "$((SECONDS - t0))" "tests/*.test.cjs passed"
   else
     record_check "node-tests" "build" "23,27" "FAIL" "$((SECONDS - t0))" "Node tests failed (see logs/node-tests.log)"
@@ -465,6 +488,7 @@ if phase_enabled "build"; then
     record_check "gradle-build-and-tests" "build" "17,18,23,25,27" "NOT RUN" 0 "Skipped via --skip-gradle"
     record_check "apk-verify" "build" "17,18,27" "NOT RUN" 0 "Skipped via --skip-gradle"
   else
+    rm -f "$OUT_DIR/apk.sha256"
     t0="$SECONDS"
     AAPT2_BIN=""
     if [[ -n "$EXPLICIT_AAPT2" ]] && is_aarch64_elf "$EXPLICIT_AAPT2"; then
@@ -498,14 +522,19 @@ if phase_enabled "build"; then
     done
 
     if [[ "$gradle_rc" -eq 0 && -f "$BUILT_APK" ]]; then
+      BUILD_GRADLE_FAILED=false
+      PRIOR_GRADLE_FAILED=false
       record_check "gradle-build-and-tests" "build" "17,18,23,25,27" "PASS" "$((SECONDS - t0))" "Debug/Medium/Release tests + assembleDebug passed (aapt2=${AAPT2_BIN:-default})"
     else
+      BUILD_GRADLE_FAILED=true
       record_check "gradle-build-and-tests" "build" "17,18,23,25,27" "FAIL" "$((SECONDS - t0))" "Gradle exited $gradle_rc (see logs/gradle.log)"
     fi
 
     # 3g. APK checksum + 16KB zipalign + apksigner verification
     t0="$SECONDS"
-    if [[ -f "$BUILT_APK" ]]; then
+    if [[ "$gradle_rc" -ne 0 ]]; then
+      record_check "apk-verify" "build" "17,18,27" "NOT RUN" 0 "Gradle failed before assembleDebug (exit=$gradle_rc); refusing to verify potentially stale APK"
+    elif [[ -f "$BUILT_APK" ]]; then
       sha256sum "$BUILT_APK" > "$OUT_DIR/apk.sha256"
       verify_notes=("sha256=$(awk '{print substr($1,1,16)}' "$OUT_DIR/apk.sha256")...")
       apk_failed=false
@@ -606,13 +635,78 @@ if phase_enabled "bridge"; then
     return 1
   }
 
+  results_gradle_failed() {
+    [[ -f "$RESULTS_JSONL" ]] || return 1
+    ! node -e '
+      const fs = require("node:fs");
+      let failPending = false;
+      for (const line of fs.readFileSync(process.argv[1], "utf8").split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          const rec = JSON.parse(t);
+          if (rec && rec.id === "gradle-build-and-tests") {
+            const st = String(rec.status || "").trim().toUpperCase();
+            if (st === "FAIL") failPending = true;
+            else if (st === "PASS") failPending = false;
+          }
+        } catch {}
+      }
+      process.exit(failPending ? 1 : 0);
+    ' "$RESULTS_JSONL" 2>/dev/null
+  }
+
+  apk_sha_mismatch_detail() {
+    [[ -f "$OUT_DIR/apk.sha256" ]] || return 1
+    node -e '
+      const fs = require("node:fs");
+      const crypto = require("node:crypto");
+      const [shaFile, apkFile] = process.argv.slice(1);
+      try {
+        const expected = fs.readFileSync(shaFile, "utf8").trim().split(/\s+/)[0] || "";
+        const actual = crypto.createHash("sha256").update(fs.readFileSync(apkFile)).digest("hex");
+        if (!expected || expected.toLowerCase() !== actual.toLowerCase()) {
+          console.log(`expected=${expected.slice(0, 12) || "empty"} actual=${actual.slice(0, 12)}`);
+          process.exit(0);
+        }
+        process.exit(1);
+      } catch {
+        console.log("unreadable");
+        process.exit(0);
+      }
+    ' "$OUT_DIR/apk.sha256" "$BUILT_APK"
+  }
+
+  newer_android_source() {
+    local newer=""
+    if [[ -d "$ROOT/android/app/src/main" ]]; then
+      newer="$(find "$ROOT/android/app/src/main" \
+        -path "$ROOT/android/app/src/main/assets/runtime" -prune -o \
+        -type f -newer "$BUILT_APK" -print 2>/dev/null | head -n 1)"
+    fi
+    if [[ -z "$newer" && -f "$ROOT/android/app/build.gradle.kts" ]]; then
+      newer="$(find "$ROOT/android/app/build.gradle.kts" -type f -newer "$BUILT_APK" -print 2>/dev/null | head -n 1)"
+    fi
+    if [[ -n "$newer" ]]; then
+      printf '%s\n' "${newer#"$ROOT"/}"
+      return 0
+    fi
+    return 1
+  }
+
   t0="$SECONDS"
   if [[ "$INTERACTIVE_INSTALL" != true ]]; then
     record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Re-run with --interactive-install when ready to install Dev APK and launch"
   elif ! command -v kucode >/dev/null 2>&1; then
     record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "kucode CLI not found"
+  elif [[ "$BUILD_GRADLE_FAILED" == true || "$PRIOR_GRADLE_FAILED" == true ]] || results_gradle_failed; then
+    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Gradle build/tests failed (gradle-build-and-tests=FAIL); refusing to install potentially stale APK"
   elif [[ ! -f "$BUILT_APK" ]]; then
     record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Built Debug APK missing ($BUILT_APK); run --phase build first"
+  elif sha_mismatch="$(apk_sha_mismatch_detail)"; then
+    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "APK SHA-256 mismatch against $OUT_DIR/apk.sha256 ($sha_mismatch); refusing stale APK install"
+  elif [[ -z "${KUCODE_VERIFY_APK:-}" ]] && { ! phase_enabled "build" || [[ "$SKIP_GRADLE" == true ]]; } && stale_src="$(newer_android_source)"; then
+    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Built APK ($BUILT_APK) is older than modified Android sources; re-run --phase build first ($stale_src)"
   else
     # Re-check capabilities right before interactive install
     if [[ "$CAN_INSTALL" != "true" && "$INSTALL_MODE" != "files_app" ]] && kucode android capabilities >"$OUT_DIR/android-capabilities-bridge.json" 2>/dev/null; then

@@ -16,7 +16,7 @@
         "android/app/src/test/java/dev/koduki/kucode/oracle/AuraSelfhostDiagnosticsOracleTest.kt",
         "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupOracleTest.kt"
       ],
-      "passed": false
+      "passed": true
     },
     {
       "id": "AC-2",
@@ -29,7 +29,7 @@
         "android/app/src/test/java/dev/koduki/kucode/oracle/SelfHostProotAndShellCleanupMediumOracleTest.kt",
         "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
       ],
-      "passed": false
+      "passed": true
     },
     {
       "id": "AC-3",
@@ -39,7 +39,7 @@
       "oracleFiles": [
         "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
       ],
-      "passed": false
+      "passed": true
     },
     {
       "id": "AC-4",
@@ -49,7 +49,7 @@
       "oracleFiles": [
         "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
       ],
-      "passed": false
+      "passed": true
     },
     {
       "id": "AC-5",
@@ -59,7 +59,7 @@
       "oracleFiles": [
         "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
       ],
-      "passed": false
+      "passed": true
     },
     {
       "id": "AC-6",
@@ -69,7 +69,7 @@
       "oracleFiles": [
         "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs"
       ],
-      "passed": false
+      "passed": true
     },
     {
       "id": "AC-7",
@@ -80,7 +80,7 @@
         "tests/oracle/aura-selfhost-diagnostics-20261206.oracle.test.cjs",
         "tests/oracle/self-host-proot-and-shell-cleanup.oracle.test.cjs"
       ],
-      "passed": false
+      "passed": true
     },
     {
       "id": "AC-8",

@@ -6,6 +6,8 @@ const path = require('node:path');
 const vscode = require('vscode');
 const {
   DEFAULT_AGENT_PRESETS,
+  DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
+  DEFAULT_PROMPT_MAX_TIMEOUT_MS,
   SAFE_AUTO_KINDS,
   FORBIDDEN_AUTO_KINDS,
   resolveExecutableOnPath,
@@ -21,6 +23,8 @@ const {
 } = require('./acp-client');
 
 const VALID_PERMISSION_MODES = new Set(['ask', 'auto', 'allowAll']);
+const MIN_PROMPT_IDLE_TIMEOUT_MS = 10_000;
+const MAX_PROMPT_IDLE_TIMEOUT_MS = 1_800_000;
 const MAX_QUEUE = 20;
 const MAX_SNAPSHOT_TURNS = 50;
 const MAX_TOOL_CALL_CACHE = 256;
@@ -135,9 +139,32 @@ function getApplicationSetting(cfg, key, fallback) {
       if (inspected.defaultValue !== undefined) return inspected.defaultValue;
       return fallback;
     }
+    return fallback;
   }
   const value = cfg && typeof cfg.get === 'function' ? cfg.get(key) : undefined;
   return value !== undefined ? value : fallback;
+}
+
+function normalizePromptIdleTimeoutMs(raw, fallback = DEFAULT_PROMPT_IDLE_TIMEOUT_MS) {
+  let num = NaN;
+  if (typeof raw === 'number') {
+    num = raw;
+  } else if (typeof raw === 'string' && raw.trim().length > 0) {
+    num = Number(raw.trim());
+  }
+  if (!Number.isFinite(num) || num <= 0) {
+    return fallback;
+  }
+  const rounded = Math.round(num);
+  if (rounded <= 0) {
+    return fallback;
+  }
+  return Math.min(MAX_PROMPT_IDLE_TIMEOUT_MS, Math.max(MIN_PROMPT_IDLE_TIMEOUT_MS, rounded));
+}
+
+function getConfiguredPromptIdleTimeoutMs(cfg) {
+  const raw = getApplicationSetting(cfg, 'acp.promptIdleTimeoutMs', DEFAULT_PROMPT_IDLE_TIMEOUT_MS);
+  return normalizePromptIdleTimeoutMs(raw, DEFAULT_PROMPT_IDLE_TIMEOUT_MS);
 }
 
 function getConfiguredAgents() {
@@ -462,7 +489,19 @@ class AcpChatViewProvider {
     this.reportHostEvent = opts.reportHostEvent || (() => {});
     this.reportHostSpan = opts.reportHostSpan || null;
     this.writeHostClipboard = opts.writeHostClipboard || null;
-    this.extensionVersion = (options && options.extensionVersion) || '0.10.6';
+    this.extensionVersion = (options && options.extensionVersion) || '0.10.7';
+    this.promptIdleTimeoutMsOverride =
+      typeof opts.promptIdleTimeoutMs === 'number' &&
+      Number.isFinite(opts.promptIdleTimeoutMs) &&
+      opts.promptIdleTimeoutMs > 0
+        ? opts.promptIdleTimeoutMs
+        : null;
+    this.promptMaxTimeoutMsOverride =
+      typeof opts.promptMaxTimeoutMs === 'number' &&
+      Number.isFinite(opts.promptMaxTimeoutMs) &&
+      opts.promptMaxTimeoutMs > 0
+        ? opts.promptMaxTimeoutMs
+        : null;
     this.extensionContext = opts.extensionContext || null;
     this.snapshotProvider = opts.snapshotProvider || null;
 
@@ -1857,12 +1896,25 @@ class AcpChatViewProvider {
     this.reportHostEvent('INFO', 'ext.acp', `Connecting ACP agent=${spec.id} (${spec.command})`);
 
     const workspaceRoot = getWorkspaceRoot();
+    const cfg = vscode.workspace && typeof vscode.workspace.getConfiguration === 'function'
+      ? vscode.workspace.getConfiguration('kucode')
+      : null;
+    const promptIdleTimeoutMs =
+      this.promptIdleTimeoutMsOverride !== null
+        ? this.promptIdleTimeoutMsOverride
+        : getConfiguredPromptIdleTimeoutMs(cfg);
+    const promptMaxTimeoutMs =
+      this.promptMaxTimeoutMsOverride !== null
+        ? this.promptMaxTimeoutMsOverride
+        : DEFAULT_PROMPT_MAX_TIMEOUT_MS;
     const client = new AcpSessionClient({
       command: spec.command,
       args: spec.args,
       env: spec.env,
       workspaceRoot,
       clientVersion: this.extensionVersion,
+      promptIdleTimeoutMs,
+      promptMaxTimeoutMs,
       onPermissionRequest: (params) => this._handlePermissionFromAgent(params),
       onBeforeWriteTextFile: async (absPath) => this._recordPreTurnSnapshot(absPath),
       readOpenEditorText: async (absPath) => {
@@ -2234,6 +2286,7 @@ class AcpChatViewProvider {
       turnRecord.changedFiles = changedFiles;
       turnRecord.updatedAt = Date.now();
       if (myGen === this.sessionGen) {
+        this._cancelAllPendingPermissions();
         this._persistCurrentSession(client.sessionId);
         this._post({ type: 'turnError', turnId, message });
         if (changedFiles.length > 0) {
@@ -2265,6 +2318,9 @@ class AcpChatViewProvider {
         });
       }
     } finally {
+      if (myGen === this.sessionGen && this.pendingPermissions.size > 0) {
+        this._cancelAllPendingPermissions();
+      }
       if (this.activeTurnId === turnId) {
         this.activeTurnId = null;
         this.activeTurnRecord = null;
@@ -4367,6 +4423,9 @@ class AcpChatViewProvider {
 module.exports = {
   AcpChatViewProvider,
   AcpSessionStore,
+  getApplicationSetting,
+  normalizePromptIdleTimeoutMs,
+  getConfiguredPromptIdleTimeoutMs,
   getConfiguredAgents,
   normalizePermissionOptionKind,
   selectAllowOptionForMode,

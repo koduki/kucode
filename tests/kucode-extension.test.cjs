@@ -8,6 +8,22 @@ const Module = require('node:module');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
+const TELEMETRY_ENV_KEYS = ['KUCODE_ADMIN_PORT', 'KUCODE_ADMIN_TOKEN', 'TRACEPARENT'];
+function clearInheritedTelemetryEnv() {
+  for (const key of TELEMETRY_ENV_KEYS) {
+    delete process.env[key];
+  }
+}
+clearInheritedTelemetryEnv();
+
+test.beforeEach(() => {
+  clearInheritedTelemetryEnv();
+});
+
+test.afterEach(() => {
+  clearInheritedTelemetryEnv();
+});
+
 const extDir = path.resolve(__dirname, '../android/app/src/main/assets/kucode-tools');
 const extensionPath = path.join(extDir, 'extension.js');
 const acpClientPath = path.join(extDir, 'acp-client.js');
@@ -230,7 +246,7 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.10.6');
+  assert.equal(pkg.version, '0.10.7');
   assert.equal(pkg.main, './extension.js');
   assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 20);
 
@@ -258,11 +274,26 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.ok(defaultAgentProp);
   assert.equal(defaultAgentProp.default, 'antigravity');
   assert.equal(defaultAgentProp.enum[0], 'antigravity');
+  assert.equal(defaultAgentProp.scope, 'application');
+  assert.equal(defaultAgentProp.restricted, true);
   const permModeProp = pkg.contributes.configuration.properties['kucode.acp.permissionMode'];
   assert.ok(permModeProp);
   assert.deepEqual(permModeProp.enum, ['ask', 'auto', 'allowAll']);
   assert.match(permModeProp.description, /Bypass/);
-  assert.ok(pkg.contributes.configuration.properties['kucode.acp.agents']);
+  assert.equal(permModeProp.scope, 'application');
+  assert.equal(permModeProp.restricted, true);
+  const agentsProp = pkg.contributes.configuration.properties['kucode.acp.agents'];
+  assert.ok(agentsProp);
+  assert.equal(agentsProp.scope, 'application');
+  assert.equal(agentsProp.restricted, true);
+  const idleTimeoutProp = pkg.contributes.configuration.properties['kucode.acp.promptIdleTimeoutMs'];
+  assert.ok(idleTimeoutProp);
+  assert.equal(idleTimeoutProp.type, 'number');
+  assert.equal(idleTimeoutProp.scope, 'application');
+  assert.equal(idleTimeoutProp.restricted, true);
+  assert.equal(idleTimeoutProp.default, 300000);
+  assert.equal(idleTimeoutProp.minimum, 10000);
+  assert.equal(idleTimeoutProp.maximum, 1800000);
 
   const keybindings = pkg.contributes.keybindings || [];
   assert.ok(keybindings.some((k) => k.command === 'kucode.toggleAcpChat' && k.key === 'ctrl+alt+i'));
@@ -728,7 +759,7 @@ test('createSnapshotContentProvider stores, serves, and clears snapshots and reg
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
 
   const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
-  assert.equal(webviewProvider.extensionVersion, '0.10.6');
+  assert.equal(webviewProvider.extensionVersion, '0.10.7');
 
   ext.deactivate();
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
@@ -1092,10 +1123,10 @@ test('maybePromptBatteryOptimization prompts once per version until dismissed an
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), true);
   assert.equal(infoCalls.length, 1);
   assert.deepEqual(infoCalls[0].items, ['設定を開く', '今後表示しない']);
-  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.10.6');
+  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.10.7');
   assert.equal(batteryPostCount, 1);
 
-  // Already prompted for 0.10.6 -> skipped
+  // Already prompted for 0.10.7 -> skipped
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
   assert.equal(infoCalls.length, 1);
 
@@ -1127,3 +1158,19 @@ test('maybePromptBatteryOptimization prompts once per version until dismissed an
   assert.equal(infoCalls.length, 2);
 });
 
+test('AC-5 test harness isolates KUCODE_ADMIN_PORT, KUCODE_ADMIN_TOKEN, and TRACEPARENT from live host', async () => {
+  assert.equal(process.env.KUCODE_ADMIN_PORT, undefined);
+  assert.equal(process.env.KUCODE_ADMIN_TOKEN, undefined);
+  assert.equal(process.env.TRACEPARENT, undefined);
+
+  const mock = createMockVscode();
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  const store = new Map();
+  const ctx = {
+    subscriptions: [],
+    globalState: { get: (k) => store.get(k), update: async (k, v) => store.set(k, v) },
+  };
+  assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
+  ext.reportHostEvent('INFO', 'test', 'should not send');
+  assert.equal(await ext.reportHostSpan({ name: 'test' }), null);
+});
