@@ -46,6 +46,17 @@ Ask the user to install the updated signed KuCode Stable APK normally (without u
 
 ---
 
+### Optional Language Toolchains (`#26` `SH-09`, Before Step 2)
+If full `SH-09` language smoke coverage is desired on Debian 12 ARM64, ask the user to install the optional toolchains before running Step 2 (without `python3-venv`, `aura-language-smoke.sh` records `python` as `NOT RUN`):
+```bash
+apt-get update && apt-get install -y \
+  python3 python3-venv nodejs npm golang-go ruby-full cargo rustc cmake build-essential
+npm install -g typescript
+```
+*(For `java` and `kotlin` smoke checks, install an ARM64 JDK such as `openjdk-17-jdk` / `openjdk-21-jdk` and `kotlinc` via `mise` or a reviewed ARM64 archive; `mise` can also manage Node/Go/Rust/Python toolchains.)*
+
+---
+
 ### Step 2 — Run Automated Real-Device Verification Suite
 Run the automated verification phases (strictly serially — never run `node --test` concurrently with Gradle):
 ```bash
@@ -59,15 +70,15 @@ What this verifies automatically:
 - **`persistence` (`#19`)**: Verifies sentinel files in `/root`, `/workspace`, and `$XDG_CACHE_HOME` + `dpkg` package count survived APK update.
 - **`build` (`#18`, `#23`, `#25`, `#27`)**:
   - `node scripts/guards/run-all-guards.mjs`
-  - `node scripts/guards/run-oracle-tests.mjs --require-non-empty`
+  - `node scripts/guards/run-oracle-tests.mjs --require-non-empty` (isolated with `KUCODE_ADMIN_PORT`, `KUCODE_ADMIN_TOKEN`, `TRACEPARENT` unset)
   - `python3 scripts/runtime-assets.py fetch --lock runtime-assets.lock.json`
   - `python3 -m unittest discover -s tests -p test_runtime_assets.py -v`
-  - `node --test tests/*.test.cjs`
+  - `node --test tests/*.test.cjs` (isolated with `KUCODE_ADMIN_PORT`, `KUCODE_ADMIN_TOKEN`, `TRACEPARENT` unset)
   - `kucode build -- ./gradlew :app:testDebugUnitTest :app:testDebugMediumUnitTest :app:testReleaseUnitTest :app:assembleDebug --no-daemon --max-workers=2` (auto-detecting native `aarch64` `aapt2`)
   - Checks JUnit XML highlights (`BundledArchiveExtractionTest` PRoot `.l2s.*` cleanup & `PosixShellExecutorTest` non-hang timing)
-  - Verifies APK SHA-256, `zipalign -c -P 16 4`, and `apksigner verify` (marks `NOT RUN` unless both tools ran and passed).
+  - Verifies APK SHA-256, `zipalign -c -P 16 4`, and `apksigner verify` (removes stale `apk.sha256` before Gradle and marks `apk-verify` as `NOT RUN` if Gradle fails or either verification tool is missing).
 - **`bridge` (`#22`)**: Verifies out-of-scope APK path (`/etc/hosts`) is refused by the host bridge.
-- **`languages` (`#26`)**: Runs `scripts/aura-language-smoke.sh` (missing optional languages remain `NOT RUN`).
+- **`languages` (`#26`)**: Runs `scripts/aura-language-smoke.sh` (missing optional languages or `python3-venv` remain `NOT RUN`).
 - **`observability` (`#25`)**: Exports redacted `kucode-logs list --json` and `kucode-logs show latest --ai --summary`.
 
 Inspect the generated report at `<OUT_DIR>/SUMMARY.md` and `<OUT_DIR>/results.json`.
@@ -75,7 +86,7 @@ Inspect the generated report at `<OUT_DIR>/SUMMARY.md` and `<OUT_DIR>/results.js
 ---
 
 ### Step 3 — Interactive Dev APK Install & Launch (`#22` `SH-05`, `#24` `SH-07`, `#27` `SH-10`)
-Once Step 2 built `app-debug.apk`, ask the user if they are ready to install KuCode Dev, then run:
+Once Step 2 built `app-debug.apk` (note: `--interactive-install` refuses with `NOT RUN` if Gradle failed, `apk.sha256` mismatches, or modified Android sources are newer than default `app-debug.apk`), ask the user if they are ready to install KuCode Dev, then run:
 ```bash
 bash scripts/aura-real-device-verify.sh --phase bridge --interactive-install --out "<SAME_OR_NEW_OUT_DIR>"
 ```

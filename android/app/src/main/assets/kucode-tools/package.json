@@ -327,6 +327,15 @@
           "minimum": 1,
           "maximum": 8,
           "description": "同時に接続維持する ACP エージェントセッション数の上限 (1〜8、超過時は待機中の古いセッションを自動ハイバネート)"
+        },
+        "kucode.acp.promptIdleTimeoutMs": {
+          "type": "number",
+          "scope": "application",
+          "restricted": true,
+          "default": 300000,
+          "minimum": 10000,
+          "maximum": 1800000,
+          "description": "Activity-based idle timeout (ms) for ACP session/prompt turns (resets on updates, tool/terminal output, and pauses during permission prompts), capped by a 30-minute hard cap (1800000ms). / ACP session/prompt のアクティビティ基準アイドルタイムアウト (ミリ秒)"
         }
       }
     }

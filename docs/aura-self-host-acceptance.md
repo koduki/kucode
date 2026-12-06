@@ -8,9 +8,16 @@
 2. Use Debian apt, mise and the official ARM64 SDK distribution as applicable. HOME and XDG directories are persistent; PATH includes user bin, mise shims, Cargo and Android command-line tools. Use a trusted project before executing project build files. No toolchain versions are established until the ARM64 feasibility probe passes.
 3. Run `kucode sdk doctor` (tool paths and ELF ABI; does not execute project-local tools), then follow [the ARM64 SDK probe](android-arm64-probe.md). Record SDK distributions, binaries and SHA-256. Run the minimal probe before changing KuCode's production toolchain.
 4. Use the source-controlled `runtime-assets.lock.json` (when reviewed and available). CI and the device verify it just before APK packaging; `KUCODE_RUNTIME_LOCK` or `-PkucodeRuntimeLock` can select an explicitly reviewed alternative. See [runtime assets](self-host-runtime-assets.md).
-5. Run `bash scripts/aura-self-host-e2e.sh`. This verifies runtime assets, runs Node/JVM tests, builds the APK, records its hash, requests Android's native installation confirmation and launches the Dev app. Allow unknown-app installation for Stable and enable its notifications in Android Settings. Approve the installation in Android's system UI; keep Stable focused to launch. Do not sideload unreviewed APKs.
-6. After installing the other language SDKs, run `bash scripts/aura-language-smoke.sh`. Collect results.tsv, individual version/fixture logs and failures. Missing tooling is NOT RUN, not success. These are baseline smoke tests, not complete language compatibility tests.
-7. For a unified, resumable real-device verification bundle mapped directly to Epic `#17` and `#18`–`#27` (`SUMMARY.md` + `results.json`), run `bash scripts/aura-real-device-verify.sh` (pass `--create-sentinels` before an APK update, `--verify-sentinels` after, and `--interactive-install` when ready to confirm Dev APK installation in Android's UI) or invoke the agent skill [`.agents/skills/aura-device-verify/SKILL.md`](../.agents/skills/aura-device-verify/SKILL.md) inside KuCode's ACP chat.
+5. For legacy `v0.10.5` (`installMode: "package_installer"`) builds, `bash scripts/aura-self-host-e2e.sh` verifies runtime assets, runs Node/JVM tests, builds the APK, records its hash, requests Android's native installation confirmation (`operationId`), and launches the Dev app (requiring unknown-app installation and notifications enabled for Stable in Android Settings). On `v0.10.6+` (`installMode: "files_app"`), KuCode removes `REQUEST_INSTALL_PACKAGES` and instead exposes the APK under `/workspace` via `KuCodeDocumentsProvider` + `Intent.ACTION_VIEW` (`state: "manual_install_required"`), so use `bash scripts/aura-real-device-verify.sh` (`--interactive-install` / `--confirm-files-install`) instead of `aura-self-host-e2e.sh`. Keep Stable focused to launch; do not sideload unreviewed APKs.
+6. After installing the optional language SDKs (`#26` `SH-09`), run `bash scripts/aura-language-smoke.sh`. Collect `results.tsv`, individual version/fixture logs, and failures. Missing tooling (including missing `python3-venv` / `ensurepip`) is recorded as `NOT RUN`, not success. These are baseline smoke tests, not complete language compatibility tests.
+   - Debian 12 ARM64 optional toolchain setup (`#26`):
+     ```bash
+     apt-get update && apt-get install -y \
+       python3 python3-venv nodejs npm golang-go ruby-full cargo rustc cmake build-essential
+     npm install -g typescript
+     ```
+   - Java/Kotlin notes: install an ARM64 JDK (`openjdk-17-jdk` / `openjdk-21-jdk` / `default-jdk`) and `kotlinc` via `mise` or a reviewed official ARM64 archive (`mise` can also manage Node/Go/Rust/Python toolchains if preferred over `apt-get`).
+7. For a unified, resumable real-device verification bundle mapped directly to Epic `#17` and `#18`–`#27` (`SUMMARY.md` + `results.json`), run `bash scripts/aura-real-device-verify.sh` (pass `--create-sentinels` before an APK update, `--verify-sentinels` after, and `--interactive-install` — plus `--confirm-files-install` in non-TTY / ACP chat after manually tapping the APK in Android Files — when ready to install and launch Dev APK). The script refuses `apk-verify` and `--interactive-install` (`NOT RUN`) if Gradle failed, `apk.sha256` mismatches, or modified Android sources are newer than the default `app-debug.apk`. You can also invoke the agent skill [`.agents/skills/aura-device-verify/SKILL.md`](../.agents/skills/aura-device-verify/SKILL.md) inside KuCode's ACP chat.
 
 ### Observed Debian 12 (`glibc 2.36`) toolchain findings
 
@@ -39,7 +46,7 @@ remains NOT RUN until the signed host is available.
 | AURA native SDK | Minimal Java resource build/signature, native AAPT2 and zipalign, then actual KuCode Kotlin/JS/JVM APK build | NOT RUN |
 | Initial boot | Clean single APK, XR editor/IME/keyboard/mouse, ACP login, workspace clone and edits | NOT RUN |
 | Self-host build | Local JVM/Node tests and signed Dev APK. No PC, external build service or ADB | NOT RUN |
-| Install/launch | Native Android permission, explicit user confirmation, operation ID/status and Dev launch; denial/cancel/signature mismatch handled | NOT RUN |
+| Install/launch | In `v0.10.6+` `files_app` mode: `KuCodeDocumentsProvider` staging under `/workspace/android-apks/...`, `Intent.ACTION_VIEW` Android Files handoff (`manual_install_required`), user tap in Files, `--confirm-files-install` + Dev launch; signature mismatch/cancel/denial handled | NOT RUN |
 | Stable safety | Attempt to select an APK targeting Stable; bridge refuses. Verify each variant's app name/icon, app ID, editor origin, private files and signing path | NOT RUN |
 | Concurrent use | Keep Stable and Dev running in separate XR windows; compare resource/thermal snapshots and UI responsiveness | NOT RUN |
 | Dev failure | Reproduce an ordinary Dev application error, stop/restart Dev, confirm Stable workspace and ACP remain intact | NOT RUN |
@@ -52,10 +59,10 @@ remains NOT RUN until the signed host is available.
 
 ## CLI contracts
 
-- `kucode android capabilities`: version, install and notification permission, host package.
-- `kucode android install app-debug.apk [expected.package]`: async operation ID; APK must reside under /workspace or HOME. The native installer verifies signature, obtains OS approval and blocks the Stable target and replacing the running host. Verify unknown-app authorization separately in Android Settings.
-- `kucode android operation-status ID`: exit 0 completed, 10 pending, 1 failed/interrupted/cancelled/timed out.
-- `kucode android cancel ID`: cancels pending session. Terminal operations cannot be reversed.
+- `kucode android capabilities`: version (`1`), `installMode` (`"files_app"` on `v0.10.6+`, legacy `"package_installer"`), `canInstall`, `notifications` permission, host `packageName`.
+- `kucode android install app-debug.apk [expected.package]`: APK must reside under `/workspace` or `HOME` (symlinks rejected); blocks Stable (`dev.koduki.kucode`) and replacing the running host. On `v0.10.6+` (`installMode: "files_app"`), stages APKs outside `/workspace` to `/workspace/android-apks/...`, opens Android's **Files** app via `KuCodeDocumentsProvider` + `Intent.ACTION_VIEW` (without `REQUEST_INSTALL_PACKAGES`), and returns `state: "manual_install_required"`, `filesAppPath`, `workspacePath`, and `filesAppOpened`. (On legacy `package_installer` builds, returns an async `operationId`.)
+- `kucode android operation-status ID`: disabled in `files_app` mode (HTTP 404, `state: "interrupted"` — direct install sessions are disabled). On legacy `package_installer` builds: exit 0 completed, 10 pending, 1 failed/interrupted/cancelled/timed out.
+- `kucode android cancel ID`: disabled in `files_app` mode (HTTP 404, `state: "interrupted"` — no active session to cancel). On legacy `package_installer` builds: cancels pending session.
 - `kucode android launch package.name`: requires foreground KuCode, launcher activity and package visibility.
 - `kucode sdk doctor`: inspects SDK environment and executable architecture without executing project files.
 - `kucode build -- ./gradlew :app:assembleDebug`: streams child output and records bounded start/end timing and exit code in the existing Flight Recorder, without logging command arguments. The child is not an isolated process; PRoot is not a security boundary.

@@ -87,7 +87,15 @@ run java java,javac bash -c 'java -version && javac Main.java && java Main'
 run kotlin java,kotlinc bash -c 'kotlinc -version && kotlinc Main.kt -include-runtime -d check.jar && java -jar check.jar'
 run javascript node,npm bash -c 'node --version && npm --version && node check.js'
 run typescript node,tsc bash -c 'tsc --version && tsc types.ts && node types.js'
-run python python3 bash -c 'python3 --version && (command -v uv >/dev/null 2>&1 && uv --version || echo "uv: not installed") && python3 -m venv venv && venv/bin/python check.py'
+if ! command -v python3 >/dev/null 2>&1; then
+  run python python3 bash -c 'python3 --version'
+elif ! python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then
+  printf 'python\tNOT RUN\t0\n' >> "$report"
+  printf 'missing required module: python3-venv / ensurepip (install via: apt-get install -y python3-venv)\n' > "$out/python.log"
+  failed=1
+else
+  run python python3 bash -c 'python3 --version && (command -v uv >/dev/null 2>&1 && uv --version || echo "uv: not installed") && python3 -m venv venv && venv/bin/python check.py'
+fi
 run go go bash -c 'go version && GO111MODULE=off go test -v'
 run ruby ruby,bundle bash -c 'ruby --version && bundle --version && ruby check.rb'
 run rust cargo bash -c 'cargo --version && cd rust && cargo test --offline'

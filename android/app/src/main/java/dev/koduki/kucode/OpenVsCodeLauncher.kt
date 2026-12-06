@@ -13,6 +13,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.URL
 import java.nio.file.Files
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
@@ -602,13 +603,67 @@ private fun readLinuxProcCmdline(pid: Long): String? = runCatching {
     String(raw, Charsets.UTF_8).replace('\u0000', ' ').trim()
 }.getOrNull()
 
-private fun sendPosixSignal(pid: Long, signalName: String): Boolean {
-    val killCandidates = listOf("/system/bin/kill", "/bin/kill", "/usr/bin/kill")
-    val killBin = killCandidates.firstOrNull { File(it).canExecute() } ?: "kill"
+private val DEFAULT_KILL_CANDIDATES = listOf("/system/bin/kill", "/bin/kill", "/usr/bin/kill")
+private val DEFAULT_SH_CANDIDATES = listOf("/bin/sh", "/system/bin/sh", "/usr/bin/sh")
+private val ALLOWED_POSIX_SIGNALS = setOf("TERM", "KILL", "INT", "HUP", "QUIT")
+
+internal fun sendPosixSignal(pid: Long, signalName: String): Boolean =
+    sendPosixSignalWithCandidates(pid = pid, signalName = signalName)
+
+internal fun sendPosixSignalWithCandidates(
+    pid: Long,
+    signalName: String,
+    killCandidates: List<String> = DEFAULT_KILL_CANDIDATES,
+    shCandidates: List<String> = DEFAULT_SH_CANDIDATES,
+    pathEnv: String? = System.getenv("PATH"),
+): Boolean {
+    if (pid <= 1L) return false
+    val normalizedSignal = signalName.trim().uppercase(Locale.ROOT)
+    if (normalizedSignal !in ALLOWED_POSIX_SIGNALS) return false
+
+    val killBin = resolveExecutableBinary("kill", killCandidates, pathEnv)
+    if (killBin != null) {
+        val killResult = runSignalCommand(listOf(killBin, "-$normalizedSignal", pid.toString()))
+        if (killResult != null) {
+            return killResult
+        }
+    }
+
+    val shBin = resolveExecutableBinary("sh", shCandidates, pathEnv) ?: return false
+    return runSignalCommand(
+        listOf(shBin, "-c", "kill -\"\$1\" \"\$2\"", "kucode-kill", normalizedSignal, pid.toString()),
+    ) ?: false
+}
+
+private fun resolveExecutableBinary(
+    binaryName: String,
+    candidates: List<String>,
+    pathEnv: String?,
+): String? {
+    for (candidate in candidates) {
+        if (candidate.isBlank()) continue
+        val file = File(candidate)
+        if (file.isFile && file.canExecute()) {
+            return file.absolutePath
+        }
+    }
+    if (!pathEnv.isNullOrBlank()) {
+        for (entry in pathEnv.split(File.pathSeparatorChar)) {
+            if (entry.isBlank()) continue
+            val candidate = File(entry, binaryName)
+            if (candidate.isFile && candidate.canExecute()) {
+                return candidate.absolutePath
+            }
+        }
+    }
+    return null
+}
+
+private fun runSignalCommand(command: List<String>): Boolean? {
     var wasInterrupted = Thread.interrupted()
     var proc: Process? = null
     return try {
-        proc = ProcessBuilder(killBin, "-$signalName", pid.toString()).start()
+        proc = ProcessBuilder(command).start()
         val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         var finished = false
         while (!finished) {
@@ -635,6 +690,8 @@ private fun sendPosixSignal(pid: Long, signalName: String): Boolean {
         } else {
             proc.exitValue() == 0
         }
+    } catch (_: IOException) {
+        if (proc == null) null else false
     } catch (_: Exception) {
         false
     } finally {
