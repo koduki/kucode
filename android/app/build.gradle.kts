@@ -19,8 +19,8 @@ android {
         applicationId = "dev.koduki.kucode"
         minSdk = 34
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.10.5"
+        versionCode = 17
+        versionName = "0.10.6"
         resValue("string", "kucode_build_sha", buildSha.get())
 
         ndk {
@@ -42,6 +42,9 @@ android {
                 storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
                 keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
                 keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

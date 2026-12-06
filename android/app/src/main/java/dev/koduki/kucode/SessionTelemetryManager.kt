@@ -17,7 +17,6 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Debug
-import android.os.Environment
 import android.os.PowerManager
 import android.system.Os
 import android.system.OsConstants
@@ -340,7 +339,7 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
             store.updateSessionState(
                 activeView = activeView,
                 windowFocus = hasFocus,
-                hasAllFilesAccess = Environment.isExternalStorageManager(),
+                hasAllFilesAccess = false,
                 notificationsEnabled = queryNotificationsEnabled(appContext),
                 batteryOptIgnored = queryBatteryOptIgnored(appContext),
             )
@@ -1095,7 +1094,7 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
                 pageSize = pageSize,
                 runtimeVersion = PosixRuntimeConfig.RUNTIME_VERSION,
                 xrSpatialSupported = xrSpatial,
-                hasAllFilesAccess = Environment.isExternalStorageManager(),
+                hasAllFilesAccess = false,
                 notificationsEnabled = queryNotificationsEnabled(context),
                 batteryOptIgnored = queryBatteryOptIgnored(context),
                 buildSha = buildSha,

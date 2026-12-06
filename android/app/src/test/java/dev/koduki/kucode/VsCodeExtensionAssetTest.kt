@@ -38,7 +38,7 @@ class VsCodeExtensionAssetTest {
             assertTrue(extDir.resolve("acp-webview.js").isFile)
             val pkgJson = JSONObject(extDir.resolve("package.json").readText())
             assertEquals("kucode-tools", pkgJson.getString("name"))
-            assertEquals("0.10.5", pkgJson.getString("version"))
+            assertEquals("0.10.6", pkgJson.getString("version"))
             assertEquals("./extension.js", pkgJson.getString("main"))
 
             val contributes = pkgJson.getJSONObject("contributes")
@@ -105,7 +105,7 @@ class VsCodeExtensionAssetTest {
             val js = extDir.resolve("extension.js").readText()
             assertTrue(js.contains("KUCODE_ADMIN_PORT"))
             assertTrue(js.contains("KUCODE_ADMIN_TOKEN"))
-            assertTrue(js.contains("0.10.5"))
+            assertTrue(js.contains("0.10.6"))
             assertTrue(js.contains("kucode.openBatterySettings"))
             assertTrue(js.contains("maybePromptBatteryOptimization"))
             assertTrue(js.contains("registerTreeDataProvider"))

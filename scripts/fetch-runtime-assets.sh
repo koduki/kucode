@@ -67,7 +67,38 @@ if [[ ! -f "$ROOTFS_OUT" || "${FORCE_FETCH:-0}" == "1" ]]; then
   CID="$(docker create --platform linux/arm64 "$DEBIAN_IMAGE" /bin/true)"
   TMP_ROOTFS="${ROOTFS_OUT}.tmp"
   trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; rm -f "$TMP_ROOTFS"' EXIT
-  docker export "$CID" | gzip -6 > "$TMP_ROOTFS"
+  docker export "$CID" | python3 - "$TMP_ROOTFS" <<'PY'
+import gzip
+import sys
+import tarfile
+
+out_path = sys.argv[1]
+stripped = 0
+total = 0
+
+with open(out_path, "wb") as raw_out:
+    with gzip.GzipFile(filename="", mode="wb", compresslevel=6, mtime=0, fileobj=raw_out) as gz_out:
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as tf_in, \
+             tarfile.open(fileobj=gz_out, mode="w|", format=tarfile.PAX_FORMAT) as tf_out:
+            for member in tf_in:
+                total += 1
+                if (member.mode & 0o6000) != 0:
+                    member.mode &= ~0o6000
+                    stripped += 1
+                fileobj = tf_in.extractfile(member) if member.isreg() else None
+                tf_out.addfile(member, fileobj)
+
+remaining = []
+with tarfile.open(out_path, "r:gz") as tf_check:
+    for member in tf_check.getmembers():
+        if (member.mode & 0o6000) != 0:
+            remaining.append((member.name, oct(member.mode)))
+
+if remaining:
+    raise SystemExit(f"ERROR: setuid/setgid entries remained after strip: {remaining}")
+
+print(f"[assets] Stripped setuid/setgid bits on {stripped}/{total} rootfs tar entries")
+PY
   gzip -t "$TMP_ROOTFS"
   docker rm -f "$CID" >/dev/null 2>&1 || true
   mv "$TMP_ROOTFS" "$ROOTFS_OUT"

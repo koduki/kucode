@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.DragAndDropPermissions
 import android.view.DragEvent
@@ -126,7 +127,7 @@ class MainActivity : AppCompatActivity() {
             runtimeManager = runtimeManager,
             telemetryManager = telemetry,
             onOpenEditor = { runOnUiThread { loadEditorIfReady() } },
-            onRequestAllFilesAccess = { runOnUiThread { openAllFilesPermissionSettings() } },
+            onRequestAllFilesAccess = { runOnUiThread { openWorkspaceInFilesApp() } },
             onOpenNotificationSettings = { runOnUiThread { openNotificationPermissionSettings() } },
             onOpenBatterySettings = { runOnUiThread { openBatteryOptimizationSettings() } },
             onCopyToClipboard = { text -> copyTextToClipboard(text) },
@@ -245,7 +246,7 @@ class MainActivity : AppCompatActivity() {
         runtimeManager.setHostActions(
             PosixRuntimeManager.HostActions(
                 onOpenBootPage = { runOnUiThread { loadBootPage() } },
-                onRequestStoragePermission = { runOnUiThread { openAllFilesPermissionSettings() } },
+                onRequestStoragePermission = { runOnUiThread { openWorkspaceInFilesApp() } },
                 onOpenBatterySettings = { runOnUiThread { if (!isDestroyed) openBatteryOptimizationSettings() } },
                 onCopyToClipboard = { text -> copyTextToClipboard(text) },
                 onReadFromClipboard = { readTextFromClipboard() },
@@ -994,14 +995,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openAllFilesPermissionSettings() {
-        telemetry.info("android.settings", "Opening MANAGE_APP_ALL_FILES_ACCESS_PERMISSION settings")
-        val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-            data = Uri.parse("package:$packageName")
+    private fun openWorkspaceInFilesApp(): Boolean {
+        telemetry.info("android.settings", "Opening KuCode workspace in Android Files app")
+        val authority = "$packageName.documents"
+        val candidates = listOf(
+            Intent(Intent.ACTION_VIEW, DocumentsContract.buildRootUri(authority, WorkspaceDocumentStore.ROOT_ID)),
+            Intent(Intent.ACTION_VIEW, DocumentsContract.buildRootsUri(authority)),
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            },
+        )
+        for (intent in candidates) {
+            if (runCatching { startActivity(intent); true }.getOrDefault(false)) {
+                return true
+            }
         }
-        runCatching { startActivity(intent) }.onFailure {
-            runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
-        }
+        return false
     }
 
     private fun openNotificationPermissionSettings() {
@@ -1030,23 +1040,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    @SuppressLint("BatteryLife")
     private fun openBatteryOptimizationSettings() {
-        telemetry.info("android.settings", "Opening REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")
-        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        telemetry.info("android.settings", "Opening battery settings via app details")
+        val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.parse("package:$packageName")
         }
-        runCatching { startActivity(directIntent) }.onFailure {
+        runCatching { startActivity(detailsIntent) }.onFailure {
             runCatching {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            }.onFailure {
-                runCatching {
-                    startActivity(
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.parse("package:$packageName")
-                        },
-                    )
-                }
             }
         }
     }

@@ -233,13 +233,13 @@
       <div id="statusMessage">ランタイム状態を確認しています...</div>
       <div class="bar-bg"><div id="progressBar" class="bar-fill"></div></div>
       <div id="batteryWarnBanner" class="warn-banner hidden" role="status">
-        バッテリー最適化が有効（制限あり）のため、バックグラウンドや長時間利用時にサーバーが停止される場合があります。下の「バッテリー最適化除外」ボタンから除外設定を許可してください。
+        バッテリー最適化が有効（制限あり）のため、バックグラウンドや長時間利用時にサーバーが停止される場合があります。下の「バッテリー設定を開く」ボタンから「バッテリー → 制限なし」を設定してください。
       </div>
       <div class="actions">
         <button id="openEditorBtn" class="primary" disabled>エディタを開く</button>
-        <button id="storageBtn">Android ストレージをマウント許可</button>
+        <button id="storageBtn">Android Files で /workspace を開く</button>
         <button id="notifSettingsBtn">通知設定</button>
-        <button id="batterySettingsBtn">バッテリー最適化除外</button>
+        <button id="batterySettingsBtn">バッテリー設定を開く</button>
         <button id="restartBtn">サーバー再起動</button>
         <button id="resetDebianBtn">Debian 初期化（バックアップ保持）</button>
         <button id="restoreDebianBtn">最新 Debian バックアップを復元</button>
@@ -569,13 +569,8 @@
       progressBar.style.width = Math.max(0, Math.min(100, status.progress || 0)) + '%';
       openEditorBtn.disabled = status.state !== 'READY';
 
-      if (status.hasAllFilesAccess) {
-        storageBtn.textContent = 'Android 全ストレージ許可済み (/android/sdcard)';
-        storageHint.textContent = 'POSIX の /workspace/android/sdcard から Android ストレージを直接読み書きできます。Android の Files アプリからは「KuCode」(/workspace) と「KuCode Logs」(診断履歴) が見えます。';
-      } else {
-        storageBtn.textContent = 'Android ストレージをマウント許可';
-        storageHint.textContent = '未許可でも /workspace と /android/shared は利用できます。Documents 等を直接開く場合は許可後に「サーバー再起動」してください。';
-      }
+      storageBtn.textContent = 'Android Files で /workspace を開く';
+      storageHint.textContent = 'Android の「Files」アプリから「KuCode」(/workspace) と「KuCode Logs」(診断履歴) を直接読み書きできます（全ストレージ権限不要）。POSIX 側からは /workspace と /android/shared を利用できます。';
       if (batteryWarnBanner) {
         if (status.batteryOptIgnored === false) {
           batteryWarnBanner.classList.remove('hidden');

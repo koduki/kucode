@@ -29,6 +29,7 @@ internal class RuntimeInstaller(
         writeBytesAtomically(cli, openAsset("kucode-cli.cjs").use { it.readBytes() }, worldReadable = true)
         TarGzExtractor.DefaultPosixFsOps.chmod(cli, 0b111_101_101)
     },
+    private val installBundledHelpers: ((File) -> Unit)? = null,
     private val onProgress: (message: String, progress: Int) -> Unit = { _, _ -> },
     private val onLog: (String) -> Unit = {},
 ) {
@@ -324,6 +325,7 @@ internal class RuntimeInstaller(
         }
 
         installHostCli(localBinDir)
+        installBundledHelpers?.invoke(localBinDir)
 
         // Expose bundled Node.js v22 at /usr/local/bin/node unless the user replaced it with a regular binary
         if (paths.openvscodeDir.exists()) {
@@ -437,6 +439,30 @@ internal class RuntimeInstaller(
             Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
         } catch (_: AtomicMoveNotSupportedException) {
             Files.move(source.toPath(), target.toPath())
+        }
+    }
+
+    companion object {
+        val ASSET_CLI_HELPERS: List<String> = listOf(
+            "kucode-install-agy",
+            "kucode-install-copilot",
+        )
+
+        fun installAssetHelpers(
+            localBinDir: File,
+            openAsset: (String) -> InputStream,
+        ) {
+            for (name in ASSET_CLI_HELPERS) {
+                val target = File(localBinDir, name)
+                if (Files.isSymbolicLink(target.toPath()) ||
+                    Files.isDirectory(target.toPath(), LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    deleteTreeNoFollow(target)
+                }
+                val bytes = openAsset("helpers/$name").use { it.readBytes() }
+                writeBytesAtomically(target, bytes, worldReadable = true)
+                TarGzExtractor.DefaultPosixFsOps.chmod(target, 0b111_101_101)
+            }
         }
     }
 }

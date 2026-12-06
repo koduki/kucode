@@ -349,3 +349,67 @@ test('Android extension detects nested projects, registers tasks/commands, check
   assert.equal(attempts, 3);
   assert.equal(launched.state, 'launched');
 });
+
+test('Android extension installApk handles manual_install_required Files-app delegation cleanly', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-android-install-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+
+  const infoMessages = [];
+  const cliCalls = [];
+  const apkPath = path.join(base, 'app-debug.apk');
+  fs.writeFileSync(apkPath, 'apk');
+
+  const mockVscode = {
+    Uri: {file: (fsPath) => ({fsPath})},
+    ProgressLocation: {Notification: 15},
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{uri: {fsPath: base}}],
+      onDidChangeWorkspaceFolders() { return {dispose() {}}; },
+      onDidGrantWorkspaceTrust() { return {dispose() {}}; },
+      createFileSystemWatcher() {
+        return {
+          onDidCreate() { return {dispose() {}}; },
+          onDidDelete() { return {dispose() {}}; },
+          dispose() {},
+        };
+      },
+    },
+    tasks: {registerTaskProvider() { return {dispose() {}}; }},
+    commands: {executeCommand() {}, registerCommand() { return {dispose() {}}; }},
+    window: {
+      createOutputChannel() { return {appendLine() {}, show() {}, dispose() {}}; },
+      async showOpenDialog() { return [{fsPath: apkPath}]; },
+      async showInformationMessage(msg) { infoMessages.push(msg); },
+      showErrorMessage() {},
+      withProgress() { throw new Error('withProgress must not be called for manual_install_required'); },
+    },
+  };
+
+  const extPath = require.resolve(root + 'kucode-android/extension.js');
+  delete require.cache[extPath];
+  const oldLoad = Module._load;
+  Module._load = function(name, ...args) { return name === 'vscode' ? mockVscode : oldLoad.call(this, name, ...args); };
+  let ext;
+  try { ext = require(extPath); }
+  finally { Module._load = oldLoad; }
+
+  const pkg = await ext.installApk({root: base}, async (args) => {
+    cliCalls.push(args);
+    assert.deepEqual(args, ['android', 'install', apkPath]);
+    return {
+      version: 1,
+      state: 'manual_install_required',
+      installMode: 'files_app',
+      filesAppPath: 'KuCode/app-debug.apk',
+      workspacePath: '/workspace/app-debug.apk',
+      filesAppOpened: true,
+      message: 'Open Android Files -> KuCode/app-debug.apk and tap the APK to install.',
+    };
+  });
+
+  assert.equal(pkg, null);
+  assert.equal(cliCalls.length, 1);
+  assert.equal(infoMessages.length, 1);
+  assert.match(infoMessages[0], /KuCode\/app-debug\.apk/);
+});

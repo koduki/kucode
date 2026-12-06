@@ -272,6 +272,11 @@ class RuntimeInstallerTest {
                 loadHostCaCertificates = { caEntries },
                 installExtension = { dir -> File(dir, "extensions/kucode-tools").apply { mkdirs() } },
                 installHostCli = {},
+                installBundledHelpers = { dir ->
+                    RuntimeInstaller.installAssetHelpers(dir) { assetPath ->
+                        File("src/main/assets/$assetPath").inputStream()
+                    }
+                },
             )
 
             installer.prepareRuntimeDirectories(paths, availableProcessors = 4)

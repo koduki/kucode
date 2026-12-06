@@ -4,7 +4,7 @@ const http = require('http');
 const { AcpChatViewProvider } = require('./acp-webview');
 const { parseTraceParent } = require('./acp-client');
 
-const EXTENSION_VERSION = '0.10.5';
+const EXTENSION_VERSION = '0.10.6';
 const DOCKED_STATE_KEY = 'kucode.acpChatView.dockedInSecondarySideBar';
 const BATTERY_PROMPT_DISMISSED_KEY = 'kucode.batteryPromptDismissed';
 const BATTERY_PROMPT_LAST_VERSION_KEY = 'kucode.batteryPromptLastVersion';
@@ -486,10 +486,10 @@ async function requestStorageCommand() {
   try {
     await callHost('POST', '/storage-permission');
     vscode.window.showInformationMessage(
-      'Android ストレージ許可後に「管理画面 → サーバー再起動」を実行すると /workspace/android/sdcard が有効になります'
+      'Android「Files」アプリの「KuCode」(/workspace) からファイルを直接読み書きできます'
     );
   } catch (err) {
-    vscode.window.showErrorMessage('権限画面を開けませんでした: ' + err.message);
+    vscode.window.showErrorMessage('Android Files を開けませんでした: ' + err.message);
   }
 }
 
@@ -953,13 +953,13 @@ async function openMenuCommand() {
       action: openManagerCommand,
     },
     {
-      label: '$(folder-opened) Android ストレージアクセスを許可',
-      description: '/workspace/android/sdcard マウント用の権限設定を開く',
+      label: '$(folder-opened) Android Files で /workspace を開く',
+      description: 'Android「Files」アプリの KuCode 共有フォルダを開く',
       action: requestStorageCommand,
     },
     {
-      label: '$(shield) バッテリー最適化除外を開く',
-      description: 'バックグラウンド停止を防ぐため Android バッテリー最適化除外を設定',
+      label: '$(shield) バッテリー設定を開く（制限なし推奨）',
+      description: 'バックグラウンド停止を防ぐためアプリ情報 → バッテリーを「制限なし」に設定',
       action: openBatterySettingsCommand,
     },
   ];
@@ -1065,14 +1065,14 @@ function createSidebarMenuProvider() {
       command: 'kucode.openManager',
     },
     {
-      label: 'Android ストレージ許可',
-      description: '/android/sdcard マウント',
+      label: 'Android Files で /workspace を開く',
+      description: 'KuCode 共有フォルダを開く',
       icon: 'folder-opened',
       command: 'kucode.requestStorage',
     },
     {
-      label: 'バッテリー最適化除外',
-      description: 'バックグラウンド停止防止',
+      label: 'バッテリー設定を開く',
+      description: '制限なし推奨（停止防止）',
       icon: 'shield',
       command: 'kucode.openBatterySettings',
     },
@@ -1146,7 +1146,7 @@ function activate(context) {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.10.5',
+    extensionVersion: '0.10.6',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
   });

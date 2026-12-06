@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Uri
-import android.os.Environment
 import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +139,9 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         openAsset = { path -> appContext.assets.open(path) },
         querySystemDnsServers = ::querySystemDnsServers,
         loadHostCaCertificates = CaTrustSync::loadAndroidTrustStoreCertificates,
+        installBundledHelpers = { localBinDir ->
+            RuntimeInstaller.installAssetHelpers(localBinDir) { path -> appContext.assets.open(path) }
+        },
         onProgress = { message, pct ->
             updateStatus {
                 it.copy(state = State.EXTRACTING, message = message, progress = pct)
@@ -208,9 +210,21 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         onRequestStoragePermission = { hostActions?.onRequestStoragePermission?.invoke() },
         onRestartServer = { restart() },
         onAndroidRequest = { method, path, body ->
-            AndroidHostBridge.get(appContext).handle(method, path, body) { pkg ->
-                hostActions?.onLaunchAndroidApp?.invoke(pkg) ?: false
-            }
+            AndroidHostBridge.get(appContext).handle(
+                method = method,
+                path = path,
+                body = body,
+                launch = { pkg -> hostActions?.onLaunchAndroidApp?.invoke(pkg) ?: false },
+                openFiles = {
+                    val openStorage = hostActions?.onRequestStoragePermission
+                    if (openStorage != null) {
+                        openStorage.invoke()
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
         },
         sessionLogStore = telemetry.store,
         otlpOutboxExporter = telemetry.otlpOutboxExporter,
@@ -285,24 +299,18 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         val sharedDir = appContext.getExternalFilesDir("shared")
             ?: File(appContext.filesDir, "shared")
 
-        val sdcardDir = if (hasAllFilesAccess()) {
-            Environment.getExternalStorageDirectory()
-        } else {
-            null
-        }
-
         return PosixRuntimeConfig.Paths(
             runtimeRoot = runtimeRoot,
             workspaceDir = workspaceDir,
             homeDir = homeDir,
             nativeLibDir = nativeLibDir,
             androidSharedDir = sharedDir,
-            androidSdcardDir = sdcardDir,
+            androidSdcardDir = null,
             diagnosticsDir = diagnosticsDir,
         )
     }
 
-    fun hasAllFilesAccess(): Boolean = Environment.isExternalStorageManager()
+    fun hasAllFilesAccess(): Boolean = false
 
     fun isBatteryOptimizationIgnored(): Boolean = runCatching {
         powerManager?.isIgnoringBatteryOptimizations(appContext.packageName) ?: false

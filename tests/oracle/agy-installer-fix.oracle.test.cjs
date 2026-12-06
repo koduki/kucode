@@ -33,37 +33,17 @@ const TOOLS_ACP_CLIENT_JS_PATH = path.join(
   'android/app/src/main/assets/kucode-tools/acp-client.js'
 );
 
+const INSTALL_AGY_ASSET_PATH = path.join(
+  REPO_ROOT,
+  'android/app/src/main/assets/helpers/kucode-install-agy'
+);
+
 /**
- * Extracts result["kucode-install-agy"] = """ ... """.trimIndent() + "\n"
- * from PosixRuntimeConfig.kt, reproducing Kotlin's trimIndent() and ${'$'} interpolation.
+ * Loads the bundled kucode-install-agy helper script from assets/helpers/.
  */
 function extractInstallAgyScript() {
-  const ktSource = fs.readFileSync(POSIX_RUNTIME_CONFIG_PATH, 'utf8').replace(/\r\n/g, '\n');
-  const match = ktSource.match(
-    /result\["kucode-install-agy"\]\s*=\s*"""\n([\s\S]*?)"""\.trimIndent\(\)\s*\+\s*"\\n"/
-  );
-  assert.ok(match, 'PosixRuntimeConfig.kt must define result["kucode-install-agy"] = """...""".trimIndent() + "\\n"');
-
-  const rawBody = match[1];
-  const lines = rawBody.split('\n');
-  while (lines.length > 0 && lines[0].trim() === '') lines.shift();
-  while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
-
-  let minIndent = Infinity;
-  for (const line of lines) {
-    if (line.trim() === '') continue;
-    const indentMatch = line.match(/^(\s*)/);
-    const indentLen = indentMatch ? indentMatch[1].length : 0;
-    if (indentLen < minIndent) minIndent = indentLen;
-  }
-  if (!Number.isFinite(minIndent)) minIndent = 0;
-
-  const dedented = lines
-    .map((line) => (line.trim() === '' ? '' : line.slice(minIndent)))
-    .join('\n');
-
-  // Unescape Kotlin raw-string dollar interpolation: ${'$'} -> $
-  return dedented.replace(/\$\{'\$'\}/g, '$') + '\n';
+  assert.ok(fs.existsSync(INSTALL_AGY_ASSET_PATH), 'assets/helpers/kucode-install-agy must exist');
+  return fs.readFileSync(INSTALL_AGY_ASSET_PATH, 'utf8').replace(/\r\n/g, '\n');
 }
 
 function makeSandbox(prefix) {

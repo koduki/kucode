@@ -111,7 +111,7 @@ class PosixRuntimeConfigTest {
 
     @Test
     fun buildMinimalVsCodeSettingsJson_setsOstHighContrastCursorZoomAndTerminalDom() {
-        assertEquals("0.10.5-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
+        assertEquals("0.10.6-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
         val json = JSONObject(PosixRuntimeConfig.buildMinimalVsCodeSettingsJson())
         assertEquals(false, json.getBoolean("editor.minimap.enabled"))
         assertEquals(false, json.getBoolean("breadcrumbs.enabled"))
@@ -243,8 +243,12 @@ class PosixRuntimeConfigTest {
     @Test
     fun buildHostCliHelperScriptsAndProfiles_includeAgyAndCopilotInstallersAndLocalBinPath() {
         val scripts = PosixRuntimeConfig.buildHostCliHelperScripts()
-        assertTrue(scripts.containsKey("kucode-install-agy"))
-        val agyInstaller = scripts.getValue("kucode-install-agy")
+        assertFalse(scripts.containsKey("kucode-install-agy"))
+        assertFalse(scripts.containsKey("kucode-install-copilot"))
+
+        val agyFile = File("src/main/assets/helpers/kucode-install-agy")
+        assertTrue("Expected bundled helper at ${agyFile.absolutePath}", agyFile.isFile)
+        val agyInstaller = agyFile.readText(Charsets.UTF_8)
         assertTrue(agyInstaller.startsWith("#!/usr/bin/env bash\n"))
         assertTrue(agyInstaller.contains("https://antigravity.google/cli/install.sh"))
         assertFalse(agyInstaller.contains("--skip-path"))
@@ -261,8 +265,9 @@ class PosixRuntimeConfigTest {
         assertTrue(agyInstaller.contains("ld-linux-aarch64.so.1"))
         assertTrue(agyInstaller.contains("SIGSYS"))
 
-        assertTrue(scripts.containsKey("kucode-install-copilot"))
-        val copilotInstaller = scripts.getValue("kucode-install-copilot")
+        val copilotFile = File("src/main/assets/helpers/kucode-install-copilot")
+        assertTrue("Expected bundled helper at ${copilotFile.absolutePath}", copilotFile.isFile)
+        val copilotInstaller = copilotFile.readText(Charsets.UTF_8)
         assertTrue(copilotInstaller.startsWith("#!/usr/bin/env bash\n"))
         assertTrue(copilotInstaller.contains(".local/bin"))
         assertTrue(copilotInstaller.contains("ld-linux-aarch64.so.1"))

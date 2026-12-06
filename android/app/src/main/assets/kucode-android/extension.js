@@ -120,22 +120,28 @@ async function task(project, executable, args, label) {
   });
 }
 
-async function installApk(project) {
+async function installApk(project, runCli = cli) {
   const files = await vscode.window.showOpenDialog({
-    canSelectFiles: true, canSelectMany: false, filters: {APK: ['apk']}, defaultUri: vscode.Uri.file(project.root), openLabel: 'Install APK',
+    canSelectFiles: true, canSelectMany: false, filters: {APK: ['apk']}, defaultUri: vscode.Uri.file(project.root), openLabel: 'Open in Android Files',
   });
   if (!files || !files.length) return null;
-  const op = await cli(['android', 'install', files[0].fsPath]);
+  const op = await runCli(['android', 'install', files[0].fsPath]);
+  if (!op || op.state === 'manual_install_required' || !op.operationId) {
+    const target = (op && (op.filesAppPath || op.workspacePath)) || files[0].fsPath;
+    const msg = (op && op.message) || ('Open Android Files -> ' + target + ' and tap the APK to install.');
+    await vscode.window.showInformationMessage('Android APK: ' + target + ' — ' + msg);
+    return null;
+  }
   return vscode.window.withProgress({
     location: vscode.ProgressLocation.Notification, title: 'Android APK install — approve in Android notification', cancellable: true,
   }, async (progress, token) => {
     while (!token.isCancellationRequested) {
-      const result = await cli(['android', 'operation-status', op.operationId]);
+      const result = await runCli(['android', 'operation-status', op.operationId]);
       progress.report({message: result.state});
       if (result.state === 'succeeded') return result.packageName;
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
-    await cli(['android', 'cancel', op.operationId]).catch(() => {});
+    await runCli(['android', 'cancel', op.operationId]).catch(() => {});
     return null;
   });
 }
@@ -247,4 +253,4 @@ function activate(context) {
     if (pkg) await launchWithRetry(pkg);
   });
 }
-module.exports = {activate, deactivate() {}, androidProject, findAndroidRoots, gradleArgs, cli, launchWithRetry};
+module.exports = {activate, deactivate() {}, androidProject, findAndroidRoots, gradleArgs, cli, installApk, launchWithRetry};
