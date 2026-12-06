@@ -1013,6 +1013,8 @@ class AcpSessionClient extends EventEmitter {
    * @param {(absPath: string) => Promise<string|null>} [options.readOpenEditorText]
    * @param {(absPath: string, content: string) => Promise<boolean>} [options.writeOpenEditorText]
    * @param {(absPath: string, content: string) => Promise<void>|void} [options.onBeforeWriteTextFile]
+   * @param {(absPath: string, content: string, writeToken?: any) => Promise<void>|void} [options.onAfterWriteTextFile]
+   * @param {(absPath: string, writeToken?: any) => Promise<void>|void} [options.onWriteTextFileAborted]
    * @param {(safePath: string, fn: () => Promise<any>) => Promise<any>} [options.withWriteLock]
    * @param {() => boolean} [options.isWorkspaceTrusted]
    * @param {number} [options.initTimeoutMs]
@@ -1031,6 +1033,8 @@ class AcpSessionClient extends EventEmitter {
     this.readOpenEditorText = options.readOpenEditorText || null;
     this.writeOpenEditorText = options.writeOpenEditorText || null;
     this.onBeforeWriteTextFile = options.onBeforeWriteTextFile || null;
+    this.onAfterWriteTextFile = options.onAfterWriteTextFile || null;
+    this.onWriteTextFileAborted = options.onWriteTextFileAborted || null;
     this.withWriteLock = typeof options.withWriteLock === 'function'
       ? options.withWriteLock
       : async (_safePath, fn) => await fn();
@@ -1925,32 +1929,46 @@ class AcpSessionClient extends EventEmitter {
     }
     await this.withWriteLock(safePath, async () => {
       const lockedPath = this._resolveAndVerifyWriteTarget(reqParams.path, safePath);
-      if (typeof this.onBeforeWriteTextFile === 'function') {
-        await this.onBeforeWriteTextFile(lockedPath, content);
-        this._resolveAndVerifyWriteTarget(reqParams.path, safePath);
-      }
-      let handledByEditor = false;
-      if (typeof this.writeOpenEditorText === 'function') {
-        handledByEditor = Boolean(await this.writeOpenEditorText(lockedPath, content));
-        if (!handledByEditor) {
+      let beforeWriteToken = undefined;
+      let writeSucceeded = false;
+      try {
+        if (typeof this.onBeforeWriteTextFile === 'function') {
+          beforeWriteToken = await this.onBeforeWriteTextFile(lockedPath, content);
           this._resolveAndVerifyWriteTarget(reqParams.path, safePath);
         }
-      }
-      if (!handledByEditor) {
-        fs.mkdirSync(path.dirname(lockedPath), { recursive: true });
-        const openFlags =
-          fs.constants.O_WRONLY |
-          fs.constants.O_CREAT |
-          fs.constants.O_TRUNC |
-          (fs.constants.O_NOFOLLOW || 0);
-        const fd = fs.openSync(lockedPath, openFlags, 0o666);
-        try {
-          fs.writeFileSync(fd, content, 'utf8');
-        } finally {
-          fs.closeSync(fd);
+        let handledByEditor = false;
+        if (typeof this.writeOpenEditorText === 'function') {
+          handledByEditor = Boolean(await this.writeOpenEditorText(lockedPath, content));
+          if (!handledByEditor) {
+            this._resolveAndVerifyWriteTarget(reqParams.path, safePath);
+          }
+        }
+        if (!handledByEditor) {
+          fs.mkdirSync(path.dirname(lockedPath), { recursive: true });
+          const openFlags =
+            fs.constants.O_WRONLY |
+            fs.constants.O_CREAT |
+            fs.constants.O_TRUNC |
+            (fs.constants.O_NOFOLLOW || 0);
+          const fd = fs.openSync(lockedPath, openFlags, 0o666);
+          try {
+            fs.writeFileSync(fd, content, 'utf8');
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        writeSucceeded = true;
+        if (typeof this.onAfterWriteTextFile === 'function') {
+          await this.onAfterWriteTextFile(lockedPath, content, beforeWriteToken);
+        }
+        this.emit('fileWritten', { path: lockedPath, content });
+      } finally {
+        if (!writeSucceeded && typeof this.onWriteTextFileAborted === 'function') {
+          try {
+            await this.onWriteTextFileAborted(lockedPath, beforeWriteToken);
+          } catch (_) {}
         }
       }
-      this.emit('fileWritten', { path: lockedPath });
     });
     return {};
   }

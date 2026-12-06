@@ -624,6 +624,8 @@ class AcpSessionManager extends EventEmitter {
 
     this._sessions = new Map();
     this._pathLocks = new Map();
+    this._pathWriteHistory = new Map();
+    this._nextWriteRev = 1;
     this._pendingPermissions = new Map();
     this._remoteSessionsCache = new Map();
     this._focusedSessionId = null;
@@ -1136,6 +1138,16 @@ class AcpSessionManager extends EventEmitter {
       return null;
     }
 
+    const wasConnected = Boolean(session.client && session.client.connected);
+    const explicitResumeProvided = Object.prototype.hasOwnProperty.call(opts, 'resumeSessionId');
+    const autoRestoreRemote = !opts.freshSession && !(opts.forceReconnect && wasConnected);
+    const resumeId = explicitResumeProvided
+      ? (opts.resumeSessionId ? String(opts.resumeSessionId) : '')
+      : (autoRestoreRemote && session.remoteSessionId ? String(session.remoteSessionId) : '');
+    const fallbackToNew = opts.fallbackToNew !== undefined
+      ? Boolean(opts.fallbackToNew)
+      : !explicitResumeProvided;
+
     let prevDisconnectPromise = null;
     if (opts.forceReconnect && (session.client || session.slotReserved || session._connectPromise)) {
       prevDisconnectPromise = this.disconnectSession(session.localId, {
@@ -1149,7 +1161,6 @@ class AcpSessionManager extends EventEmitter {
     if (opts.slotPreReserved && session.slotReserved) {
       session._slotGen = myGen;
     }
-    const resumeId = opts.resumeSessionId ? String(opts.resumeSessionId) : '';
     session._connectResumeId = resumeId;
 
     let syncVictimEvictionPromise = null;
@@ -1240,7 +1251,7 @@ class AcpSessionManager extends EventEmitter {
           withWriteLock: (safePath, fn) => this.withPathWriteLock(safePath, fn),
           onPermissionRequest: (params) => this._handlePermissionFromAgent(session.localId, params),
           onBeforeWriteTextFile: async (absPath) => {
-            await this._recordPreTurnSnapshot(session.localId, absPath);
+            const writeToken = await this._recordPreTurnSnapshot(session.localId, absPath, true);
             try {
               const safePath = resolveSafeWorkspacePath(workspaceRoot, absPath);
               session.writtenPaths.add(safePath);
@@ -1250,6 +1261,13 @@ class AcpSessionManager extends EventEmitter {
               }
               this.emitFleetChanged();
             } catch (_) {}
+            return writeToken;
+          },
+          onAfterWriteTextFile: async (absPath, writtenContent, writeToken) => {
+            this._recordPostTurnWrite(session.localId, absPath, writtenContent, writeToken);
+          },
+          onWriteTextFileAborted: async (absPath, writeToken) => {
+            this._abortInFlightTurnWrite(session.localId, absPath, writeToken);
           },
           readOpenEditorText: async (absPath) => {
             const openDoc = ((vscode.workspace && vscode.workspace.textDocuments) || []).find(
@@ -1406,8 +1424,8 @@ class AcpSessionManager extends EventEmitter {
         });
 
         session.client = client;
-        const connectArg = opts.resumeSessionId
-          ? { resumeSessionId: opts.resumeSessionId, fallbackToNew: opts.fallbackToNew === true }
+        const connectArg = resumeId
+          ? { resumeSessionId: resumeId, fallbackToNew }
           : {};
         const info = await client.connect(connectArg);
         if (myGen !== session.sessionGen || session.client !== client || this._disposed) {
@@ -1426,6 +1444,21 @@ class AcpSessionManager extends EventEmitter {
         client.loadedSession = Boolean(info && info.loadedSession);
         client.resumedMethod = info && info.resumedMethod ? info.resumedMethod : null;
         session.remoteSessionId = info.sessionId;
+        if (!opts.freshSession) {
+          if (client.loadedSession) {
+            session.pendingHandoffContext = '';
+          } else if (Array.isArray(session.turns) && session.turns.length > 0 && !session.pendingHandoffContext) {
+            session.pendingHandoffContext = this.sessionStore.buildHandoffContext({
+              localId: session.localId,
+              remoteSessionId: resumeId || session.remoteSessionId,
+              agentId: session.agentId,
+              title: session.title,
+              turns: session.turns,
+              createdAt: session.createdAt,
+              updatedAt: session.updatedAt,
+            });
+          }
+        }
         session.modes = info && info.modes ? info.modes : null;
         session.configOptions = Array.isArray(info.configOptions) ? info.configOptions : [];
         session.state = session.isPrompting ? 'running' : (session.unread ? 'completed_unread' : 'idle');
@@ -1709,9 +1742,10 @@ class AcpSessionManager extends EventEmitter {
     return readFileTextNoFollow(safePath);
   }
 
-  async _recordPreTurnSnapshot(localId, absPath) {
+  async _recordPreTurnSnapshot(localId, absPath, fromClient = false) {
     const session = this._sessions.get(String(localId || ''));
-    if (!session || !session.activeTurnId) return;
+    if (!session || !session.activeTurnId) return null;
+    const turnId = String(session.activeTurnId);
     const root = getWorkspaceRoot();
     let canonicalRoot;
     let safePath;
@@ -1719,19 +1753,26 @@ class AcpSessionManager extends EventEmitter {
       canonicalRoot = fs.realpathSync(root);
       safePath = resolveSafeWorkspacePath(root, absPath);
     } catch (_) {
-      return;
+      return null;
     }
-    let map = session.turnSnapshots.get(session.activeTurnId);
+    let map = session.turnSnapshots.get(turnId);
     if (!map) {
       map = new Map();
-      session.turnSnapshots.set(session.activeTurnId, map);
+      session.turnSnapshots.set(turnId, map);
       while (session.turnSnapshots.size > MAX_SNAPSHOT_TURNS) {
         const oldestKey = session.turnSnapshots.keys().next().value;
-        if (oldestKey === session.activeTurnId) break;
+        if (oldestKey === turnId) break;
         session.turnSnapshots.delete(oldestKey);
       }
     }
-    if (map.has(safePath)) return;
+    if (map.has(safePath)) {
+      const existing = map.get(safePath);
+      if (fromClient) {
+        existing.fromClient = true;
+        existing.inFlightCount = (existing.inFlightCount || 0) + 1;
+      }
+      return { turnId, safePath };
+    }
 
     const openDoc = ((vscode.workspace && vscode.workspace.textDocuments) || []).find(
       (d) => d && d.uri && d.uri.fsPath === safePath
@@ -1762,19 +1803,110 @@ class AcpSessionManager extends EventEmitter {
       created: !existed,
       undone: false,
       kept: false,
+      fromClient: Boolean(fromClient),
+      inFlightCount: fromClient ? 1 : 0,
+      writeCommitted: false,
+      writeRev: undefined,
+      afterContent: undefined,
     });
+    return { turnId, safePath };
+  }
+
+  _recordPostTurnWrite(localId, absPath, writtenContent, writeToken = null) {
+    const session = this._sessions.get(String(localId || ''));
+    const root = getWorkspaceRoot();
+    let safePath;
+    try {
+      safePath = (writeToken && writeToken.safePath) || resolveSafeWorkspacePath(root, absPath);
+    } catch (_) {
+      return;
+    }
+    const rev = this._nextWriteRev++;
+    let hist = this._pathWriteHistory.get(safePath);
+    if (!hist) {
+      hist = [];
+      this._pathWriteHistory.set(safePath, hist);
+    }
+    const turnId = writeToken && writeToken.turnId
+      ? String(writeToken.turnId)
+      : (session && session.activeTurnId ? String(session.activeTurnId) : null);
+    hist.push({
+      rev,
+      localId: String(localId || ''),
+      turnId,
+      undone: false,
+    });
+    if (hist.length > 256) {
+      hist.splice(0, hist.length - 256);
+    }
+    if (session && turnId) {
+      const map = session.turnSnapshots.get(turnId);
+      const entry = map ? map.get(safePath) : null;
+      if (entry) {
+        entry.inFlightCount = Math.max(0, (entry.inFlightCount || 0) - 1);
+        entry.afterContent = String(writtenContent ?? '');
+        entry.writeRev = rev;
+        entry.writeCommitted = true;
+        entry.undone = false;
+        if (session.activeTurnId !== turnId) {
+          const files = this._getTurnChangedFilesSummary(session, turnId);
+          const matchingTurn = session.turns.find((t) => t && t.id === turnId);
+          if (matchingTurn) {
+            matchingTurn.changedFiles = files;
+            this._persistSession(session);
+          }
+          this.emit('turnChanges', { localId: session.localId, turnId, files, undone: false });
+          this.emitFleetChanged();
+        }
+      }
+    }
+  }
+
+  _abortInFlightTurnWrite(localId, absPath, writeToken = null) {
+    const session = this._sessions.get(String(localId || ''));
+    if (!session) return;
+    const turnId = writeToken && writeToken.turnId
+      ? String(writeToken.turnId)
+      : (session.activeTurnId ? String(session.activeTurnId) : null);
+    if (!turnId) return;
+    let safePath;
+    try {
+      safePath = (writeToken && writeToken.safePath) || resolveSafeWorkspacePath(getWorkspaceRoot(), absPath);
+    } catch (_) {
+      return;
+    }
+    const map = session.turnSnapshots.get(turnId);
+    const entry = map ? map.get(safePath) : null;
+    if (!entry) return;
+    entry.inFlightCount = Math.max(0, (entry.inFlightCount || 0) - 1);
+    if (entry.fromClient && !entry.writeCommitted && entry.inFlightCount === 0) {
+      map.delete(safePath);
+      this._recomputeSessionWrittenPaths(session);
+      this.emitFleetChanged();
+    }
   }
 
   _capturePostTurnSnapshots(session, turnId) {
     if (!session) return;
     const map = session.turnSnapshots.get(String(turnId || ''));
     if (!map || map.size === 0) return;
-    for (const entry of map.values()) {
-      try {
-        entry.afterContent = this._readCurrentFileContent(entry.absPath);
-      } catch (_) {
-        entry.afterContent = undefined;
+    let deletedAny = false;
+    for (const [sp, entry] of Array.from(map.entries())) {
+      if (entry.fromClient === true && !entry.writeCommitted && !(entry.inFlightCount > 0)) {
+        map.delete(sp);
+        deletedAny = true;
+        continue;
       }
+      if (!entry.writeCommitted && !(entry.inFlightCount > 0) && entry.afterContent === undefined) {
+        try {
+          entry.afterContent = this._readCurrentFileContent(entry.absPath);
+        } catch (_) {
+          entry.afterContent = undefined;
+        }
+      }
+    }
+    if (deletedAny) {
+      this._recomputeSessionWrittenPaths(session);
     }
   }
 
@@ -1930,6 +2062,13 @@ class AcpSessionManager extends EventEmitter {
         if (stat && stat.isSymbolicLink()) {
           throw new Error('シンボリックリンクへの Undo は安全のため拒否しました: ' + safeRel);
         }
+        if (entry.writeRev !== undefined) {
+          const hist = this._pathWriteHistory.get(lockedPath) || [];
+          const hasNewerWrite = hist.some((rec) => !rec.undone && rec.rev > entry.writeRev);
+          if (hasNewerWrite) {
+            throw new Error('ターン終了後に別セッションでファイルが編集されているため元に戻せませんでした: ' + safeRel);
+          }
+        }
         if (entry.afterContent !== undefined) {
           const currentContent = this._readCurrentFileContent(lockedPath);
           if (currentContent !== entry.afterContent) {
@@ -1997,6 +2136,14 @@ class AcpSessionManager extends EventEmitter {
           fs.unlinkSync(safePath);
         }
         entry.undone = true;
+        const hist = this._pathWriteHistory.get(iterPath);
+        if (Array.isArray(hist)) {
+          for (const rec of hist) {
+            if (rec.localId === session.localId && rec.turnId === tid) {
+              rec.undone = true;
+            }
+          }
+        }
       }
       this._recomputeSessionWrittenPaths(session);
       const files = this._getTurnChangedFilesSummary(session, tid);
@@ -3184,6 +3331,7 @@ class AcpSessionManager extends EventEmitter {
     }
     await Promise.all(disposeTasks);
     this._sessions.clear();
+    this._pathWriteHistory.clear();
     this._pendingPermissions.clear();
     try {
       await this.sessionStore.flush();
@@ -3643,6 +3791,8 @@ class AcpChatViewProvider {
     this.webviewView = null;
     if (this.ownsSessionManager) {
       await this.sessionManager.dispose();
+    } else if (this.sessionManager) {
+      await this.sessionManager.setSidebarFocus(this.focusedSessionId, false);
     }
   }
 
@@ -4022,12 +4172,17 @@ class AcpChatViewProvider {
         }
         await this.sessionManager.disconnectSession(fid);
         if (focused) {
+          focused.remoteSessionId = null;
           focused.turns = [];
+          focused.turnSnapshots.clear();
+          focused.writtenPaths.clear();
+          focused.overlapFiles = [];
           focused.title = '';
           focused.pendingHandoffContext = '';
+          this.sessionManager._recomputeOverlaps();
         }
         this._post({ type: 'cleared' });
-        await this.sessionManager.connectSession(fid, { forceReconnect: true });
+        await this.sessionManager.connectSession(fid, { forceReconnect: true, freshSession: true });
         return;
       }
 
@@ -5956,6 +6111,16 @@ class AcpMissionControlPanel {
   _postState() {
     if (!this.panel || !this.sessionManager) return;
     this._syncPaneIds(null);
+    const activeIds = this._activePaneIds();
+    if (this.sessionManager._missionControlVisible) {
+      const curIds = this.sessionManager._missionControlPaneIds || [];
+      const changed =
+        curIds.length !== activeIds.length || curIds.some((id, idx) => id !== activeIds[idx]);
+      if (changed) {
+        this.sessionManager.setMissionControlVisibility(true, activeIds);
+        return;
+      }
+    }
     const fleet = this.sessionManager.getFleetStatusSummary();
     const agentsMap = getConfiguredAgents();
     const agents = Object.values(agentsMap).map((a) => ({
@@ -6059,6 +6224,7 @@ class AcpMissionControlPanel {
             targetAgentId: msg.targetAgentId,
           });
           this.paneSessionIds[0] = forked.localId;
+          this.sessionManager.setMissionControlVisibility(this.panel ? this.panel.visible !== false : true, this._activePaneIds());
           this._postState();
         }
         return;
@@ -6067,6 +6233,7 @@ class AcpMissionControlPanel {
         if (this.sessionManager && msg.localId) {
           const handed = await this.sessionManager.handoffSession(String(msg.localId), msg.targetAgentId);
           this.paneSessionIds[0] = handed.localId;
+          this.sessionManager.setMissionControlVisibility(this.panel ? this.panel.visible !== false : true, this._activePaneIds());
           this._postState();
         }
         return;
@@ -6122,6 +6289,9 @@ class AcpMissionControlPanel {
   dispose() {
     this._disposed = true;
     this._unbindManagerEvents();
+    if (this.sessionManager) {
+      this.sessionManager.setMissionControlVisibility(false, []);
+    }
     if (this.panel && !this.panel.disposed && typeof this.panel.dispose === 'function') {
       this.panel.dispose();
     }

@@ -3891,6 +3891,380 @@ test('P1 [Fix 7] Redacts secrets across overlapFiles, changedFiles, sessionTitle
   assert.equal('absPath' in focusedFleet.turns[focusedFleet.turns.length - 1].changedFiles[0], false);
 });
 
+test('Codex P1 [lock-dag] tracks per-turn actual writes under path lock and rejects undo after concurrent or ABA session writes while allowing sequential undo', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-p1-undo-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const sharedPath = path.join(workspace, 'shared.txt');
+  const abaPath = path.join(workspace, 'aba.txt');
+  fs.writeFileSync(sharedPath, 'ORIG_SHARED\n', 'utf8');
+  fs.writeFileSync(abaPath, 'ORIG_ABA\n', 'utf8');
+
+  const agentScript = createHubMockAgentScript(base, 'undo-race-agent.cjs');
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'alpha', globalValue: 'alpha' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'allowAll', globalValue: 'allowAll' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 4, globalValue: 4 };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [agentScript], env: { MOCK_RESUME: '1' } },
+                  beta: { label: 'Beta', command: process.execPath, args: [agentScript], env: { MOCK_RESUME: '1' } },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const sA = await manager.createSession({ agentId: 'alpha', permissionMode: 'allowAll', focus: true });
+  const sB = await manager.createSession({ agentId: 'beta', permissionMode: 'allowAll', focus: false });
+  const idA = sA.localId;
+  const idB = sB.localId;
+  await manager.connectSession(idA);
+  await manager.connectSession(idB);
+
+  // Scenario A: A writes BY_A and holds turn open; B overwrites BY_B and completes; A completes -> undoTurnChanges(A) MUST reject and keep BY_B
+  const flagA1 = path.join(base, 'hold-a1.flag');
+  const turnAPromise = manager.sendPrompt(idA, `WRITE_FILE:${sharedPath}:BY_A WAIT_FLAG:${flagA1}`);
+  await waitFor(() => fs.readFileSync(sharedPath, 'utf8') === 'BY_A\n', { label: 'A wrote BY_A' });
+
+  await manager.sendPrompt(idB, `WRITE_FILE:${sharedPath}:BY_B`);
+  assert.equal(fs.readFileSync(sharedPath, 'utf8'), 'BY_B\n');
+
+  fs.writeFileSync(flagA1, 'go', 'utf8');
+  await turnAPromise;
+  const turnsA1 = manager.getSessionSnapshot(idA).turns;
+  const turnIdA1 = turnsA1[turnsA1.length - 1].id;
+
+  await assert.rejects(
+    () => manager.undoTurnChanges(idA, turnIdA1),
+    (err) => err instanceof Error && err.message.length > 0,
+    'undoTurnChanges(A) must reject when B overwrote the file before A finished'
+  );
+  assert.equal(fs.readFileSync(sharedPath, 'utf8'), 'BY_B\n', 'B changes must remain intact after rejected A undo');
+
+  // Scenario B: ABA identical-bytes overwrite -> A cannot undo while B holds newer revision; once B undoes, A can undo cleanly
+  const flagA2 = path.join(base, 'hold-a2.flag');
+  const turnA2Promise = manager.sendPrompt(idA, `WRITE_FILE:${abaPath}:SAME WAIT_FLAG:${flagA2}`);
+  await waitFor(() => fs.readFileSync(abaPath, 'utf8') === 'SAME\n', { label: 'A wrote SAME' });
+
+  await manager.sendPrompt(idB, `WRITE_FILE:${abaPath}:SAME`);
+  const turnsB2 = manager.getSessionSnapshot(idB).turns;
+  const turnIdB2 = turnsB2[turnsB2.length - 1].id;
+
+  fs.writeFileSync(flagA2, 'go', 'utf8');
+  await turnA2Promise;
+  const turnsA2 = manager.getSessionSnapshot(idA).turns;
+  const turnIdA2 = turnsA2[turnsA2.length - 1].id;
+
+  await assert.rejects(
+    () => manager.undoTurnChanges(idA, turnIdA2),
+    (err) => err instanceof Error && err.message.length > 0,
+    'undoTurnChanges(A) must reject even on identical-bytes ABA overwrite while B holds newer write revision'
+  );
+
+  // Sequential LIFO undo: undo B first -> succeeds (restores SAME), then undo A -> succeeds (restores ORIG_ABA)
+  await manager.undoTurnChanges(idB, turnIdB2);
+  assert.equal(fs.readFileSync(abaPath, 'utf8'), 'SAME\n');
+  await manager.undoTurnChanges(idA, turnIdA2);
+  assert.equal(fs.readFileSync(abaPath, 'utf8'), 'ORIG_ABA\n');
+
+  // Scenario C: In-flight async writeOpenEditorText interrupted/finalized before resolving preserves turnId in _pathWriteHistory & Undo snapshot
+  const inFlightPath = path.join(workspace, 'inflight.txt');
+  fs.writeFileSync(inFlightPath, 'ORIG_INFLIGHT\n', 'utf8');
+  const rawB = manager._sessions.get(idB);
+  const origWriteOpenEditor = rawB.client.writeOpenEditorText;
+  let editorWriteStartedResolve;
+  const editorWriteStarted = new Promise((r) => { editorWriteStartedResolve = r; });
+  let releaseEditorWrite;
+  const editorWriteGate = new Promise((r) => { releaseEditorWrite = r; });
+  rawB.client.writeOpenEditorText = async (absPath, content) => {
+    editorWriteStartedResolve();
+    await editorWriteGate;
+    fs.writeFileSync(absPath, content, 'utf8');
+    return true;
+  };
+  const inFlightTurnP = manager.sendPrompt(idB, `WRITE_FILE:${inFlightPath}:COMMITTED_AFTER_INTERRUPT`);
+  await editorWriteStarted;
+
+  const interruptedTurnId = rawB.activeTurnId;
+  assert.ok(interruptedTurnId, 'activeTurnId must exist while writeOpenEditorText is in flight');
+  manager._finalizeActiveTurnAsInterrupted(rawB);
+  rawB.activeTurnId = null;
+  manager._capturePostTurnSnapshots(rawB, interruptedTurnId);
+  const canonicalInFlight = fs.realpathSync(inFlightPath);
+  assert.ok(
+    rawB.turnSnapshots.get(interruptedTurnId)?.has(canonicalInFlight),
+    '_capturePostTurnSnapshots must NOT prune an in-flight write entry'
+  );
+
+  releaseEditorWrite();
+  await inFlightTurnP;
+  rawB.client.writeOpenEditorText = origWriteOpenEditor;
+
+  const hist = manager._pathWriteHistory.get(canonicalInFlight) || [];
+  assert.ok(
+    hist.some((rec) => rec.localId === idB && rec.turnId === interruptedTurnId && !rec.undone),
+    '_pathWriteHistory must preserve non-null interruptedTurnId across async writeOpenEditorText'
+  );
+  await manager.undoTurnChanges(idB, interruptedTurnId);
+  assert.equal(fs.readFileSync(inFlightPath, 'utf8'), 'ORIG_INFLIGHT\n', 'Undo must restore beforeContent for write finished after turn interrupt');
+});
+
+test('Codex P1 [crash-recovery] restores hibernated/disconnected session context via session/resume or local_handoff across sendPrompt, Mission Control panes, and keeps newSession fresh', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-p1-restore-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const rpcLogPath = path.join(base, 'rpc-log.jsonl');
+  const loggingAgentScript = path.join(base, 'logging-agent.cjs');
+  fs.writeFileSync(loggingAgentScript, `'use strict';
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 1;
+const knownSessions = new Set();
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+function logRpc(entry) { fs.appendFileSync(${JSON.stringify(rpcLogPath)}, JSON.stringify(entry) + '\\n', 'utf8'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    const canResume = process.env.MOCK_RESUME === '1';
+    const canLoad = process.env.MOCK_LOAD === '1';
+    send({
+      jsonrpc: '2.0', id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: process.env.MOCK_LABEL || 'LogMock', version: '1.0.0' },
+        agentCapabilities: {
+          loadSession: canLoad,
+          sessionCapabilities: {
+            resume: canResume ? {} : undefined,
+            close: {},
+          },
+        },
+      },
+    });
+    return;
+  }
+  logRpc({ label: process.env.MOCK_LABEL || '', method, params });
+  if (method === 'session/new') {
+    const sid = (process.env.MOCK_LABEL || 's') + '-sess-' + (seq++) + '-' + process.pid;
+    knownSessions.add(sid);
+    send({ jsonrpc: '2.0', id, result: { sessionId: sid } });
+    return;
+  }
+  if (method === 'session/resume' || method === 'session/load') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: params.sessionId } });
+    return;
+  }
+  if (method === 'session/close') {
+    send({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const txt = (params.prompt || []).map((b) => b.text || '').join('\\n');
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reply:' + txt.slice(0, 30) } } },
+    });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+  const readRpcLog = () =>
+    fs.existsSync(rpcLogPath)
+      ? fs.readFileSync(rpcLogPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+      : [];
+
+  const sbPosted = [];
+  const mcPosted = [];
+  let sbListener = null;
+  let mcListener = null;
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'resumable', globalValue: 'resumable' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'ask', globalValue: 'ask' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 1, globalValue: 1 };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  resumable: {
+                    label: 'ResumableAgent',
+                    command: process.execPath,
+                    args: [loggingAgentScript],
+                    env: { MOCK_LABEL: 'resumable', MOCK_RESUME: '1', MOCK_LOAD: '0' },
+                  },
+                  noresume: {
+                    label: 'NoResumeAgent',
+                    command: process.execPath,
+                    args: [loggingAgentScript],
+                    env: { MOCK_LABEL: 'noresume', MOCK_RESUME: '0', MOCK_LOAD: '0' },
+                  },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: {
+      activeTextEditor: null,
+      showInformationMessage() {},
+      showErrorMessage() {},
+      createWebviewPanel() {
+        return {
+          disposed: false,
+          webview: {
+            cspSource: 'vscode-webview://mc',
+            html: '',
+            options: {},
+            postMessage(m) { mcPosted.push(m); },
+            onDidReceiveMessage(fn) { mcListener = fn; return { dispose() {} }; },
+          },
+          onDidChangeViewState() { return { dispose() {} }; },
+          onDidDispose() { return { dispose() {} }; },
+          reveal() {},
+          dispose() { this.disposed = true; },
+        };
+      },
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpChatViewProvider, AcpMissionControlPanel } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  const provider = new AcpChatViewProvider({ sessionManager: manager });
+  const mc = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(async () => {
+    mc.dispose();
+    await provider.dispose();
+    await manager.dispose();
+  });
+
+  provider.resolveWebviewView({
+    visible: true,
+    webview: {
+      cspSource: 'vscode-webview://sb',
+      html: '',
+      options: {},
+      postMessage(m) { sbPosted.push(m); },
+      onDidReceiveMessage(fn) { sbListener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Part 1: Resumable agent evicted via pool cap=1 -> focusSession + sendPrompt must issue session/resume with origRemoteId
+  const s1Id = provider._ensureFocusedSessionId();
+  await provider._handleWebviewMessage({ type: 'sendPrompt', text: 'Remember ALPHA_42' });
+  const origRemoteId = manager.getSessionSnapshot(s1Id).remoteSessionId;
+  assert.ok(origRemoteId, 'Session 1 must acquire a remoteSessionId');
+
+  // Create & focus Session 2 so Session 1 is no longer visible-protected and gets evicted on connect
+  const s2 = await manager.createSession({ agentId: 'noresume', focus: true });
+  await manager.connectSession(s2.localId);
+  assert.equal(manager.getSessionSnapshot(s1Id).connected, false, 'Session 1 must be evicted by pool cap 1');
+
+  const resumeCountBefore = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume').length;
+  await provider.focusSession(s1Id);
+  await provider._handleWebviewMessage({ type: 'sendPrompt', text: 'Followup after eviction' });
+  const resumeLogs = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume');
+  assert.equal(resumeLogs.length, resumeCountBefore + 1, 'sendPrompt on evicted resumable session must issue session/resume');
+  assert.equal(resumeLogs[resumeLogs.length - 1].params.sessionId, origRemoteId);
+  assert.equal(manager.getSessionSnapshot(s1Id).remoteSessionId, origRemoteId);
+
+  // Part 2: Non-resumable agent evicted -> Mission Control setPaneSession + sendPromptToPane must inject one-shot local_handoff context
+  const s3 = await manager.createSession({ agentId: 'noresume', focus: true });
+  await manager.sendPrompt(s3.localId, 'Remember BETA_99');
+
+  const s4 = await manager.createSession({ agentId: 'resumable', focus: true });
+  await manager.connectSession(s4.localId);
+  assert.equal(manager.getSessionSnapshot(s3.localId).connected, false, 'Session 3 must be evicted by pool cap 1');
+
+  // Move Sidebar focus onto already-disconnected s1 so s4 is no longer visible-protected when MC opens s3 under cap=1
+  await provider.focusSession(s1Id);
+  await mc.openOrReveal({ mode: 'single' });
+  await mcListener({ type: 'setPaneSession', paneIndex: 0, localId: s3.localId });
+  await mcListener({ type: 'sendPromptToPane', localId: s3.localId, text: 'Continue in MC' });
+  await mcListener({ type: 'sendPromptToPane', localId: s3.localId, text: 'Second in MC' });
+
+  const noresumePrompts = readRpcLog().filter((e) => e.label === 'noresume' && e.method === 'session/prompt');
+  const mcFirstPromptText = (noresumePrompts[noresumePrompts.length - 2].params.prompt || []).map((b) => b.text || '').join('\n');
+  const mcSecondPromptText = (noresumePrompts[noresumePrompts.length - 1].params.prompt || []).map((b) => b.text || '').join('\n');
+  assert.match(mcFirstPromptText, /\[Previous conversation context\]/, 'First prompt after hibernation without resume/load must inject handoff context');
+  assert.match(mcFirstPromptText, /Remember BETA_99/, 'Handoff context must carry prior transcript');
+  assert.equal(mcSecondPromptText.includes('[Previous conversation context]'), false, 'Handoff context must only be injected once');
+
+  // Closing MC releases pane lock so we can test Sidebar newSession cleanly
+  mc.dispose();
+  const resumeBeforeNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume').length;
+  const newBeforeNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/new').length;
+  await provider.focusSession(s1Id);
+  await sbListener({ type: 'newSession' });
+  const resumeAfterNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume').length;
+  const newAfterNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/new').length;
+  assert.equal(resumeAfterNew, resumeBeforeNew, 'newSession must NOT resume old remoteSessionId');
+  assert.equal(newAfterNew, newBeforeNew + 1, 'newSession must start a fresh session/new');
+  assert.equal(manager._sessions.get(s1Id).pendingHandoffContext, '', 'newSession must leave pendingHandoffContext empty');
+
+  // Shared-manager AcpChatViewProvider.dispose() clears _sidebarVisible, and MC forkSession unpins replaced session so sendPromptToPane under cap=1 succeeds
+  await provider.dispose();
+  assert.equal(manager._sidebarVisible, false, 'AcpChatViewProvider.dispose with shared manager must clear _sidebarVisible');
+  const mc2 = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(() => mc2.dispose());
+  await mc2.openOrReveal({ mode: 'single', focusSessionId: s1Id });
+  assert.equal(manager._missionControlPaneIds.includes(s1Id), true);
+  await mcListener({ type: 'forkSession', localId: s1Id, targetAgentId: 'noresume' });
+  const forkedId = mc2.paneSessionIds[0];
+  assert.notEqual(forkedId, s1Id);
+  assert.deepEqual(manager._missionControlPaneIds, [forkedId], 'MC forkSession must unpin replaced session in _missionControlPaneIds');
+  await mcListener({ type: 'sendPromptToPane', localId: forkedId, text: 'Prompt forked pane under cap=1' });
+  assert.equal(manager.getSessionSnapshot(s1Id).connected, false, 'Replaced s1 must be evicted when forked pane connects under cap=1');
+  assert.equal(manager.getSessionSnapshot(forkedId).connected, true, 'Forked pane must connect cleanly without POOL_CAPACITY_EXCEEDED');
+});
+
+
 
 
 
