@@ -1,0 +1,683 @@
+#!/usr/bin/env bash
+# Modular, truthful real-device verification harness for XREAL AURA (Epic #17, #18-#27).
+# Run inside KuCode's PRoot Debian ARM64 environment (terminal or ACP chat).
+#
+# Guarantees:
+# - Never installs or downloads unreviewed third-party SDK binaries automatically.
+# - Never uninstalls, clears, or targets Stable KuCode (dev.koduki.kucode).
+# - Never logs KUCODE_ADMIN_TOKEN or connection tokens.
+# - Truthfulness invariant (spec.md §5.5): unexecuted checks and all manual XR gates
+#   are explicitly recorded as NOT RUN in SUMMARY.md and results.json.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPORT_SCRIPT="$ROOT/scripts/aura-verify-report.mjs"
+
+PHASES="all"
+OUT_DIR=""
+CREATE_SENTINELS=false
+VERIFY_SENTINELS=false
+INTERACTIVE_INSTALL=false
+SKIP_GRADLE=false
+EXPLICIT_AAPT2="${KUCODE_AAPT2:-}"
+SENTINEL_MANIFEST="${KUCODE_SENTINEL_MANIFEST:-$HOME/.kucode-accept-sentinel-manifest.json}"
+
+usage() {
+  cat <<'EOF'
+Usage: bash scripts/aura-real-device-verify.sh [options]
+
+Options:
+  --phase <list>          Comma-separated phases or 'all' (default: all)
+                          Phases: preflight,persistence,build,bridge,languages,observability
+  --out <dir>             Output evidence directory
+                          (default: $HOME/kucode-self-host-evidence/verify-<UTC>)
+  --create-sentinels      Create persistence sentinel files before an APK update (#19)
+  --verify-sentinels      Verify existing persistence sentinel files after an APK update (#19)
+  --interactive-install   Run interactive Dev APK install + Android UI confirmation + launch (#22)
+  --skip-gradle           Skip Gradle unit/medium/release tests & assembleDebug (marks NOT RUN)
+  --aapt2 <path>          Explicit native aarch64 aapt2 binary path (overrides auto-detection)
+  -h, --help              Show this help message
+
+Examples:
+  # 1. Before upgrading KuCode Stable APK (records persistence sentinels for #19):
+  bash scripts/aura-real-device-verify.sh --phase preflight,persistence --create-sentinels
+
+  # 2. After upgrading KuCode to v0.10.5 (verifies persistence + full automated suite):
+  bash scripts/aura-real-device-verify.sh --verify-sentinels
+
+  # 3. Full automated suite + interactive Dev APK install/launch (requires Unknown Apps ON):
+  bash scripts/aura-real-device-verify.sh --verify-sentinels --interactive-install
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --phase)
+      [[ $# -ge 2 ]] || { echo "ERROR: --phase requires a value" >&2; exit 1; }
+      PHASES="$2"
+      shift 2
+      ;;
+    --phase=*)
+      PHASES="${1#*=}"
+      shift
+      ;;
+    --out)
+      [[ $# -ge 2 ]] || { echo "ERROR: --out requires a value" >&2; exit 1; }
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --out=*)
+      OUT_DIR="${1#*=}"
+      shift
+      ;;
+    --create-sentinels)
+      CREATE_SENTINELS=true
+      shift
+      ;;
+    --verify-sentinels)
+      VERIFY_SENTINELS=true
+      shift
+      ;;
+    --interactive-install)
+      INTERACTIVE_INSTALL=true
+      shift
+      ;;
+    --skip-gradle)
+      SKIP_GRADLE=true
+      shift
+      ;;
+    --aapt2)
+      [[ $# -ge 2 ]] || { echo "ERROR: --aapt2 requires a value" >&2; exit 1; }
+      EXPLICIT_AAPT2="$2"
+      shift 2
+      ;;
+    --aapt2=*)
+      EXPLICIT_AAPT2="${1#*=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$CREATE_SENTINELS" == true && "$VERIFY_SENTINELS" == true ]]; then
+  echo "ERROR: --create-sentinels and --verify-sentinels are mutually exclusive." >&2
+  exit 1
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "ERROR: node is required to run aura-real-device-verify.sh" >&2
+  exit 2
+fi
+
+if [[ -z "$OUT_DIR" ]]; then
+  OUT_DIR="$HOME/kucode-self-host-evidence/verify-$(date -u +%Y%m%dT%H%M%SZ)"
+fi
+OUT_DIR="$(node -e 'const path=require("node:path"); console.log(path.resolve(process.argv[1]));' "$OUT_DIR")"
+mkdir -p "$OUT_DIR/logs" "$OUT_DIR/junit-highlights"
+
+RESULTS_JSONL="$OUT_DIR/results.jsonl"
+: > "$RESULTS_JSONL"
+
+OVERALL_FAILED=0
+
+phase_enabled() {
+  local target="$1"
+  [[ "$PHASES" == "all" ]] && return 0
+  case ",$PHASES," in
+    *",$target,"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+record_check() {
+  local id="$1"
+  local phase="$2"
+  local issues_csv="$3"
+  local status="$4"
+  local duration="$5"
+  local detail="$6"
+  if [[ "$status" == "FAIL" ]]; then
+    OVERALL_FAILED=1
+  fi
+  node -e '
+    const fs = require("node:fs");
+    const [file, id, phase, issuesCsv, status, duration, detail] = process.argv.slice(1);
+    const issues = issuesCsv ? issuesCsv.split(",").map(Number).filter(Number.isFinite) : [];
+    const rec = { id, phase, issues, status, durationSec: Number(duration) || 0, detail };
+    fs.appendFileSync(file, JSON.stringify(rec) + "\n", "utf8");
+  ' "$RESULTS_JSONL" "$id" "$phase" "$issues_csv" "$status" "$duration" "$detail"
+  printf '[aura-verify] [%-7s] %-28s (%ss) %s\n' "$status" "$id" "$duration" "$detail"
+}
+
+write_meta() {
+  local arch="$1"
+  local kernel="$2"
+  local head_sha="$3"
+  node -e '
+    const fs = require("node:fs");
+    const [file, arch, kernel, gitHead, phasesRequested] = process.argv.slice(1);
+    fs.writeFileSync(file, JSON.stringify({ arch, kernel, gitHead, phasesRequested }, null, 2) + "\n", "utf8");
+  ' "$OUT_DIR/meta.json" "$arch" "$kernel" "$head_sha" "$PHASES"
+}
+
+is_aarch64_elf() {
+  local bin="$1"
+  [[ -n "$bin" && -x "$bin" && -f "$bin" ]] || return 1
+  node -e '
+    const fs = require("node:fs");
+    try {
+      const real = fs.realpathSync(process.argv[1]);
+      const fd = fs.openSync(real, "r");
+      try {
+        const h = Buffer.alloc(20);
+        const n = fs.readSync(fd, h, 0, 20, 0);
+        if (n === 20 && h[0] === 0x7f && h[1] === 69 && h[2] === 76 && h[3] === 70 && h[4] === 2 && h[5] === 1 && h.readUInt16LE(18) === 183) {
+          process.exit(0);
+        }
+      } finally { fs.closeSync(fd); }
+    } catch {}
+    process.exit(1);
+  ' "$bin"
+}
+
+find_native_build_tool() {
+  local tool_name="$1"
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+  [[ -d "$sdk/build-tools" ]] || return 1
+  local candidate
+  while IFS= read -r candidate; do
+    if is_aarch64_elf "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done < <(find "$sdk/build-tools" -maxdepth 2 -type f -name "$tool_name" 2>/dev/null | sort -rV)
+  return 1
+}
+
+ARCH="$(uname -m)"
+KERNEL="$(uname -srm)"
+GIT_HEAD="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+write_meta "$ARCH" "$KERNEL" "$GIT_HEAD"
+
+echo "[aura-verify] Evidence directory: $OUT_DIR"
+echo "[aura-verify] Host: $KERNEL | HEAD: $GIT_HEAD | Phases: $PHASES"
+
+if [[ "$ARCH" != "aarch64" && "$ARCH" != "arm64" ]]; then
+  record_check "env-arch" "preflight" "17,18,27" "NOT RUN" 0 "Native ARM64 XREAL AURA required (detected $ARCH)"
+  node "$REPORT_SCRIPT" "$OUT_DIR"
+  echo "[aura-verify] NOT RUN: Physical XREAL AURA ARM64 environment required (detected $ARCH)."
+  exit 2
+fi
+
+record_check "env-arch" "preflight" "17,18,27" "PASS" 0 "Running on $KERNEL"
+
+# ---------------------------------------------------------------------------
+# Phase 1: preflight (#18, #21, #22)
+# ---------------------------------------------------------------------------
+CAN_INSTALL="false"
+if phase_enabled "preflight"; then
+  # 1a. kucode android capabilities
+  t0="$SECONDS"
+  if command -v kucode >/dev/null 2>&1; then
+    if kucode android capabilities > "$OUT_DIR/android-capabilities.json" 2>"$OUT_DIR/logs/capabilities.err"; then
+      cap_summary="$(node -e '
+        const fs = require("node:fs");
+        const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        if (c.version !== 1) process.exit(1);
+        console.log(`pkg=${c.packageName} canInstall=${c.canInstall} notifications=${c.notifications}`);
+      ' "$OUT_DIR/android-capabilities.json" 2>/dev/null)"
+      if [[ -n "$cap_summary" ]]; then
+        CAN_INSTALL="$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); console.log(c.canInstall===true?"true":"false");' "$OUT_DIR/android-capabilities.json")"
+        record_check "kucode-capabilities" "preflight" "17,22,24,27" "PASS" "$((SECONDS - t0))" "$cap_summary"
+      else
+        record_check "kucode-capabilities" "preflight" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "Invalid capabilities JSON (see logs/capabilities.err)"
+      fi
+    else
+      record_check "kucode-capabilities" "preflight" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "kucode android capabilities failed (host bridge unavailable?)"
+    fi
+  else
+    record_check "kucode-capabilities" "preflight" "17,22,24,27" "NOT RUN" 0 "kucode CLI not found on PATH"
+  fi
+
+  # 1b. kucode sdk doctor
+  t0="$SECONDS"
+  if command -v kucode >/dev/null 2>&1; then
+    doc_rc=0
+    kucode sdk doctor > "$OUT_DIR/sdk-doctor.json" 2>"$OUT_DIR/logs/sdk-doctor.err" || doc_rc=$?
+    doc_eval_rc=0
+    doc_detail="$(node -e '
+      const fs = require("node:fs");
+      try {
+        const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const nonArm = [...Object.values(d.tools || {}), ...Object.values(d.buildTools || {}).flatMap(v => Object.values(v || {}))]
+          .filter(x => x && x.abi === "non-aarch64-elf").length;
+        console.log(`arch=${d.architecture} javaHome=${d.javaHome} platforms=${(d.platforms || []).join(",")} nonArm64=${nonArm}`);
+        if (d.architecture !== "arm64" || nonArm > 0 || !d.javaHome || d.javaHome === "unknown") process.exit(1);
+      } catch (e) { console.log("unparseable sdk-doctor.json"); process.exit(1); }
+    ' "$OUT_DIR/sdk-doctor.json")" || doc_eval_rc=$?
+    if [[ "$doc_rc" -eq 0 && "$doc_eval_rc" -eq 0 ]]; then
+      record_check "sdk-doctor" "preflight" "17,18,21,27" "PASS" "$((SECONDS - t0))" "$doc_detail"
+    else
+      record_check "sdk-doctor" "preflight" "17,18,21,27" "FAIL" "$((SECONDS - t0))" "exit=$doc_rc ($doc_detail)"
+    fi
+  else
+    record_check "sdk-doctor" "preflight" "17,18,21,27" "NOT RUN" 0 "kucode CLI not found on PATH"
+  fi
+
+  # 1c. Login vs non-login shell PATH ordering & JAVA_HOME parity (#21)
+  t0="$SECONDS"
+  login_env="$(bash -lc 'printf "%s\n%s\n" "${PATH:-}" "${JAVA_HOME:-}"' 2>/dev/null || true)"
+  nonlogin_env="$(bash -ic 'printf "%s\n%s\n" "${PATH:-}" "${JAVA_HOME:-}"' 2>/dev/null || true)"
+  path_check_out="$(node -e '
+    const [loginRaw, nonLoginRaw] = process.argv.slice(1);
+    const parse = (raw) => {
+      const lines = raw.split(/\r?\n/);
+      return { p: lines[0] || "", jh: lines[1] || "" };
+    };
+    const a = parse(loginRaw);
+    const b = parse(nonLoginRaw);
+    const checkOrder = (pStr, label) => {
+      const parts = pStr.split(":");
+      const sysIdx = Math.min(
+        parts.indexOf("/usr/local/bin") >= 0 ? parts.indexOf("/usr/local/bin") : Infinity,
+        parts.indexOf("/usr/bin") >= 0 ? parts.indexOf("/usr/bin") : Infinity,
+      );
+      const localIdx = parts.findIndex((x) => x.endsWith("/.local/bin"));
+      if (localIdx < 0 || localIdx > sysIdx) return `${label}: ~/.local/bin not ahead of system bin`;
+      return "";
+    };
+    const errs = [checkOrder(a.p, "login"), checkOrder(b.p, "non-login")].filter(Boolean);
+    if (errs.length > 0) { console.log("FAIL:" + errs.join("; ")); process.exit(1); }
+    console.log(`PASS:loginJavaHome=${a.jh || "unset"} nonLoginJavaHome=${b.jh || "unset"}`);
+  ' "$login_env" "$nonlogin_env" 2>&1)"
+  if [[ $? -eq 0 ]]; then
+    record_check "shell-path-parity" "preflight" "17,21,27" "PASS" "$((SECONDS - t0))" "${path_check_out#PASS:}"
+  else
+    record_check "shell-path-parity" "preflight" "17,21,27" "FAIL" "$((SECONDS - t0))" "${path_check_out#FAIL:}"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 2: persistence (#19 SH-02)
+# ---------------------------------------------------------------------------
+if phase_enabled "persistence"; then
+  t0="$SECONDS"
+  if [[ "$CREATE_SENTINELS" == true ]]; then
+    sentinel_res="$(node -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const crypto = require("node:crypto");
+      const { execSync } = require("node:child_process");
+      const [manifestPath] = process.argv.slice(1);
+      const home = process.env.HOME || "/root";
+      const xdgCache = process.env.XDG_CACHE_HOME || path.join(home, ".cache");
+      const token = "kucode-sentinel-" + crypto.randomBytes(8).toString("hex");
+      const targets = [
+        path.join(home, ".kucode-accept-sentinel"),
+        "/workspace/.kucode-accept-sentinel",
+        path.join(xdgCache, "kucode-accept-sentinel"),
+      ];
+      const created = [];
+      for (const file of targets) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, token + "\n", "utf8");
+        created.push({ path: file, token });
+      }
+      let dpkgCount = 0;
+      try {
+        dpkgCount = execSync("dpkg-query -W -f=\"${Package}\\n\" 2>/dev/null | wc -l", { encoding: "utf8" }).trim();
+      } catch {}
+      const manifest = { createdAtUtc: new Date().toISOString(), token, dpkgCount: Number(dpkgCount) || 0, files: created };
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+      console.log(`Created ${created.length} sentinels (dpkgCount=${manifest.dpkgCount}); upgrade APK then re-run with --verify-sentinels`);
+    ' "$SENTINEL_MANIFEST" 2>&1)"
+    if [[ $? -eq 0 ]]; then
+      cp "$SENTINEL_MANIFEST" "$OUT_DIR/persistence-sentinels.json" 2>/dev/null || true
+      record_check "persistence-sentinels" "persistence" "17,19,27" "NOT RUN" "$((SECONDS - t0))" "$sentinel_res"
+    else
+      record_check "persistence-sentinels" "persistence" "17,19,27" "FAIL" "$((SECONDS - t0))" "$sentinel_res"
+    fi
+  elif [[ "$VERIFY_SENTINELS" == true || -f "$SENTINEL_MANIFEST" ]]; then
+    if [[ ! -f "$SENTINEL_MANIFEST" ]]; then
+      record_check "persistence-sentinels" "persistence" "17,19,27" "NOT RUN" 0 "No sentinel manifest at $SENTINEL_MANIFEST (run --create-sentinels before APK upgrade)"
+    else
+      verify_res="$(node -e '
+        const fs = require("node:fs");
+        const { execSync } = require("node:child_process");
+        const [manifestPath] = process.argv.slice(1);
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+          console.log("Sentinel manifest contains no files to verify");
+          process.exit(1);
+        }
+        const missing = [];
+        for (const item of manifest.files || []) {
+          if (!fs.existsSync(item.path)) { missing.push(item.path + " (missing)"); continue; }
+          const actual = fs.readFileSync(item.path, "utf8").trim();
+          if (actual !== item.token) missing.push(item.path + " (content mismatch)");
+        }
+        let dpkgNow = 0;
+        try {
+          dpkgNow = Number(execSync("dpkg-query -W -f=\"${Package}\\n\" 2>/dev/null | wc -l", { encoding: "utf8" }).trim()) || 0;
+        } catch {}
+        if (missing.length > 0) {
+          console.log("Missing/mismatched sentinels: " + missing.join(", "));
+          process.exit(1);
+        }
+        console.log(`All ${(manifest.files || []).length} sentinels preserved since ${manifest.createdAtUtc} (dpkg ${manifest.dpkgCount} -> ${dpkgNow})`);
+      ' "$SENTINEL_MANIFEST" 2>&1)"
+      rc=$?
+      cp "$SENTINEL_MANIFEST" "$OUT_DIR/persistence-sentinels.json" 2>/dev/null || true
+      if [[ "$rc" -eq 0 ]]; then
+        record_check "persistence-sentinels" "persistence" "17,19,27" "PASS" "$((SECONDS - t0))" "$verify_res"
+      else
+        record_check "persistence-sentinels" "persistence" "17,19,27" "FAIL" "$((SECONDS - t0))" "$verify_res"
+      fi
+    fi
+  else
+    record_check "persistence-sentinels" "persistence" "17,19,27" "NOT RUN" 0 "Pass --create-sentinels before APK upgrade and --verify-sentinels after"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 3: build (#18, #23, #25, #27)
+# ---------------------------------------------------------------------------
+BUILT_APK="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+if phase_enabled "build"; then
+  # 3a. Guards
+  t0="$SECONDS"
+  if (cd "$ROOT" && node scripts/guards/run-all-guards.mjs) >"$OUT_DIR/logs/guards.log" 2>&1; then
+    record_check "guards" "build" "27" "PASS" "$((SECONDS - t0))" "$(tail -n 1 "$OUT_DIR/logs/guards.log")"
+  else
+    record_check "guards" "build" "27" "FAIL" "$((SECONDS - t0))" "Guard violations detected (see logs/guards.log)"
+  fi
+
+  # 3b. Node clean-room oracles
+  t0="$SECONDS"
+  if (cd "$ROOT" && node scripts/guards/run-oracle-tests.mjs --require-non-empty) >"$OUT_DIR/logs/oracles-node.log" 2>&1; then
+    record_check "oracles-node" "build" "27" "PASS" "$((SECONDS - t0))" "$(tail -n 1 "$OUT_DIR/logs/oracles-node.log")"
+  else
+    record_check "oracles-node" "build" "27" "FAIL" "$((SECONDS - t0))" "Oracle failures detected (see logs/oracles-node.log)"
+  fi
+
+  # 3c. Runtime assets lock fetch & verify
+  t0="$SECONDS"
+  if [[ -f "$ROOT/runtime-assets.lock.json" ]] && command -v python3 >/dev/null 2>&1; then
+    cp "$ROOT/runtime-assets.lock.json" "$OUT_DIR/runtime-assets.lock.json"
+    if python3 "$ROOT/scripts/runtime-assets.py" fetch --lock "$ROOT/runtime-assets.lock.json" >"$OUT_DIR/logs/runtime-assets.log" 2>&1; then
+      record_check "runtime-assets" "build" "18,27" "PASS" "$((SECONDS - t0))" "Verified runtime-assets.lock.json SHA-256 & 16KB ELF alignment"
+    else
+      record_check "runtime-assets" "build" "18,27" "FAIL" "$((SECONDS - t0))" "runtime-assets fetch failed (see logs/runtime-assets.log)"
+    fi
+  else
+    record_check "runtime-assets" "build" "18,27" "NOT RUN" 0 "runtime-assets.lock.json or python3 missing"
+  fi
+
+  # 3d. Python tests
+  t0="$SECONDS"
+  if command -v python3 >/dev/null 2>&1; then
+    if python3 -m unittest discover -s "$ROOT/tests" -p test_runtime_assets.py -v >"$OUT_DIR/logs/python-tests.log" 2>&1; then
+      record_check "python-tests" "build" "27" "PASS" "$((SECONDS - t0))" "test_runtime_assets.py passed"
+    else
+      record_check "python-tests" "build" "27" "FAIL" "$((SECONDS - t0))" "Python tests failed (see logs/python-tests.log)"
+    fi
+  else
+    record_check "python-tests" "build" "27" "NOT RUN" 0 "python3 not found"
+  fi
+
+  # 3e. Node tests (strictly serial — never concurrent with Gradle!)
+  t0="$SECONDS"
+  if (cd "$ROOT" && node --test tests/*.test.cjs) >"$OUT_DIR/logs/node-tests.log" 2>&1; then
+    record_check "node-tests" "build" "23,27" "PASS" "$((SECONDS - t0))" "tests/*.test.cjs passed"
+  else
+    record_check "node-tests" "build" "23,27" "FAIL" "$((SECONDS - t0))" "Node tests failed (see logs/node-tests.log)"
+  fi
+
+  # 3f. Gradle Debug + Medium + Release unit tests + assembleDebug
+  if [[ "$SKIP_GRADLE" == true ]]; then
+    record_check "gradle-build-and-tests" "build" "17,18,23,25,27" "NOT RUN" 0 "Skipped via --skip-gradle"
+    record_check "apk-verify" "build" "17,18,27" "NOT RUN" 0 "Skipped via --skip-gradle"
+  else
+    t0="$SECONDS"
+    AAPT2_BIN=""
+    if [[ -n "$EXPLICIT_AAPT2" ]] && is_aarch64_elf "$EXPLICIT_AAPT2"; then
+      AAPT2_BIN="$EXPLICIT_AAPT2"
+    elif detected="$(find_native_build_tool aapt2)"; then
+      AAPT2_BIN="$detected"
+    fi
+
+    gradle_args=(:app:testDebugUnitTest :app:testDebugMediumUnitTest :app:testReleaseUnitTest :app:assembleDebug --no-daemon --max-workers=2 --console=plain)
+    if [[ -n "$AAPT2_BIN" ]]; then
+      gradle_args+=("-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN")
+    fi
+
+    gradle_rc=0
+    if command -v kucode >/dev/null 2>&1; then
+      (cd "$ROOT/android" && kucode build -- ./gradlew "${gradle_args[@]}") >"$OUT_DIR/logs/gradle.log" 2>&1 || gradle_rc=$?
+    else
+      (cd "$ROOT/android" && ./gradlew "${gradle_args[@]}") >"$OUT_DIR/logs/gradle.log" 2>&1 || gradle_rc=$?
+    fi
+
+    # Copy key JUnit XML highlights (BundledArchiveExtractionTest & PosixShellExecutorTest)
+    for xml in \
+      "$ROOT/android/app/build/test-results/testDebugMediumUnitTest/TEST-dev.koduki.kucode.BundledArchiveExtractionTest.xml" \
+      "$ROOT/android/app/build/test-results/testDebugMediumUnitTest/TEST-dev.koduki.kucode.PosixShellExecutorTest.xml" \
+      "$ROOT/android/app/build/test-results/testDebugMediumUnitTest/TEST-dev.koduki.kucode.oracle.SelfHostProotAndShellCleanupMediumOracleTest.xml" \
+      "$ROOT/android/app/build/test-results/testDebugUnitTest/TEST-dev.koduki.kucode.PosixShellExecutorTest.xml"; do
+      if [[ -f "$xml" ]]; then
+        base_variant="$(basename "$(dirname "$xml")")"
+        cp "$xml" "$OUT_DIR/junit-highlights/${base_variant}-$(basename "$xml")"
+      fi
+    done
+
+    if [[ "$gradle_rc" -eq 0 && -f "$BUILT_APK" ]]; then
+      record_check "gradle-build-and-tests" "build" "17,18,23,25,27" "PASS" "$((SECONDS - t0))" "Debug/Medium/Release tests + assembleDebug passed (aapt2=${AAPT2_BIN:-default})"
+    else
+      record_check "gradle-build-and-tests" "build" "17,18,23,25,27" "FAIL" "$((SECONDS - t0))" "Gradle exited $gradle_rc (see logs/gradle.log)"
+    fi
+
+    # 3g. APK checksum + 16KB zipalign + apksigner verification
+    t0="$SECONDS"
+    if [[ -f "$BUILT_APK" ]]; then
+      sha256sum "$BUILT_APK" > "$OUT_DIR/apk.sha256"
+      verify_notes=("sha256=$(awk '{print substr($1,1,16)}' "$OUT_DIR/apk.sha256")...")
+      apk_failed=false
+      apk_incomplete=false
+
+      if zipalign_bin="$(find_native_build_tool zipalign)"; then
+        if "$zipalign_bin" -c -P 16 4 "$BUILT_APK" >"$OUT_DIR/logs/zipalign.log" 2>&1; then
+          verify_notes+=("zipalign-16KB=PASS")
+        else
+          verify_notes+=("zipalign-16KB=FAIL")
+          apk_failed=true
+        fi
+      else
+        verify_notes+=("zipalign-16KB=NOT_RUN(no aarch64 zipalign)")
+        apk_incomplete=true
+      fi
+
+      apksigner_bin="$(find "${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -rV | head -n 1 || true)"
+      if [[ -n "$apksigner_bin" && -x "$apksigner_bin" ]]; then
+        if "$apksigner_bin" verify --verbose "$BUILT_APK" >"$OUT_DIR/logs/apksigner.log" 2>&1; then
+          verify_notes+=("apksigner=PASS")
+        else
+          verify_notes+=("apksigner=FAIL")
+          apk_failed=true
+        fi
+      else
+        verify_notes+=("apksigner=NOT_RUN")
+        apk_incomplete=true
+      fi
+
+      if [[ "$apk_failed" == true ]]; then
+        record_check "apk-verify" "build" "17,18,27" "FAIL" "$((SECONDS - t0))" "${verify_notes[*]}"
+      elif [[ "$apk_incomplete" == true ]]; then
+        record_check "apk-verify" "build" "17,18,27" "NOT RUN" "$((SECONDS - t0))" "${verify_notes[*]}"
+      else
+        record_check "apk-verify" "build" "17,18,27" "PASS" "$((SECONDS - t0))" "${verify_notes[*]}"
+      fi
+    else
+      record_check "apk-verify" "build" "17,18,27" "NOT RUN" 0 "Debug APK not found at $BUILT_APK"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 4: bridge (#22 SH-05, #24 SH-07, #27 SH-10)
+# ---------------------------------------------------------------------------
+if phase_enabled "bridge"; then
+  # 4a. Safe negative boundary check: refuse APK outside /workspace and $HOME
+  t0="$SECONDS"
+  if command -v kucode >/dev/null 2>&1; then
+    refusal_rc=0
+    kucode android install /etc/hosts dev.koduki.kucode.debug >"$OUT_DIR/logs/bridge-invalid-path.json" 2>&1 || refusal_rc=$?
+    refusal_status="$(node -e '
+      const fs = require("node:fs");
+      const raw = fs.readFileSync(process.argv[1], "utf8").trim();
+      try {
+        const j = JSON.parse(raw);
+        const msg = String(j.message || "");
+        if (/host bridge unavailable|timed out|ECONNREFUSED|ECONNRESET/i.test(msg)) {
+          console.log("NOT_RUN:" + msg);
+        } else if (j.version === 1 && j.state === "failed") {
+          console.log("PASS:" + (msg || "rejected out-of-scope path"));
+        } else {
+          console.log("FAIL:unexpected response state=" + j.state);
+        }
+      } catch {
+        console.log("NOT_RUN:non-JSON CLI response");
+      }
+    ' "$OUT_DIR/logs/bridge-invalid-path.json")"
+    if [[ "$refusal_rc" -ne 0 && "$refusal_status" == PASS:* ]]; then
+      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "PASS" "$((SECONDS - t0))" "Host bridge rejected /etc/hosts (${refusal_status#PASS:})"
+    elif [[ "$refusal_status" == NOT_RUN:* ]]; then
+      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "NOT RUN" "$((SECONDS - t0))" "Host bridge unavailable (${refusal_status#NOT_RUN:})"
+    else
+      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "FAIL" "$((SECONDS - t0))" "Expected rejection for /etc/hosts (exit=$refusal_rc, ${refusal_status})"
+    fi
+  else
+    record_check "bridge-invalid-path-refusal" "bridge" "22,27" "NOT RUN" 0 "kucode CLI not found"
+  fi
+
+  # 4b. Interactive Dev APK install + Android UI confirmation + foreground launch
+  t0="$SECONDS"
+  if [[ "$INTERACTIVE_INSTALL" != true ]]; then
+    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Re-run with --interactive-install when ready to approve Android install UI"
+  elif ! command -v kucode >/dev/null 2>&1; then
+    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "kucode CLI not found"
+  elif [[ ! -f "$BUILT_APK" ]]; then
+    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Built Debug APK missing ($BUILT_APK); run --phase build first"
+  else
+    # Re-check capabilities right before interactive install
+    if [[ "$CAN_INSTALL" != "true" ]] && kucode android capabilities >"$OUT_DIR/android-capabilities-bridge.json" 2>/dev/null; then
+      CAN_INSTALL="$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); console.log(c.canInstall===true?"true":"false");' "$OUT_DIR/android-capabilities-bridge.json")"
+    fi
+    if [[ "$CAN_INSTALL" != "true" ]]; then
+      record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" "$((SECONDS - t0))" "canInstall=false; enable Unknown Apps permission for KuCode in Android Settings first"
+    else
+      install_rc=0
+      op_json="$(kucode android install "$BUILT_APK" dev.koduki.kucode.debug 2>"$OUT_DIR/logs/install.err")" || install_rc=$?
+      printf '%s\n' "$op_json" > "$OUT_DIR/install-operation.json"
+      opid="$(node -e 'try{const o=JSON.parse(process.argv[1]); console.log(o.operationId||"");}catch{}' "$op_json")"
+      if [[ "$install_rc" -ne 0 || -z "$opid" ]]; then
+        record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "kucode android install failed (exit=$install_rc)"
+      else
+        echo "[aura-verify] >>> Approve the Android installation prompt from KuCode's notification (operationId=$opid)..."
+        poll_rc=10
+        while [[ "$poll_rc" -eq 10 ]]; do
+          poll_rc=0
+          state_json="$(kucode android operation-status "$opid")" || poll_rc=$?
+          printf '%s\n' "$state_json" >> "$OUT_DIR/install-status.jsonl"
+          [[ "$poll_rc" -eq 10 ]] && sleep 2
+        done
+        if [[ "$poll_rc" -ne 0 ]]; then
+          record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "Install operation did not complete cleanly (exit=$poll_rc, see install-status.jsonl)"
+        else
+          echo "[aura-verify] >>> Return focus to Stable KuCode to launch KuCode Dev (dev.koduki.kucode.debug)..."
+          launched=false
+          for _ in $(seq 1 15); do
+            if kucode android launch dev.koduki.kucode.debug >"$OUT_DIR/launch.json" 2>"$OUT_DIR/logs/launch.err"; then
+              launched=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$launched" == true ]]; then
+            record_check "bridge-install-launch" "bridge" "17,22,24,27" "PASS" "$((SECONDS - t0))" "Installed & launched dev.koduki.kucode.debug (operationId=$opid)"
+          else
+            record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "APK installed (operationId=$opid) but foreground launch timed out"
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 5: languages (#26 SH-09)
+# ---------------------------------------------------------------------------
+if phase_enabled "languages"; then
+  t0="$SECONDS"
+  lang_rc=0
+  bash "$ROOT/scripts/aura-language-smoke.sh" "$OUT_DIR/languages" >"$OUT_DIR/logs/languages.log" 2>&1 || lang_rc=$?
+  if [[ -f "$OUT_DIR/languages/results.tsv" ]]; then
+    lang_summary="$(node -e '
+      const fs = require("node:fs");
+      const lines = fs.readFileSync(process.argv[1], "utf8").trim().split(/\r?\n/).slice(1);
+      let pass = 0, fail = 0, notRun = 0;
+      for (const l of lines) {
+        const st = (l.split("\t")[1] || "").trim().toUpperCase();
+        if (st === "PASS") pass++;
+        else if (st === "FAIL") fail++;
+        else notRun++;
+      }
+      console.log(`${pass}/${fail}/${notRun}`);
+    ' "$OUT_DIR/languages/results.tsv")"
+    IFS='/' read -r lp lf lnr <<< "$lang_summary"
+    if [[ "$lf" -gt 0 ]]; then
+      record_check "language-smoke" "languages" "17,26,27" "FAIL" "$((SECONDS - t0))" "PASS=$lp FAIL=$lf NOT_RUN=$lnr (see languages/results.tsv)"
+    elif [[ "$lnr" -gt 0 ]]; then
+      record_check "language-smoke" "languages" "17,26,27" "NOT RUN" "$((SECONDS - t0))" "PASS=$lp FAIL=$lf NOT_RUN=$lnr (missing optional language toolchains)"
+    else
+      record_check "language-smoke" "languages" "17,26,27" "PASS" "$((SECONDS - t0))" "All $lp language smoke tests passed"
+    fi
+  else
+    record_check "language-smoke" "languages" "17,26,27" "FAIL" "$((SECONDS - t0))" "aura-language-smoke.sh exited $lang_rc without results.tsv"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 6: observability (#25 SH-08)
+# ---------------------------------------------------------------------------
+if phase_enabled "observability"; then
+  t0="$SECONDS"
+  if command -v kucode-logs >/dev/null 2>&1; then
+    obs_ok=true
+    kucode-logs list --json >"$OUT_DIR/flight-recorder-sessions.json" 2>"$OUT_DIR/logs/kucode-logs-list.err" || obs_ok=false
+    kucode-logs show latest --ai --summary >"$OUT_DIR/flight-recorder-latest-ai.md" 2>"$OUT_DIR/logs/kucode-logs-show.err" || obs_ok=false
+    if [[ "$obs_ok" == true && -s "$OUT_DIR/flight-recorder-latest-ai.md" ]]; then
+      has_build_span="$(grep -Eq 'proot\.command|selfhost\.build' "$OUT_DIR/flight-recorder-latest-ai.md" && echo yes || echo no)"
+      record_check "flight-recorder-export" "observability" "17,25,27" "PASS" "$((SECONDS - t0))" "Exported redacted Flight Recorder AI summary (buildSpanOrEvent=$has_build_span)"
+    else
+      record_check "flight-recorder-export" "observability" "17,25,27" "FAIL" "$((SECONDS - t0))" "kucode-logs list/show failed (see logs/kucode-logs-*.err)"
+    fi
+  else
+    record_check "flight-recorder-export" "observability" "17,25,27" "NOT RUN" 0 "kucode-logs CLI not found on PATH"
+  fi
+fi
+
+# Generate master SUMMARY.md & results.json
+node "$REPORT_SCRIPT" "$OUT_DIR"
+echo ""
+echo "[aura-verify] Summary written to: $OUT_DIR/SUMMARY.md"
+echo "[aura-verify] JSON written to:    $OUT_DIR/results.json"
+exit "$OVERALL_FAILED"
