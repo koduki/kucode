@@ -224,6 +224,7 @@ record_check "env-arch" "preflight" "17,18,27" "PASS" 0 "Running on $KERNEL"
 # Phase 1: preflight (#18, #21, #22)
 # ---------------------------------------------------------------------------
 CAN_INSTALL="false"
+INSTALL_MODE="unknown"
 if phase_enabled "preflight"; then
   # 1a. kucode android capabilities
   t0="$SECONDS"
@@ -233,10 +234,12 @@ if phase_enabled "preflight"; then
         const fs = require("node:fs");
         const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
         if (c.version !== 1) process.exit(1);
-        console.log(`pkg=${c.packageName} canInstall=${c.canInstall} notifications=${c.notifications}`);
+        const mode = c.installMode || (c.canInstall ? "package_installer" : "unknown");
+        console.log(`pkg=${c.packageName} installMode=${mode} canInstall=${c.canInstall} notifications=${c.notifications}`);
       ' "$OUT_DIR/android-capabilities.json" 2>/dev/null)"
       if [[ -n "$cap_summary" ]]; then
         CAN_INSTALL="$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); console.log(c.canInstall===true?"true":"false");' "$OUT_DIR/android-capabilities.json")"
+        INSTALL_MODE="$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); console.log(c.installMode||(c.canInstall===true?"package_installer":"unknown"));' "$OUT_DIR/android-capabilities.json")"
         record_check "kucode-capabilities" "preflight" "17,22,24,27" "PASS" "$((SECONDS - t0))" "$cap_summary"
       else
         record_check "kucode-capabilities" "preflight" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "Invalid capabilities JSON (see logs/capabilities.err)"
@@ -568,21 +571,60 @@ if phase_enabled "bridge"; then
     record_check "bridge-invalid-path-refusal" "bridge" "22,27" "NOT RUN" 0 "kucode CLI not found"
   fi
 
-  # 4b. Interactive Dev APK install + Android UI confirmation + foreground launch
+  # 4b. Interactive Dev APK install + Android confirmation/Files app + foreground launch
   t0="$SECONDS"
   if [[ "$INTERACTIVE_INSTALL" != true ]]; then
-    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Re-run with --interactive-install when ready to approve Android install UI"
+    record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Re-run with --interactive-install when ready to install Dev APK and launch"
   elif ! command -v kucode >/dev/null 2>&1; then
     record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "kucode CLI not found"
   elif [[ ! -f "$BUILT_APK" ]]; then
     record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" 0 "Built Debug APK missing ($BUILT_APK); run --phase build first"
   else
     # Re-check capabilities right before interactive install
-    if [[ "$CAN_INSTALL" != "true" ]] && kucode android capabilities >"$OUT_DIR/android-capabilities-bridge.json" 2>/dev/null; then
+    if [[ "$CAN_INSTALL" != "true" && "$INSTALL_MODE" != "files_app" ]] && kucode android capabilities >"$OUT_DIR/android-capabilities-bridge.json" 2>/dev/null; then
       CAN_INSTALL="$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); console.log(c.canInstall===true?"true":"false");' "$OUT_DIR/android-capabilities-bridge.json")"
+      INSTALL_MODE="$(node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); console.log(c.installMode||(c.canInstall===true?"package_installer":"unknown"));' "$OUT_DIR/android-capabilities-bridge.json")"
     fi
-    if [[ "$CAN_INSTALL" != "true" ]]; then
-      record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" "$((SECONDS - t0))" "canInstall=false; enable Unknown Apps permission for KuCode in Android Settings first"
+    if [[ "$INSTALL_MODE" == "files_app" ]]; then
+      install_rc=0
+      op_json="$(kucode android install "$BUILT_APK" dev.koduki.kucode.debug 2>"$OUT_DIR/logs/install.err")" || install_rc=$?
+      printf '%s\n' "$op_json" > "$OUT_DIR/install-operation.json"
+      files_info="$(node -e '
+        try {
+          const o = JSON.parse(process.argv[1]);
+          if (o.version === 1 && o.state === "manual_install_required") {
+            console.log(`OK:${o.filesAppPath || o.workspacePath || ""}`);
+          } else {
+            console.log(`BAD:state=${o.state || "unknown"} msg=${o.message || ""}`);
+          }
+        } catch { console.log("BAD:non-JSON response"); }
+      ' "$op_json")"
+      if [[ "$install_rc" -ne 0 || "$files_info" != OK:* ]]; then
+        record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "files_app handoff failed (exit=$install_rc, $files_info)"
+      else
+        files_target="${files_info#OK:}"
+        echo "[aura-verify] >>> Open Android Files -> ${files_target} and tap the APK to install KuCode Dev."
+        if [[ -t 0 ]]; then
+          read -r -p "[aura-verify] >>> After installation completes and focus returns to Stable KuCode, press Enter to launch Dev..." _
+        else
+          echo "[aura-verify] >>> Waiting for installation and focus return to Stable KuCode (polling launch up to 60s)..."
+        fi
+        launched=false
+        for _ in $(seq 1 30); do
+          if kucode android launch dev.koduki.kucode.debug >"$OUT_DIR/launch.json" 2>"$OUT_DIR/logs/launch.err"; then
+            launched=true
+            break
+          fi
+          sleep 2
+        done
+        if [[ "$launched" == true ]]; then
+          record_check "bridge-install-launch" "bridge" "17,22,24,27" "PASS" "$((SECONDS - t0))" "Exposed APK via Android Files (${files_target}) and launched dev.koduki.kucode.debug"
+        else
+          record_check "bridge-install-launch" "bridge" "17,22,24,27" "FAIL" "$((SECONDS - t0))" "APK exposed via Android Files (${files_target}) but launch timed out"
+        fi
+      fi
+    elif [[ "$CAN_INSTALL" != "true" ]]; then
+      record_check "bridge-install-launch" "bridge" "17,22,24,27" "NOT RUN" "$((SECONDS - t0))" "canInstall=false (installMode=$INSTALL_MODE); enable Unknown Apps permission or upgrade to v0.10.6+ files_app mode"
     else
       install_rc=0
       op_json="$(kucode android install "$BUILT_APK" dev.koduki.kucode.debug 2>"$OUT_DIR/logs/install.err")" || install_rc=$?

@@ -32,14 +32,13 @@ Run this skill **on physical XREAL AURA hardware inside KuCode** (via the built-
    ```
 2. Check the JSON from `kucode android capabilities`:
    - Confirm `"packageName": "dev.koduki.kucode"` (Stable host).
-   - If `"canInstall": false`, tell the user before interactive install:
-     > Android Settings → Apps → KuCode → **Install unknown apps** を許可してください（許可後 `kucode android capabilities` で `"canInstall": true` になります）。
-   - Remind the user to allow **Battery Optimization Exemption** (KuCode 左メニュー「バッテリー最適化を解除」) if not already enabled.
+   - On `v0.10.6+`, `"installMode": "files_app"` (`"canInstall": false`) is expected: APK installation is delegated to Android's **Files** app via `KuCodeDocumentsProvider` (reducing Play Protect false positives; KuCode itself does not hold `REQUEST_INSTALL_PACKAGES`).
+   - On older builds where `"installMode"` is absent and `"canInstall": false`, tell the user to enable **Install unknown apps** for KuCode in Android Settings.
 
 ---
 
 ### Step 1 — Pre-Upgrade Persistence Sentinels (`#19` `SH-02`, Optional Before APK Update)
-If the user is about to update Stable KuCode (e.g. `v0.10.3` → `v0.10.5` or `v0.10.5` → next):
+If the user is about to update Stable KuCode (e.g. `v0.10.3` → `v0.10.6` or `v0.10.6` → next):
 ```bash
 bash scripts/aura-real-device-verify.sh --phase preflight,persistence --create-sentinels
 ```
@@ -66,7 +65,7 @@ What this verifies automatically:
   - `node --test tests/*.test.cjs`
   - `kucode build -- ./gradlew :app:testDebugUnitTest :app:testDebugMediumUnitTest :app:testReleaseUnitTest :app:assembleDebug --no-daemon --max-workers=2` (auto-detecting native `aarch64` `aapt2`)
   - Checks JUnit XML highlights (`BundledArchiveExtractionTest` PRoot `.l2s.*` cleanup & `PosixShellExecutorTest` non-hang timing)
-  - Verifies APK SHA-256, `zipalign -c -P 16 4`, and `apksigner verify`.
+  - Verifies APK SHA-256, `zipalign -c -P 16 4`, and `apksigner verify` (marks `NOT RUN` unless both tools ran and passed).
 - **`bridge` (`#22`)**: Verifies out-of-scope APK path (`/etc/hosts`) is refused by the host bridge.
 - **`languages` (`#26`)**: Runs `scripts/aura-language-smoke.sh` (missing optional languages remain `NOT RUN`).
 - **`observability` (`#25`)**: Exports redacted `kucode-logs list --json` and `kucode-logs show latest --ai --summary`.
@@ -76,13 +75,12 @@ Inspect the generated report at `<OUT_DIR>/SUMMARY.md` and `<OUT_DIR>/results.js
 ---
 
 ### Step 3 — Interactive Dev APK Install & Launch (`#22` `SH-05`, `#24` `SH-07`, `#27` `SH-10`)
-Once Step 2 built `app-debug.apk` and `kucode android capabilities` reports `"canInstall": true`, ask the user if they are ready to tap Android's system installation confirmation, then run:
+Once Step 2 built `app-debug.apk`, ask the user if they are ready to install KuCode Dev, then run:
 ```bash
 bash scripts/aura-real-device-verify.sh --phase bridge --interactive-install --out "<SAME_OR_NEW_OUT_DIR>"
 ```
-1. Wait while the user approves the Android installation dialog from KuCode's notification.
+1. On `v0.10.6+` (`installMode: "files_app"`): `kucode android install` exposes the built APK under `KuCode/...` and opens Android's **Files** app (`state: "manual_install_required"`). Have the user tap the APK in Android Files to install KuCode Dev.
 2. Have the user return focus to Stable KuCode so `kucode android launch dev.koduki.kucode.debug` launches KuCode Dev in an adjacent XR window.
-3. Also verify denial/cancel behavior separately if completing `#22` acceptance (`kucode android cancel <operationId>` or tapping Cancel in Android's dialog).
 
 ---
 

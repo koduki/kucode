@@ -292,6 +292,7 @@ export function buildVerificationReport({ meta = {}, checks = [], languages = []
       kernel: redactText(meta.kernel || "unknown"),
       gitHead: String(meta.gitHead || "unknown"),
       hostPackage: String(meta.hostPackage || "unknown"),
+      installMode: String(meta.installMode || "unknown"),
       canInstall: typeof meta.canInstall === "boolean" ? meta.canInstall : null,
       notifications: typeof meta.notifications === "boolean" ? meta.notifications : null,
       javaHome: redactText(meta.javaHome || "unknown"),
@@ -314,7 +315,7 @@ export function renderSummaryMarkdown(report) {
   lines.push(`- **Generated (UTC)**: \`${report.generatedAtUtc}\``);
   lines.push(`- **Architecture / Kernel**: \`${report.meta.arch}\` / \`${report.meta.kernel}\``);
   lines.push(`- **Git HEAD**: \`${report.meta.gitHead}\``);
-  lines.push(`- **Host Package**: \`${report.meta.hostPackage}\` (canInstall=\`${report.meta.canInstall}\`, notifications=\`${report.meta.notifications}\`)`);
+  lines.push(`- **Host Package**: \`${report.meta.hostPackage}\` (installMode=\`${report.meta.installMode}\`, canInstall=\`${report.meta.canInstall}\`, notifications=\`${report.meta.notifications}\`)`);
   lines.push(`- **JDK (\`JAVA_HOME\`)**: \`${report.meta.javaHome}\``);
   lines.push(`- **Built Debug APK SHA-256**: \`${report.meta.apkSha256}\``);
   lines.push(`- **Automated Checks**: **${report.counts.pass} PASS**, **${report.counts.fail} FAIL**, **${report.counts.notRun} NOT RUN** | **Manual XR Gates**: **${report.counts.manualNotRun} NOT RUN**`);
@@ -390,6 +391,7 @@ export function generateReportForDir(outDir) {
 
   if (caps && typeof caps === "object") {
     if (caps.packageName) meta.hostPackage = caps.packageName;
+    if (caps.installMode) meta.installMode = caps.installMode;
     if (typeof caps.canInstall === "boolean") meta.canInstall = caps.canInstall;
     if (typeof caps.notifications === "boolean") meta.notifications = caps.notifications;
   }

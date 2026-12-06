@@ -78,7 +78,7 @@ test('aura-verify-report.mjs redacts tokens, parses JUnit & language TSV, and co
     );
     fs.writeFileSync(
       path.join(tmp, 'android-capabilities.json'),
-      JSON.stringify({ version: 1, packageName: 'dev.koduki.kucode', canInstall: true, notifications: true }),
+      JSON.stringify({ version: 1, packageName: 'dev.koduki.kucode', installMode: 'files_app', canInstall: false, notifications: true }),
       'utf8',
     );
     fs.writeFileSync(
@@ -114,6 +114,8 @@ test('aura-verify-report.mjs redacts tokens, parses JUnit & language TSV, and co
 
     const report = mod.generateReportForDir(tmp);
     assert.equal(report.meta.hostPackage, 'dev.koduki.kucode');
+    assert.equal(report.meta.installMode, 'files_app');
+    assert.equal(report.meta.canInstall, false);
     assert.equal(report.meta.javaHome, '/usr/lib/jvm/java-17-openjdk-arm64');
     assert.equal(report.meta.apkSha256, 'deadbeef12345678');
     assert.equal(report.languages.length, 3);
@@ -139,6 +141,7 @@ test('aura-verify-report.mjs redacts tokens, parses JUnit & language TSV, and co
     const summary = fs.readFileSync(path.join(tmp, 'SUMMARY.md'), 'utf8');
     assert.ok(!summary.includes('leakme'), 'SUMMARY.md must redact leaked tokens');
     assert.match(summary, /tkn=\[REDACTED\]/);
+    assert.match(summary, /installMode=`files_app`/);
     assert.match(summary, /PosixShellExecutorTest/);
     assert.match(summary, /Manual Physical XR Gates/);
   } finally {
@@ -166,6 +169,8 @@ test('aura-real-device-verify.sh marks apk-verify NOT RUN when zipalign/apksigne
   assert.match(scriptSrc, /host bridge unavailable\|timed out\|ECONNREFUSED\|ECONNRESET/);
   assert.match(scriptSrc, /!Array\.isArray\(manifest\.files\) \|\| manifest\.files\.length === 0/);
   assert.match(scriptSrc, /d\.architecture !== "arm64" \|\| nonArm > 0 \|\| !d\.javaHome \|\| d\.javaHome === "unknown"/);
+  assert.match(scriptSrc, /INSTALL_MODE" == "files_app"/);
+  assert.match(scriptSrc, /manual_install_required/);
 
   const mod = await import('../scripts/aura-verify-report.mjs');
   const issues = mod.evaluateIssueReadiness([
