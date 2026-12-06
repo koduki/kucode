@@ -38,7 +38,7 @@ class VsCodeExtensionAssetTest {
             assertTrue(extDir.resolve("acp-webview.js").isFile)
             val pkgJson = JSONObject(extDir.resolve("package.json").readText())
             assertEquals("kucode-tools", pkgJson.getString("name"))
-            assertEquals("0.10.6", pkgJson.getString("version"))
+            assertEquals("0.11.0", pkgJson.getString("version"))
             assertEquals("./extension.js", pkgJson.getString("main"))
 
             val contributes = pkgJson.getJSONObject("contributes")
@@ -46,6 +46,10 @@ class VsCodeExtensionAssetTest {
             val commandIds = (0 until commands.length()).map { commands.getJSONObject(it).getString("command") }
             assertTrue(commandIds.contains("kucode.openAcpChat"))
             assertTrue(commandIds.contains("kucode.toggleAcpChat"))
+            assertTrue(commandIds.contains("kucode.openAgentMissionControl"))
+            assertTrue(commandIds.contains("kucode.jumpToWaitingAcpSession"))
+            assertTrue(commandIds.contains("kucode.prevAcpSession"))
+            assertTrue(commandIds.contains("kucode.nextAcpSession"))
             assertTrue(commandIds.contains("kucode.sendSelectionToAcp"))
             assertTrue(commandIds.contains("kucode.askAcpFixDiagnostics"))
             assertTrue(commandIds.contains("kucode.setupAntigravityCli"))
@@ -60,14 +64,51 @@ class VsCodeExtensionAssetTest {
             assertTrue(commandIds.contains("kucode.requestStorage"))
             assertTrue(commandIds.contains("kucode.openBatterySettings"))
 
+            val missionControlCmd = (0 until commands.length())
+                .map { commands.getJSONObject(it) }
+                .first { it.getString("command") == "kucode.openAgentMissionControl" }
+            assertEquals("$(layout)", missionControlCmd.getString("icon"))
+            assertTrue(missionControlCmd.getString("title").isNotBlank())
+
             val keybindings = contributes.getJSONArray("keybindings")
-            val hasToggleBinding = (0 until keybindings.length()).any { idx ->
-                val kb = keybindings.getJSONObject(idx)
-                kb.getString("command") == "kucode.toggleAcpChat" &&
-                    kb.getString("key") == "ctrl+alt+i" &&
-                    !kb.has("when")
-            }
-            assertTrue(hasToggleBinding)
+            val keybindingList = (0 until keybindings.length()).map { keybindings.getJSONObject(it) }
+            assertTrue(
+                keybindingList.any { kb ->
+                    kb.getString("command") == "kucode.toggleAcpChat" &&
+                        kb.getString("key") == "ctrl+alt+i" &&
+                        !kb.has("when")
+                },
+            )
+            assertTrue(
+                keybindingList.any { kb ->
+                    kb.getString("command") == "kucode.jumpToWaitingAcpSession" &&
+                        kb.getString("key") == "alt+j"
+                },
+            )
+            assertTrue(
+                keybindingList.any { kb ->
+                    kb.getString("command") == "kucode.openAgentMissionControl" &&
+                        kb.getString("key") == "ctrl+shift+a"
+                },
+            )
+            assertTrue(
+                keybindingList.any { kb ->
+                    kb.getString("command") == "kucode.prevAcpSession" &&
+                        kb.getString("key") == "ctrl+alt+["
+                },
+            )
+            assertTrue(
+                keybindingList.any { kb ->
+                    kb.getString("command") == "kucode.nextAcpSession" &&
+                        kb.getString("key") == "ctrl+alt+]"
+                },
+            )
+            assertTrue(
+                keybindingList.none { kb ->
+                    kb.getString("key").equals("ctrl+c", ignoreCase = true) &&
+                        kb.optString("when", "").contains("terminalFocus")
+                },
+            )
 
             val menus = contributes.getJSONObject("menus")
             assertTrue(menus.has("editor/title"))
@@ -75,8 +116,22 @@ class VsCodeExtensionAssetTest {
             assertTrue(
                 (0 until editorTitle.length()).any { idx ->
                     val item = editorTitle.getJSONObject(idx)
+                    item.getString("command") == "kucode.openAgentMissionControl" &&
+                        item.getString("group") == "navigation@997"
+                },
+            )
+            assertTrue(
+                (0 until editorTitle.length()).any { idx ->
+                    val item = editorTitle.getJSONObject(idx)
                     item.getString("command") == "kucode.toggleAcpChat" &&
                         item.getString("group") == "navigation@998"
+                },
+            )
+            assertTrue(
+                (0 until editorTitle.length()).any { idx ->
+                    val item = editorTitle.getJSONObject(idx)
+                    item.getString("command") == "kucode.openMenu" &&
+                        item.getString("group") == "navigation@999"
                 },
             )
             assertTrue(menus.has("editor/context"))
@@ -101,11 +156,19 @@ class VsCodeExtensionAssetTest {
             )
             assertEquals("application", acpProps.getJSONObject("kucode.acp.defaultAgent").getString("scope"))
             assertEquals(true, acpProps.getJSONObject("kucode.acp.defaultAgent").getBoolean("restricted"))
+            val maxConcurrentProp = acpProps.getJSONObject("kucode.acp.maxConcurrentSessions")
+            assertEquals("integer", maxConcurrentProp.getString("type"))
+            assertEquals("application", maxConcurrentProp.getString("scope"))
+            assertEquals(true, maxConcurrentProp.getBoolean("restricted"))
+            assertEquals(4, maxConcurrentProp.getInt("default"))
+            assertEquals(1, maxConcurrentProp.getInt("minimum"))
+            assertEquals(8, maxConcurrentProp.getInt("maximum"))
+            assertTrue(maxConcurrentProp.getString("description").isNotBlank())
 
             val js = extDir.resolve("extension.js").readText()
             assertTrue(js.contains("KUCODE_ADMIN_PORT"))
             assertTrue(js.contains("KUCODE_ADMIN_TOKEN"))
-            assertTrue(js.contains("0.10.6"))
+            assertTrue(js.contains("0.11.0"))
             assertTrue(js.contains("kucode.openBatterySettings"))
             assertTrue(js.contains("maybePromptBatteryOptimization"))
             assertTrue(js.contains("registerTreeDataProvider"))

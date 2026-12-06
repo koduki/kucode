@@ -1,15 +1,24 @@
 'use strict';
 const vscode = require('vscode');
 const http = require('http');
-const { AcpChatViewProvider } = require('./acp-webview');
+const acpWebviewModule = require('./acp-webview');
+const {
+  AcpChatViewProvider,
+  AcpSessionManager = null,
+  AcpMissionControlPanel = null,
+} = acpWebviewModule;
 const { parseTraceParent } = require('./acp-client');
 
-const EXTENSION_VERSION = '0.10.6';
+const EXTENSION_VERSION = '0.11.0';
 const DOCKED_STATE_KEY = 'kucode.acpChatView.dockedInSecondarySideBar';
 const BATTERY_PROMPT_DISMISSED_KEY = 'kucode.batteryPromptDismissed';
 const BATTERY_PROMPT_LAST_VERSION_KEY = 'kucode.batteryPromptLastVersion';
 
 let acpProviderInstance = null;
+let sessionManagerInstance = null;
+let missionControlPanelInstance = null;
+let acpStatusItemInstance = null;
+let fleetChangedListener = null;
 let activeExtensionContext = null;
 let snapshotProviderInstance = null;
 let dockingPromise = null;
@@ -875,12 +884,223 @@ async function setupCopilotCliCommand() {
   }
 }
 
+function getActiveSessionManager() {
+  return sessionManagerInstance || (acpProviderInstance && acpProviderInstance.sessionManager) || null;
+}
+
+function updateAcpStatusBar(summaryInput) {
+  const item = acpStatusItemInstance;
+  if (!item) return;
+  const mgr = getActiveSessionManager();
+  const hasFullSummary =
+    summaryInput &&
+    typeof summaryInput === 'object' &&
+    typeof summaryInput.waitingCount === 'number' &&
+    typeof summaryInput.runningCount === 'number' &&
+    typeof summaryInput.unreadCount === 'number';
+  const summary = hasFullSummary
+    ? summaryInput
+    : (mgr && typeof mgr.getFleetStatusSummary === 'function' ? mgr.getFleetStatusSummary() : summaryInput) || null;
+
+  const waitingCount = summary && Number.isFinite(Number(summary.waitingCount)) ? Number(summary.waitingCount) : 0;
+  const runningCount = summary && Number.isFinite(Number(summary.runningCount)) ? Number(summary.runningCount) : 0;
+  const unreadCount = summary && Number.isFinite(Number(summary.unreadCount)) ? Number(summary.unreadCount) : 0;
+  const overlapCount = summary && Number.isFinite(Number(summary.overlapCount)) ? Number(summary.overlapCount) : 0;
+  const overlapNote = overlapCount > 0 ? ' | ⚠ Overlap: ' + overlapCount : '';
+
+  if (waitingCount > 0) {
+    item.text =
+      '$(warning) ACP: ' +
+      waitingCount +
+      ' approval' +
+      (runningCount > 0 ? ' (' + runningCount + ' running)' : '');
+    item.tooltip =
+      '承認待ちの ACP セッションへ移動 (Alt+J) — waiting=' +
+      waitingCount +
+      ', running=' +
+      runningCount +
+      overlapNote;
+    item.command = 'kucode.jumpToWaitingAcpSession';
+    item.backgroundColor =
+      typeof vscode.ThemeColor === 'function'
+        ? new vscode.ThemeColor('statusBarItem.warningBackground')
+        : undefined;
+  } else if (runningCount > 0) {
+    item.text = '$(hubot) ACP: ' + runningCount + ' running';
+    item.tooltip = 'KuCode: Agent Mission Control を開く (Ctrl+Shift+A) — running=' + runningCount + overlapNote;
+    item.command = 'kucode.openAgentMissionControl';
+    item.backgroundColor = undefined;
+  } else if (unreadCount > 0) {
+    item.text = '$(check) ACP: ' + unreadCount + ' done';
+    item.tooltip = 'KuCode: Agent Mission Control を開く (Ctrl+Shift+A) — completed=' + unreadCount + overlapNote;
+    item.command = 'kucode.openAgentMissionControl';
+    item.backgroundColor = undefined;
+  } else {
+    item.text = '$(hubot) ACP';
+    item.tooltip = 'KuCode: Agent Mission Control を開く (Ctrl+Shift+A)' + overlapNote;
+    item.command = 'kucode.openAgentMissionControl';
+    item.backgroundColor = undefined;
+  }
+
+  if (typeof item.show === 'function') {
+    item.show();
+  }
+}
+
+async function openAgentMissionControlCommand(args) {
+  if (!missionControlPanelInstance || typeof missionControlPanelInstance.openOrReveal !== 'function') {
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      vscode.window.showInformationMessage('AI エージェント Mission Control を初期化中です');
+    }
+    return undefined;
+  }
+  if (!vscode.window || typeof vscode.window.createWebviewPanel !== 'function') {
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      vscode.window.showInformationMessage('現在のホスト環境では Mission Control Webview パネルを利用できません');
+    }
+    return undefined;
+  }
+  const opts =
+    args && typeof args === 'object'
+      ? args
+      : typeof args === 'string' && args
+        ? { focusSessionId: args }
+        : {};
+  try {
+    return await missionControlPanelInstance.openOrReveal(opts);
+  } catch (err) {
+    if (vscode.window && typeof vscode.window.showErrorMessage === 'function') {
+      vscode.window.showErrorMessage(
+        'Mission Control を開けませんでした: ' + (err && err.message ? err.message : String(err))
+      );
+    }
+    return undefined;
+  }
+}
+
+async function jumpToWaitingAcpSessionCommand() {
+  const mgr = getActiveSessionManager();
+  if (!mgr) {
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      vscode.window.showInformationMessage('AI エージェント (ACP) パネルを初期化中です');
+    }
+    return null;
+  }
+  const currentId = acpProviderInstance
+    ? acpProviderInstance.focusedSessionId || acpProviderInstance.currentLocalSessionId || null
+    : null;
+  let waiting = null;
+  if (typeof mgr.getNextWaitingSession === 'function') {
+    waiting = mgr.getNextWaitingSession(currentId);
+  } else if (typeof mgr.getWaitingSessions === 'function') {
+    const waitingList = mgr.getWaitingSessions();
+    waiting = Array.isArray(waitingList) && waitingList.length > 0 ? waitingList[0] : null;
+  }
+  const waitingId =
+    typeof waiting === 'string'
+      ? waiting
+      : waiting && waiting.localId
+        ? waiting.localId
+        : null;
+  if (!waitingId) {
+    setStatusFeedback('承認待ちの ACP セッションはありません');
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      vscode.window.showInformationMessage('承認待ちの ACP セッションはありません');
+    }
+    return null;
+  }
+  await openAcpChatCommand();
+  if (acpProviderInstance && typeof acpProviderInstance.focusSession === 'function') {
+    await acpProviderInstance.focusSession(waitingId);
+  } else if (typeof mgr.setSidebarFocus === 'function') {
+    await mgr.setSidebarFocus(waitingId, true);
+  }
+  return waitingId;
+}
+
+function getCycleSessionCandidates(mgr) {
+  if (!mgr || typeof mgr.listFleetSummaries !== 'function') return [];
+  const all = mgr.listFleetSummaries();
+  if (!Array.isArray(all) || all.length === 0) return [];
+  const valid = all.filter((s) => s && typeof s.localId === 'string' && s.localId.length > 0);
+  if (valid.length === 0) return [];
+
+  const liveOrUnread = valid.filter(
+    (s) => s.connected === true || (s.state && s.state !== 'disconnected')
+  );
+  let candidates =
+    liveOrUnread.length >= 2 || (liveOrUnread.length === 1 && valid.length === 1)
+      ? liveOrUnread
+      : valid;
+  const hasCreatedAt = candidates.every(
+    (s) => typeof s.createdAt === 'number' && Number.isFinite(s.createdAt)
+  );
+  if (hasCreatedAt) {
+    candidates = [...candidates].sort(
+      (a, b) => a.createdAt - b.createdAt || a.localId.localeCompare(b.localId)
+    );
+  }
+  return candidates;
+}
+
+async function cycleAcpSession(delta) {
+  const mgr = getActiveSessionManager();
+  if (!mgr) {
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      vscode.window.showInformationMessage('AI エージェント (ACP) パネルを初期化中です');
+    }
+    return null;
+  }
+  const candidates = getCycleSessionCandidates(mgr);
+  if (candidates.length === 0) {
+    setStatusFeedback('切替可能な ACP セッションがありません');
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      vscode.window.showInformationMessage('切替可能な ACP セッションがありません');
+    }
+    return null;
+  }
+  const currentId = acpProviderInstance
+    ? acpProviderInstance.focusedSessionId || acpProviderInstance.currentLocalSessionId || null
+    : null;
+  const currentIdx = currentId ? candidates.findIndex((s) => s.localId === currentId) : -1;
+  let nextIdx;
+  if (currentIdx === -1) {
+    nextIdx = delta >= 0 ? 0 : candidates.length - 1;
+  } else {
+    nextIdx = (currentIdx + delta + candidates.length) % candidates.length;
+  }
+  const target = candidates[nextIdx];
+  if (!target || !target.localId) return null;
+
+  if (acpProviderInstance && typeof acpProviderInstance.focusSession === 'function') {
+    await acpProviderInstance.focusSession(target.localId);
+  } else if (typeof mgr.setSidebarFocus === 'function') {
+    await mgr.setSidebarFocus(target.localId, true);
+  }
+  const label = target.title || target.agentId || target.localId;
+  setStatusFeedback('$(hubot) ACP: ' + label);
+  return target.localId;
+}
+
+async function prevAcpSessionCommand() {
+  return await cycleAcpSession(-1);
+}
+
+async function nextAcpSessionCommand() {
+  return await cycleAcpSession(1);
+}
+
 async function openMenuCommand() {
   const items = [
     {
       label: '$(comment-discussion) AI エージェント (ACP) チャットを開く',
       description: 'Google Antigravity (agy acp) / Copilot / Gemini / Claude / Codex / OpenCode を OST 純黒チャットで利用',
       action: openAcpChatCommand,
+    },
+    {
+      label: '$(layout) AI エージェント Mission Control を開く',
+      description: '複数 ACP セッションの並行実行・承認トリアージ・2ペイン比較 (Ctrl+Shift+A)',
+      action: openAgentMissionControlCommand,
     },
     {
       label: '$(rocket) Google Antigravity CLI (agy) をインストール / ログイン',
@@ -979,6 +1199,12 @@ function createSidebarMenuProvider() {
       description: 'Antigravity (agy) / Copilot / Gemini',
       icon: 'comment-discussion',
       command: 'kucode.openAcpChat',
+    },
+    {
+      label: 'AI エージェント Mission Control',
+      description: '並行セッション・承認トリアージ (Ctrl+Shift+A)',
+      icon: 'layout',
+      command: 'kucode.openAgentMissionControl',
     },
     {
       label: 'Antigravity (agy) セットアップ',
@@ -1092,6 +1318,15 @@ function createSidebarMenuProvider() {
   };
 }
 
+function invokeDisposeSafe(target, disposals) {
+  if (!target || typeof target.dispose !== 'function') return;
+  try {
+    disposals.push(Promise.resolve(target.dispose()).catch(() => {}));
+  } catch (_) {
+    // Ignore dispose errors during teardown
+  }
+}
+
 function cleanupExtensionState() {
   activationGen += 1;
   if (startupDockTimer) {
@@ -1100,6 +1335,31 @@ function cleanupExtensionState() {
   }
   dockingPromise = null;
   activeExtensionContext = null;
+
+  if (sessionManagerInstance && fleetChangedListener) {
+    if (typeof sessionManagerInstance.off === 'function') {
+      sessionManagerInstance.off('fleetChanged', fleetChangedListener);
+    } else if (typeof sessionManagerInstance.removeListener === 'function') {
+      sessionManagerInstance.removeListener('fleetChanged', fleetChangedListener);
+    }
+  }
+  fleetChangedListener = null;
+
+  if (acpStatusItemInstance) {
+    const statusItem = acpStatusItemInstance;
+    acpStatusItemInstance = null;
+    if (typeof statusItem.hide === 'function') {
+      try {
+        statusItem.hide();
+      } catch (_) {}
+    }
+    if (typeof statusItem.dispose === 'function') {
+      try {
+        statusItem.dispose();
+      } catch (_) {}
+    }
+  }
+
   if (snapshotProviderInstance) {
     if (typeof snapshotProviderInstance.dispose === 'function') {
       snapshotProviderInstance.dispose();
@@ -1108,12 +1368,26 @@ function cleanupExtensionState() {
     }
     snapshotProviderInstance = null;
   }
+
+  const disposals = [];
+  if (missionControlPanelInstance) {
+    const panel = missionControlPanelInstance;
+    missionControlPanelInstance = null;
+    invokeDisposeSafe(panel, disposals);
+  }
   if (acpProviderInstance) {
     const inst = acpProviderInstance;
     acpProviderInstance = null;
-    if (typeof inst.dispose === 'function') {
-      return Promise.resolve(inst.dispose()).catch(() => {});
-    }
+    invokeDisposeSafe(inst, disposals);
+  }
+  if (sessionManagerInstance) {
+    const mgr = sessionManagerInstance;
+    sessionManagerInstance = null;
+    invokeDisposeSafe(mgr, disposals);
+  }
+
+  if (disposals.length > 0) {
+    return Promise.all(disposals).then(() => undefined);
   }
   return undefined;
 }
@@ -1132,6 +1406,10 @@ function notifyImplicitContextChange() {
 }
 
 function activate(context) {
+  const prevCleanup = cleanupExtensionState();
+  if (prevCleanup && typeof prevCleanup.catch === 'function') {
+    prevCleanup.catch(() => {});
+  }
   activationGen += 1;
   if (startupDockTimer) {
     clearTimeout(startupDockTimer);
@@ -1142,18 +1420,75 @@ function activate(context) {
 
   snapshotProviderInstance = createSnapshotContentProvider();
 
-  acpProviderInstance = new AcpChatViewProvider({
+  if (typeof AcpSessionManager === 'function') {
+    sessionManagerInstance = new AcpSessionManager({
+      reportHostEvent,
+      reportHostSpan,
+      writeHostClipboard,
+      extensionVersion: '0.11.0',
+      extensionContext: context,
+      snapshotProvider: snapshotProviderInstance,
+    });
+  } else {
+    sessionManagerInstance = null;
+  }
+
+  const providerOptions = {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.10.6',
+    extensionVersion: '0.11.0',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
-  });
+    onOpenMissionControl: (args) => openAgentMissionControlCommand(args),
+  };
+  if (sessionManagerInstance) {
+    providerOptions.sessionManager = sessionManagerInstance;
+  }
+  acpProviderInstance = new AcpChatViewProvider(providerOptions);
+
+  if (acpProviderInstance) {
+    if (typeof acpProviderInstance.on === 'function') {
+      acpProviderInstance.on('openMissionControl', (args) => {
+        Promise.resolve(openAgentMissionControlCommand(args)).catch(() => {});
+      });
+    }
+    if (typeof acpProviderInstance.setMissionControlHandler === 'function') {
+      acpProviderInstance.setMissionControlHandler((args) => openAgentMissionControlCommand(args));
+    } else if (acpProviderInstance.onOpenMissionControl == null) {
+      acpProviderInstance.onOpenMissionControl = (args) => openAgentMissionControlCommand(args);
+    }
+  }
+
+  const activeSessionManager = getActiveSessionManager();
+  if (typeof AcpMissionControlPanel === 'function') {
+    missionControlPanelInstance = new AcpMissionControlPanel({
+      sessionManager: activeSessionManager,
+      extensionContext: context,
+      extensionVersion: '0.11.0',
+      onFocusSidebarSession: async (localId) => {
+        await openAcpChatCommand();
+        if (acpProviderInstance && typeof acpProviderInstance.focusSession === 'function') {
+          await acpProviderInstance.focusSession(localId);
+        } else {
+          const mgr = getActiveSessionManager();
+          if (mgr && typeof mgr.setSidebarFocus === 'function') {
+            await mgr.setSidebarFocus(localId, true);
+          }
+        }
+      },
+    });
+  } else {
+    missionControlPanelInstance = null;
+  }
 
   context.subscriptions.push(
     vscode.commands.registerCommand('kucode.openAcpChat', openAcpChatCommand),
     vscode.commands.registerCommand('kucode.toggleAcpChat', toggleAcpChatCommand),
+    vscode.commands.registerCommand('kucode.openAgentMissionControl', openAgentMissionControlCommand),
+    vscode.commands.registerCommand('kucode.jumpToWaitingAcpSession', jumpToWaitingAcpSessionCommand),
+    vscode.commands.registerCommand('kucode.prevAcpSession', prevAcpSessionCommand),
+    vscode.commands.registerCommand('kucode.nextAcpSession', nextAcpSessionCommand),
     vscode.commands.registerCommand('kucode.sendSelectionToAcp', sendSelectionToAcpCommand),
     vscode.commands.registerCommand('kucode.askAcpFixDiagnostics', askAcpFixDiagnosticsCommand),
     vscode.commands.registerCommand('kucode.setupAntigravityCli', setupAntigravityCliCommand),
@@ -1250,12 +1585,30 @@ function activate(context) {
     );
   }
 
-  const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  const leftAlignment = vscode.StatusBarAlignment ? vscode.StatusBarAlignment.Left : 1;
+  const statusItem = vscode.window.createStatusBarItem(leftAlignment, 100);
   statusItem.text = '$(pulse) KuCode';
   statusItem.tooltip = 'KuCode AI エージェント (ACP)・コピー/貼り付け・実機チェック・セッション診断履歴・表示サイズ・光学テーマ・管理画面を開く';
   statusItem.command = 'kucode.openMenu';
-  statusItem.show();
-  context.subscriptions.push(statusItem);
+  if (typeof statusItem.show === 'function') {
+    statusItem.show();
+  }
+  if (typeof statusItem.dispose === 'function') {
+    context.subscriptions.push(statusItem);
+  }
+
+  acpStatusItemInstance = vscode.window.createStatusBarItem(leftAlignment, 99);
+  updateAcpStatusBar();
+  if (acpStatusItemInstance && typeof acpStatusItemInstance.dispose === 'function') {
+    context.subscriptions.push(acpStatusItemInstance);
+  }
+
+  if (activeSessionManager && typeof activeSessionManager.on === 'function') {
+    fleetChangedListener = (summary) => {
+      updateAcpStatusBar(summary);
+    };
+    activeSessionManager.on('fleetChanged', fleetChangedListener);
+  }
 
   if (
     context &&
@@ -1288,6 +1641,8 @@ module.exports = {
   OST_COLORS,
   VST_COLORS,
   AcpChatViewProvider,
+  AcpSessionManager,
+  AcpMissionControlPanel,
   callHost,
   reportHostEvent,
   reportHostSpan,
@@ -1302,6 +1657,10 @@ module.exports = {
   openAcpChatCommand,
   toggleAcpChatCommand,
   askAcpFixDiagnosticsCommand,
+  openAgentMissionControlCommand,
+  jumpToWaitingAcpSessionCommand,
+  prevAcpSessionCommand,
+  nextAcpSessionCommand,
   openBatterySettingsCommand,
   maybePromptBatteryOptimization,
 };

@@ -802,6 +802,153 @@ function mergeToolCallParams(incomingParams, cachedMeta) {
   };
 }
 
+function collectToolCallCandidates(toolCall) {
+  const tc = toolCall && typeof toolCall === 'object' ? toolCall : {};
+  const inspected = inspectToolRawInput(tc.rawInput);
+  const hasForbiddenRawInput = inspected.hasForbiddenField;
+  let hasForbiddenLocationUrl = false;
+  const locationsOverflow = tc._locationsOverflow === true;
+  const candidateValues = [...inspected.paths];
+
+  if (Array.isArray(tc.locations)) {
+    for (const loc of tc.locations) {
+      if (typeof loc === 'string') {
+        if (loc.trim().length > 0) candidateValues.push(loc);
+      } else if (loc && typeof loc === 'object') {
+        if (isNonEmptyValue(loc.url)) {
+          hasForbiddenLocationUrl = true;
+        }
+        for (const field of ['path', 'filePath', 'file_path', 'file', 'uri']) {
+          const val = loc[field];
+          if (typeof val === 'string') {
+            if (val.trim().length > 0) {
+              candidateValues.push(val);
+            }
+          } else if (isNonEmptyValue(val)) {
+            candidateValues.push(val);
+          }
+        }
+      } else if (isNonEmptyValue(loc)) {
+        candidateValues.push(loc);
+      }
+    }
+  }
+
+  return {
+    hasForbiddenRawInput,
+    hasForbiddenLocationUrl,
+    locationsOverflow,
+    candidateValues,
+  };
+}
+
+function resolveAndValidateToolCandidates(params, workspaceRoot) {
+  const toolCall = params && typeof params === 'object' && params.toolCall && typeof params.toolCall === 'object'
+    ? params.toolCall
+    : {};
+  const {
+    hasForbiddenRawInput,
+    hasForbiddenLocationUrl,
+    locationsOverflow,
+    candidateValues,
+  } = collectToolCallCandidates(toolCall);
+
+  const rawPaths = [];
+  const safePaths = [];
+  const seenRaw = new Set();
+  const seenSafe = new Set();
+  let hasPathError = Boolean(locationsOverflow);
+  let canonicalRoot = null;
+  let firstReadFailure = null;
+  let firstMutatingFailure = null;
+
+  const recordReadFailure = (reason) => {
+    if (!firstReadFailure) firstReadFailure = reason;
+    if (!firstMutatingFailure) firstMutatingFailure = reason;
+  };
+  const recordMutatingFailure = (reason) => {
+    if (!firstMutatingFailure) firstMutatingFailure = reason;
+  };
+
+  for (const candidate of candidateValues) {
+    let normalized = null;
+    let normalizeFailed = false;
+    try {
+      normalized = normalizeToolCandidatePath(candidate);
+      if (!seenRaw.has(normalized)) {
+        seenRaw.add(normalized);
+        rawPaths.push(normalized);
+      }
+    } catch (_) {
+      normalizeFailed = true;
+      hasPathError = true;
+    }
+
+    if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+      hasPathError = true;
+      recordReadFailure('missing_workspace_root');
+      continue;
+    }
+
+    if (normalizeFailed) {
+      recordReadFailure('path_outside_workspace');
+      continue;
+    }
+
+    let safePath;
+    try {
+      if (canonicalRoot === null) {
+        canonicalRoot = fs.realpathSync(workspaceRoot);
+      }
+      safePath = resolveSafeWorkspacePath(workspaceRoot, normalized);
+    } catch (_) {
+      hasPathError = true;
+      recordReadFailure('path_outside_workspace');
+      continue;
+    }
+
+    if (!seenSafe.has(safePath)) {
+      seenSafe.add(safePath);
+      safePaths.push(safePath);
+    }
+
+    const rel = path.relative(canonicalRoot, safePath).replace(/\\/g, '/');
+    if (
+      rel === '.git/config' ||
+      rel === '.git/hooks' ||
+      rel.startsWith('.git/hooks/') ||
+      /(^|\/)\.git\/(hooks(\/|$)|config$)/.test(rel)
+    ) {
+      recordReadFailure('protected_git_path');
+    } else if (rel === '.git' || /(^|\/)\.git$/.test(rel)) {
+      recordMutatingFailure('protected_git_path');
+    }
+  }
+
+  return {
+    toolCall,
+    hasForbiddenRawInput,
+    hasForbiddenLocationUrl,
+    locationsOverflow,
+    candidateCount: candidateValues.length,
+    rawPaths,
+    safePaths,
+    hasPathError,
+    firstReadFailure,
+    firstMutatingFailure,
+  };
+}
+
+/**
+ * Extracts normalized candidate paths from `params.toolCall.locations` and
+ * `params.toolCall.rawInput`, resolves valid paths within `workspaceRoot` into
+ * canonical `safePaths`, and reports `hasPathError = true` on path/URI/overflow errors.
+ */
+function extractToolCandidatePaths(params, workspaceRoot) {
+  const { rawPaths, safePaths, hasPathError } = resolveAndValidateToolCandidates(params, workspaceRoot);
+  return { rawPaths, safePaths, hasPathError };
+}
+
 /**
  * Fail-closed classifier for `auto` permission mode.
  * Allows only strictly workspace-confined safe kinds without forbidden shell/network fields
@@ -816,70 +963,25 @@ function classifyAutoApprove(params, workspaceRoot) {
     return { allowed: false, reason: 'disallowed_or_unknown_kind' };
   }
 
-  const inspected = inspectToolRawInput(toolCall.rawInput);
-  if (inspected.hasForbiddenField) {
+  const extracted = resolveAndValidateToolCandidates(params, workspaceRoot);
+  if (extracted.hasForbiddenRawInput) {
+    return { allowed: false, reason: 'forbidden_input_field' };
+  }
+  if (extracted.locationsOverflow) {
+    return { allowed: false, reason: 'locations_limit_exceeded' };
+  }
+  if (extracted.hasForbiddenLocationUrl) {
     return { allowed: false, reason: 'forbidden_input_field' };
   }
 
-  if (toolCall._locationsOverflow === true) {
-    return { allowed: false, reason: 'locations_limit_exceeded' };
-  }
-
-  const candidatePaths = [...inspected.paths];
-  if (Array.isArray(toolCall.locations)) {
-    for (const loc of toolCall.locations) {
-      if (typeof loc === 'string') {
-        if (loc.trim().length > 0) candidatePaths.push(loc);
-      } else if (loc && typeof loc === 'object') {
-        if (isNonEmptyValue(loc.url)) {
-          return { allowed: false, reason: 'forbidden_input_field' };
-        }
-        for (const field of ['path', 'filePath', 'file_path', 'file', 'uri']) {
-          const val = loc[field];
-          if (typeof val === 'string') {
-            if (val.trim().length > 0) {
-              candidatePaths.push(val);
-            }
-          } else if (isNonEmptyValue(val)) {
-            candidatePaths.push(val);
-          }
-        }
-      } else if (isNonEmptyValue(loc)) {
-        candidatePaths.push(loc);
-      }
-    }
-  }
-
-  if (['read', 'edit', 'move'].includes(kind) && candidatePaths.length === 0) {
+  if (['read', 'edit', 'move'].includes(kind) && extracted.candidateCount === 0) {
     return { allowed: false, reason: 'missing_target_path' };
   }
 
   const isMutatingKind = kind === 'edit' || kind === 'move';
-  let canonicalRoot = null;
-  for (const p of candidatePaths) {
-    if (!workspaceRoot || typeof workspaceRoot !== 'string') {
-      return { allowed: false, reason: 'missing_workspace_root' };
-    }
-    let safePath;
-    try {
-      if (canonicalRoot === null) {
-        canonicalRoot = fs.realpathSync(workspaceRoot);
-      }
-      const normalizedPath = normalizeToolCandidatePath(p);
-      safePath = resolveSafeWorkspacePath(workspaceRoot, normalizedPath);
-    } catch (_) {
-      return { allowed: false, reason: 'path_outside_workspace' };
-    }
-    const rel = path.relative(canonicalRoot, safePath).replace(/\\/g, '/');
-    if (
-      rel === '.git/config' ||
-      rel === '.git/hooks' ||
-      rel.startsWith('.git/hooks/') ||
-      /(^|\/)\.git\/(hooks(\/|$)|config$)/.test(rel) ||
-      (isMutatingKind && (rel === '.git' || /(^|\/)\.git$/.test(rel)))
-    ) {
-      return { allowed: false, reason: 'protected_git_path' };
-    }
+  const failureReason = isMutatingKind ? extracted.firstMutatingFailure : extracted.firstReadFailure;
+  if (failureReason) {
+    return { allowed: false, reason: failureReason };
   }
 
   return { allowed: true, reason: 'safe_workspace_tool' };
@@ -896,6 +998,8 @@ class AcpSessionClient extends EventEmitter {
    * @param {(absPath: string) => Promise<string|null>} [options.readOpenEditorText]
    * @param {(absPath: string, content: string) => Promise<boolean>} [options.writeOpenEditorText]
    * @param {(absPath: string, content: string) => Promise<void>|void} [options.onBeforeWriteTextFile]
+   * @param {(safePath: string, fn: () => Promise<any>) => Promise<any>} [options.withWriteLock]
+   * @param {() => boolean} [options.isWorkspaceTrusted]
    * @param {number} [options.initTimeoutMs]
    * @param {number} [options.requestTimeoutMs]
    * @param {string} [options.clientVersion]
@@ -910,9 +1014,15 @@ class AcpSessionClient extends EventEmitter {
     this.readOpenEditorText = options.readOpenEditorText || null;
     this.writeOpenEditorText = options.writeOpenEditorText || null;
     this.onBeforeWriteTextFile = options.onBeforeWriteTextFile || null;
+    this.withWriteLock = typeof options.withWriteLock === 'function'
+      ? options.withWriteLock
+      : async (_safePath, fn) => await fn();
+    this.isWorkspaceTrusted = typeof (options && options.isWorkspaceTrusted) === 'function'
+      ? options.isWorkspaceTrusted
+      : () => true;
     this.initTimeoutMs = options.initTimeoutMs || DEFAULT_INIT_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs || DEFAULT_REQUEST_TIMEOUT_MS;
-    this.clientVersion = options.clientVersion || '0.10.6';
+    this.clientVersion = options.clientVersion || '0.11.0';
 
     this.proc = null;
     this.connected = false;
@@ -936,6 +1046,24 @@ class AcpSessionClient extends EventEmitter {
     return Boolean(this.agentCapabilities && this.agentCapabilities.loadSession === true);
   }
 
+  supportsResumeSession() {
+    return Boolean(
+      this.agentCapabilities &&
+        (this.agentCapabilities.resumeSession === true ||
+          (this.agentCapabilities.sessionCapabilities &&
+            this.agentCapabilities.sessionCapabilities.resume))
+    );
+  }
+
+  supportsCloseSession() {
+    return Boolean(
+      this.agentCapabilities &&
+        (this.agentCapabilities.closeSession === true ||
+          (this.agentCapabilities.sessionCapabilities &&
+            this.agentCapabilities.sessionCapabilities.close))
+    );
+  }
+
   supportsListSessions() {
     return Boolean(
       this.agentCapabilities &&
@@ -951,6 +1079,7 @@ class AcpSessionClient extends EventEmitter {
 
     const opts = options && typeof options === 'object' ? options : {};
     const resumeSessionId = opts.resumeSessionId ? String(opts.resumeSessionId) : '';
+    const fallbackToNew = opts.fallbackToNew === true;
 
     const augmentedPath = buildAugmentedPath(this.extraEnv.PATH || process.env.PATH, process.env.HOME);
     const resolvedCmd = resolveExecutableOnPath(this.command, augmentedPath, process.env.HOME);
@@ -1027,22 +1156,85 @@ class AcpSessionClient extends EventEmitter {
     this.authMethods = Array.isArray(initResp && initResp.authMethods) ? initResp.authMethods : [];
     this.connected = true;
 
-    let sessionResp;
+    const attachAuthMethods = (err) => {
+      if (err && typeof err === 'object' && this.authMethods.length > 0 && !err.authMethods) {
+        err.authMethods = this.authMethods;
+      }
+      return err;
+    };
+
+    let sessionResp = null;
     let loadedSession = false;
-    const shouldLoad = Boolean(resumeSessionId && this.supportsLoadSession());
-    try {
-      if (shouldLoad) {
-        sessionResp = await this.sendRequest(
-          'session/load',
-          {
-            sessionId: resumeSessionId,
-            cwd: this.workspaceRoot,
-            mcpServers: [],
-          },
-          this.initTimeoutMs
-        );
-        loadedSession = true;
-      } else {
+    let resumedMethod = null;
+    let lastResumeError = null;
+
+    if (resumeSessionId) {
+      if (this.supportsResumeSession()) {
+        try {
+          sessionResp = await this.sendRequest(
+            'session/resume',
+            {
+              sessionId: resumeSessionId,
+              cwd: this.workspaceRoot,
+              mcpServers: [],
+            },
+            this.initTimeoutMs
+          );
+          loadedSession = true;
+          resumedMethod = 'resume';
+        } catch (err) {
+          attachAuthMethods(err);
+          if (isAuthRequiredError(err) || (err && Number(err.code) === -32000)) {
+            throw err;
+          }
+          lastResumeError = err;
+        }
+      }
+
+      if (!loadedSession && this.supportsLoadSession()) {
+        try {
+          sessionResp = await this.sendRequest(
+            'session/load',
+            {
+              sessionId: resumeSessionId,
+              cwd: this.workspaceRoot,
+              mcpServers: [],
+            },
+            this.initTimeoutMs
+          );
+          loadedSession = true;
+          resumedMethod = 'load';
+          lastResumeError = null;
+        } catch (err) {
+          attachAuthMethods(err);
+          if (isAuthRequiredError(err) || (err && Number(err.code) === -32000)) {
+            throw err;
+          }
+          lastResumeError = err;
+        }
+      }
+
+      if (!loadedSession) {
+        if (lastResumeError && !fallbackToNew) {
+          throw lastResumeError;
+        }
+        try {
+          sessionResp = await this.sendRequest(
+            'session/new',
+            {
+              cwd: this.workspaceRoot,
+              mcpServers: [],
+            },
+            this.initTimeoutMs
+          );
+          loadedSession = false;
+          resumedMethod = null;
+        } catch (err) {
+          throw attachAuthMethods(err);
+        }
+      }
+    } else {
+      try {
         sessionResp = await this.sendRequest(
           'session/new',
           {
@@ -1051,13 +1243,11 @@ class AcpSessionClient extends EventEmitter {
           },
           this.initTimeoutMs
         );
+      } catch (err) {
+        throw attachAuthMethods(err);
       }
-    } catch (err) {
-      if (err && typeof err === 'object' && this.authMethods.length > 0 && !err.authMethods) {
-        err.authMethods = this.authMethods;
-      }
-      throw err;
     }
+
     this.sessionId =
       sessionResp && sessionResp.sessionId
         ? String(sessionResp.sessionId)
@@ -1078,6 +1268,7 @@ class AcpSessionClient extends EventEmitter {
       configOptions: this.configOptions,
       authMethods: this.authMethods,
       loadedSession,
+      resumedMethod,
     });
     return {
       sessionId: this.sessionId,
@@ -1086,6 +1277,7 @@ class AcpSessionClient extends EventEmitter {
       configOptions: this.configOptions,
       authMethods: this.authMethods,
       loadedSession,
+      resumedMethod,
     };
   }
 
@@ -1123,6 +1315,64 @@ class AcpSessionClient extends EventEmitter {
       modes: this.modes,
       configOptions: this.configOptions,
     };
+  }
+
+  async resumeSession(sessionId) {
+    if (!this.supportsResumeSession()) {
+      const err = new Error('ACP agent does not support session/resume');
+      err.code = 'UNSUPPORTED_CAPABILITY';
+      throw err;
+    }
+    if (!this.connected) {
+      throw new Error('ACP client is not connected');
+    }
+    const targetSessionId = String(sessionId || '');
+    if (!targetSessionId) {
+      throw new Error('sessionId is required');
+    }
+    const resp = await this.sendRequest(
+      'session/resume',
+      {
+        sessionId: targetSessionId,
+        cwd: this.workspaceRoot,
+        mcpServers: [],
+      },
+      this.initTimeoutMs
+    );
+    this.sessionId = resp && resp.sessionId ? String(resp.sessionId) : targetSessionId;
+    if (resp && resp.modes !== undefined) {
+      this.modes = resp.modes;
+    }
+    if (resp && Array.isArray(resp.configOptions)) {
+      this.configOptions = resp.configOptions;
+    }
+    return {
+      sessionId: this.sessionId,
+      modes: this.modes,
+      configOptions: this.configOptions,
+    };
+  }
+
+  async closeSession(sessionId) {
+    if (!this.supportsCloseSession()) {
+      const err = new Error('ACP agent does not support session/close');
+      err.code = 'UNSUPPORTED_CAPABILITY';
+      throw err;
+    }
+    if (!this.connected) {
+      throw new Error('ACP client is not connected');
+    }
+    const targetSessionId = String(sessionId || this.sessionId || '');
+    if (!targetSessionId) {
+      throw new Error('sessionId is required');
+    }
+    return await this.sendRequest(
+      'session/close',
+      {
+        sessionId: targetSessionId,
+      },
+      this.initTimeoutMs
+    );
   }
 
   async listSessions() {
@@ -1420,56 +1670,149 @@ class AcpSessionClient extends EventEmitter {
     }
   }
 
+  _resolveAndVerifyWriteTarget(requestedPath, expectedSafePath) {
+    if (!this.isWorkspaceTrusted()) {
+      throw new Error('Workspace is untrusted');
+    }
+    const lockedPath = resolveSafeWorkspacePath(this.workspaceRoot, requestedPath);
+    if (expectedSafePath !== undefined && lockedPath !== expectedSafePath) {
+      throw new Error('Target path resolved inconsistently under write lock: ' + requestedPath);
+    }
+    const canonicalRoot = fs.realpathSync(this.workspaceRoot);
+    const rawCandidate = path.isAbsolute(requestedPath)
+      ? path.resolve(requestedPath)
+      : path.resolve(canonicalRoot, requestedPath);
+    if (rawCandidate !== lockedPath) {
+      throw new Error('Symlink write target rejected: ' + requestedPath);
+    }
+    for (const candidatePath of [rawCandidate, lockedPath]) {
+      let stat = null;
+      try {
+        stat = fs.lstatSync(candidatePath);
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      if (stat && stat.isSymbolicLink()) {
+        throw new Error('Symlink write target rejected: ' + requestedPath);
+      }
+    }
+    return lockedPath;
+  }
+
   async _handlePermissionRequest(params) {
+    if (!this.isWorkspaceTrusted()) {
+      return { outcome: { outcome: 'cancelled' } };
+    }
     if (typeof this.onPermissionRequest === 'function') {
-      return await this.onPermissionRequest(params);
+      const result = await this.onPermissionRequest(params);
+      if (!this.isWorkspaceTrusted()) {
+        return { outcome: { outcome: 'cancelled' } };
+      }
+      return result;
     }
     return { outcome: { outcome: 'cancelled' } };
   }
 
   async _handleReadTextFile(params) {
-    const safePath = resolveSafeWorkspacePath(this.workspaceRoot, params.path);
+    if (!this.isWorkspaceTrusted()) {
+      throw new Error('Workspace is untrusted');
+    }
+    const reqParams = params && typeof params === 'object' ? params : {};
+    const safePath = resolveSafeWorkspacePath(this.workspaceRoot, reqParams.path);
     let content = null;
     if (typeof this.readOpenEditorText === 'function') {
       content = await this.readOpenEditorText(safePath);
+      if (!this.isWorkspaceTrusted()) {
+        throw new Error('Workspace is untrusted');
+      }
     }
     if (content === null || content === undefined) {
-      const stat = fs.statSync(safePath);
+      const lockedPath = resolveSafeWorkspacePath(this.workspaceRoot, reqParams.path);
+      if (lockedPath !== safePath) {
+        throw new Error('Target path resolved inconsistently during read: ' + reqParams.path);
+      }
+      const stat = fs.lstatSync(lockedPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error('Symlink read target rejected: ' + reqParams.path);
+      }
+      if (!stat.isFile()) {
+        throw new Error('Target path is not a regular file: ' + reqParams.path);
+      }
       if (stat.size > MAX_READ_BYTES) {
         throw new Error(`File exceeds ${MAX_READ_BYTES} byte read limit`);
       }
-      content = fs.readFileSync(safePath, 'utf8');
+      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+      const fd = fs.openSync(lockedPath, openFlags);
+      try {
+        const fdStat = fs.fstatSync(fd);
+        if (!fdStat.isFile()) {
+          throw new Error('Target path is not a regular file: ' + reqParams.path);
+        }
+        if (fdStat.size > MAX_READ_BYTES) {
+          throw new Error(`File exceeds ${MAX_READ_BYTES} byte read limit`);
+        }
+        content = fs.readFileSync(fd, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
     }
     return {
-      content: sliceLines(content, params.line, params.limit),
+      content: sliceLines(content, reqParams.line, reqParams.limit),
     };
   }
 
   async _handleWriteTextFile(params) {
-    const safePath = resolveSafeWorkspacePath(this.workspaceRoot, params.path);
-    const content = String(params.content ?? '');
+    if (!this.isWorkspaceTrusted()) {
+      throw new Error('Workspace is untrusted');
+    }
+    const reqParams = params && typeof params === 'object' ? params : {};
+    const safePath = this._resolveAndVerifyWriteTarget(reqParams.path);
+    const content = String(reqParams.content ?? '');
     if (Buffer.byteLength(content, 'utf8') > MAX_READ_BYTES) {
       throw new Error(`Write exceeds ${MAX_READ_BYTES} byte limit`);
     }
-    if (typeof this.onBeforeWriteTextFile === 'function') {
-      await this.onBeforeWriteTextFile(safePath, content);
-    }
-    let handledByEditor = false;
-    if (typeof this.writeOpenEditorText === 'function') {
-      handledByEditor = Boolean(await this.writeOpenEditorText(safePath, content));
-    }
-    if (!handledByEditor) {
-      fs.mkdirSync(path.dirname(safePath), { recursive: true });
-      fs.writeFileSync(safePath, content, 'utf8');
-    }
-    this.emit('fileWritten', { path: safePath });
+    await this.withWriteLock(safePath, async () => {
+      const lockedPath = this._resolveAndVerifyWriteTarget(reqParams.path, safePath);
+      if (typeof this.onBeforeWriteTextFile === 'function') {
+        await this.onBeforeWriteTextFile(lockedPath, content);
+        this._resolveAndVerifyWriteTarget(reqParams.path, safePath);
+      }
+      let handledByEditor = false;
+      if (typeof this.writeOpenEditorText === 'function') {
+        handledByEditor = Boolean(await this.writeOpenEditorText(lockedPath, content));
+        if (!handledByEditor) {
+          this._resolveAndVerifyWriteTarget(reqParams.path, safePath);
+        }
+      }
+      if (!handledByEditor) {
+        fs.mkdirSync(path.dirname(lockedPath), { recursive: true });
+        const openFlags =
+          fs.constants.O_WRONLY |
+          fs.constants.O_CREAT |
+          fs.constants.O_TRUNC |
+          (fs.constants.O_NOFOLLOW || 0);
+        const fd = fs.openSync(lockedPath, openFlags, 0o666);
+        try {
+          fs.writeFileSync(fd, content, 'utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      this.emit('fileWritten', { path: lockedPath });
+    });
     return {};
   }
 
   async _handleTerminalCreate(params) {
+    if (!this.isWorkspaceTrusted()) {
+      throw new Error('Workspace is untrusted');
+    }
     if (this.terminals.size >= MAX_TERMINALS) {
       throw new Error(`Maximum concurrent ACP terminals (${MAX_TERMINALS}) reached`);
     }
+    params = params && typeof params === 'object' ? params : {};
     const command = String(params.command || '').trim();
     if (!command) throw new Error('terminal/create requires command');
     const args = Array.isArray(params.args) ? params.args.map(String) : [];
@@ -1647,6 +1990,7 @@ module.exports = {
   inspectToolRawInput,
   mergeToolCallMetadata,
   mergeToolCallParams,
+  extractToolCandidatePaths,
   sliceLines,
   isAuthRequiredError,
   redactSensitiveText,
