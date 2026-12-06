@@ -10,9 +10,24 @@ const { URL, fileURLToPath } = require('node:url');
 const PROTOCOL_VERSION = 1;
 const DEFAULT_INIT_TIMEOUT_MS = 45_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
+const DEFAULT_PROMPT_IDLE_TIMEOUT_MS = 300_000;
+const DEFAULT_PROMPT_MAX_TIMEOUT_MS = 1_800_000;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 const MAX_TERMINALS = 8;
 const DEFAULT_TERMINAL_OUTPUT_LIMIT = 256 * 1024;
+
+function normalizePositiveTimeoutMs(value, fallback) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const num = Number(value);
+    if (Number.isFinite(num) && num > 0) {
+      return num;
+    }
+  }
+  return fallback;
+}
 
 const ZERO_TRACE_ID = '0'.repeat(32);
 const ZERO_SPAN_ID = '0'.repeat(16);
@@ -898,6 +913,8 @@ class AcpSessionClient extends EventEmitter {
    * @param {(absPath: string, content: string) => Promise<void>|void} [options.onBeforeWriteTextFile]
    * @param {number} [options.initTimeoutMs]
    * @param {number} [options.requestTimeoutMs]
+   * @param {number} [options.promptIdleTimeoutMs]
+   * @param {number} [options.promptMaxTimeoutMs]
    * @param {string} [options.clientVersion]
    */
   constructor(options) {
@@ -910,9 +927,17 @@ class AcpSessionClient extends EventEmitter {
     this.readOpenEditorText = options.readOpenEditorText || null;
     this.writeOpenEditorText = options.writeOpenEditorText || null;
     this.onBeforeWriteTextFile = options.onBeforeWriteTextFile || null;
-    this.initTimeoutMs = options.initTimeoutMs || DEFAULT_INIT_TIMEOUT_MS;
-    this.requestTimeoutMs = options.requestTimeoutMs || DEFAULT_REQUEST_TIMEOUT_MS;
-    this.clientVersion = options.clientVersion || '0.10.6';
+    this.initTimeoutMs = normalizePositiveTimeoutMs(options.initTimeoutMs, DEFAULT_INIT_TIMEOUT_MS);
+    this.requestTimeoutMs = normalizePositiveTimeoutMs(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
+    this.promptIdleTimeoutMs = normalizePositiveTimeoutMs(
+      options.promptIdleTimeoutMs,
+      this.requestTimeoutMs || DEFAULT_PROMPT_IDLE_TIMEOUT_MS
+    );
+    this.promptMaxTimeoutMs = normalizePositiveTimeoutMs(
+      options.promptMaxTimeoutMs,
+      DEFAULT_PROMPT_MAX_TIMEOUT_MS
+    );
+    this.clientVersion = options.clientVersion || '0.10.7';
 
     this.proc = null;
     this.connected = false;
@@ -925,6 +950,8 @@ class AcpSessionClient extends EventEmitter {
     this.sessionTitle = null;
     this.nextRpcId = 1;
     this.pendingRequests = new Map();
+    this._activePermissionWaits = new Set();
+    this._nextPermissionWaitSeq = 1;
     this.stdoutBuffer = '';
     this.terminals = new Map();
     this.nextTerminalSeq = 1;
@@ -987,16 +1014,23 @@ class AcpSessionClient extends EventEmitter {
     proc.stdout.on('data', (chunk) => this._onStdoutData(chunk));
     proc.stderr.on('data', (chunk) => {
       const text = String(chunk || '').trim();
-      if (text) this.emit('stderr', text);
+      if (text) {
+        if (this.connected) {
+          this._touchPromptActivity();
+        }
+        this.emit('stderr', text);
+      }
     });
     proc.on('error', (err) => {
-      this._rejectAllPending(err);
       this.connected = false;
+      this._activePermissionWaits.clear();
+      this._rejectAllPending(err);
       this.emit('error', err);
     });
     proc.on('exit', (code, signal) => {
       this.connected = false;
       this.proc = null;
+      this._activePermissionWaits.clear();
       const err = new Error(`ACP agent exited (code=${code}, signal=${signal})`);
       this._rejectAllPending(err);
       this._cleanupAllTerminals();
@@ -1154,7 +1188,7 @@ class AcpSessionClient extends EventEmitter {
         sessionId: this.sessionId,
         prompt: blocks,
       },
-      this.requestTimeoutMs
+      this.promptIdleTimeoutMs
     );
   }
 
@@ -1225,19 +1259,88 @@ class AcpSessionClient extends EventEmitter {
     });
   }
 
-  sendRequest(method, params, timeoutMs = this.requestTimeoutMs) {
+  sendRequest(method, params, timeoutMs) {
     return new Promise((resolve, reject) => {
       if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
         reject(new Error('ACP agent process is not running'));
         return;
       }
       const id = this.nextRpcId++;
-      const timer = setTimeout(() => {
-        if (this.pendingRequests.delete(id)) {
-          reject(new Error(`ACP request timed out (${method}, ${timeoutMs}ms)`));
+      if (method === 'session/prompt') {
+        const idleMs = normalizePositiveTimeoutMs(timeoutMs, this.promptIdleTimeoutMs);
+        const maxMs = this.promptMaxTimeoutMs;
+        const pending = {
+          id,
+          method,
+          resolve,
+          reject,
+          timer: null,
+          idleTimer: null,
+          maxTimer: null,
+          idleTimeoutMs: idleMs,
+          maxTimeoutMs: maxMs,
+          armIdleTimer: null,
+        };
+        pending.armIdleTimer = () => {
+          if (!this.pendingRequests.has(id)) return;
+          if (this._activePermissionWaits.size > 0) return;
+          if (pending.idleTimer) {
+            clearTimeout(pending.idleTimer);
+            pending.idleTimer = null;
+          }
+          pending.idleTimer = setTimeout(() => {
+            if (this.pendingRequests.delete(id)) {
+              this._clearPendingTimers(pending);
+              try {
+                this.cancel();
+              } catch (_) {}
+              reject(new Error(`ACP request timed out (session/prompt, idle ${idleMs}ms)`));
+            }
+          }, idleMs);
+        };
+        pending.maxTimer = setTimeout(() => {
+          if (this.pendingRequests.delete(id)) {
+            this._clearPendingTimers(pending);
+            try {
+              this.cancel();
+            } catch (_) {}
+            reject(new Error(`ACP request timed out (session/prompt, max ${maxMs}ms)`));
+          }
+        }, maxMs);
+        this.pendingRequests.set(id, pending);
+        pending.armIdleTimer();
+        try {
+          this._writeJson({
+            jsonrpc: '2.0',
+            id,
+            method,
+            params,
+          });
+        } catch (err) {
+          this.pendingRequests.delete(id);
+          this._clearPendingTimers(pending);
+          reject(err);
         }
-      }, timeoutMs);
-      this.pendingRequests.set(id, { resolve, reject, timer, method });
+        return;
+      }
+
+      const fixedTimeoutMs = normalizePositiveTimeoutMs(timeoutMs, this.requestTimeoutMs);
+      const pending = {
+        id,
+        method,
+        resolve,
+        reject,
+        timer: null,
+        idleTimer: null,
+        maxTimer: null,
+      };
+      pending.timer = setTimeout(() => {
+        if (this.pendingRequests.delete(id)) {
+          this._clearPendingTimers(pending);
+          reject(new Error(`ACP request timed out (${method}, ${fixedTimeoutMs}ms)`));
+        }
+      }, fixedTimeoutMs);
+      this.pendingRequests.set(id, pending);
       try {
         this._writeJson({
           jsonrpc: '2.0',
@@ -1246,8 +1349,8 @@ class AcpSessionClient extends EventEmitter {
           params,
         });
       } catch (err) {
-        clearTimeout(timer);
         this.pendingRequests.delete(id);
+        this._clearPendingTimers(pending);
         reject(err);
       }
     });
@@ -1259,6 +1362,7 @@ class AcpSessionClient extends EventEmitter {
     this.modes = null;
     this.configOptions = [];
     this.sessionTitle = null;
+    this._activePermissionWaits.clear();
     this._cleanupAllTerminals();
     const proc = this.proc;
     this.proc = null;
@@ -1269,17 +1373,27 @@ class AcpSessionClient extends EventEmitter {
     } catch (_) {}
     await new Promise((resolve) => {
       let settled = false;
+      let killTimer = null;
       const done = () => {
         if (!settled) {
           settled = true;
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = null;
+          }
           resolve();
         }
       };
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        done();
+        return;
+      }
       proc.once('exit', done);
       try {
         proc.kill('SIGTERM');
       } catch (_) {}
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
+        killTimer = null;
         try {
           if (proc.exitCode === null && proc.signalCode === null) {
             proc.kill('SIGKILL');
@@ -1287,6 +1401,9 @@ class AcpSessionClient extends EventEmitter {
         } catch (_) {}
         done();
       }, 1500);
+      if (killTimer && typeof killTimer.unref === 'function') {
+        killTimer.unref();
+      }
     });
   }
 
@@ -1329,7 +1446,7 @@ class AcpSessionClient extends EventEmitter {
       const pending = this.pendingRequests.get(msg.id);
       if (!pending) return;
       this.pendingRequests.delete(msg.id);
-      clearTimeout(pending.timer);
+      this._clearPendingTimers(pending);
       if (msg.error) {
         const err = new Error(msg.error.message || 'ACP error');
         err.code = msg.error.code;
@@ -1344,6 +1461,14 @@ class AcpSessionClient extends EventEmitter {
     // Incoming notification from agent
     if (msg.id === undefined && typeof msg.method === 'string') {
       if (msg.method === 'session/update' && msg.params) {
+        const notifSessionId =
+          msg.params.sessionId !== undefined && msg.params.sessionId !== null
+            ? String(msg.params.sessionId)
+            : '';
+        const sessionMatches = !notifSessionId || !this.sessionId || notifSessionId === this.sessionId;
+        if (this.connected && sessionMatches) {
+          this._touchPromptActivity();
+        }
         const update = msg.params.update;
         if (update && update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
           this.configOptions = update.configOptions;
@@ -1361,6 +1486,16 @@ class AcpSessionClient extends EventEmitter {
         }
         this.emit('sessionUpdate', msg.params);
       } else {
+        if (this.connected) {
+          const notifSessionId =
+            msg.params && msg.params.sessionId !== undefined && msg.params.sessionId !== null
+              ? String(msg.params.sessionId)
+              : '';
+          const sessionMatches = !notifSessionId || !this.sessionId || notifSessionId === this.sessionId;
+          if (sessionMatches) {
+            this._touchPromptActivity();
+          }
+        }
         this.emit('notification', msg);
       }
       return;
@@ -1373,6 +1508,14 @@ class AcpSessionClient extends EventEmitter {
   }
 
   async _handleAgentRequest(id, method, params) {
+    let waitToken = null;
+    if (method === 'session/request_permission') {
+      waitToken = this._nextPermissionWaitSeq++;
+      this._activePermissionWaits.add(waitToken);
+      this._pausePromptIdleTimers();
+    } else if (this.connected) {
+      this._touchPromptActivity();
+    }
     try {
       let result;
       switch (method) {
@@ -1417,6 +1560,13 @@ class AcpSessionClient extends EventEmitter {
           error: createJsonRpcError(-32000, err && err.message ? err.message : String(err)),
         });
       } catch (_) {}
+    } finally {
+      if (waitToken !== null) {
+        this._activePermissionWaits.delete(waitToken);
+      }
+      if (this.connected) {
+        this._touchPromptActivity();
+      }
     }
   }
 
@@ -1532,8 +1682,20 @@ class AcpSessionClient extends EventEmitter {
       }
     };
 
-    child.stdout.on('data', appendOutput);
-    child.stderr.on('data', appendOutput);
+    const onTerminalActivity = () => {
+      if (this.connected) {
+        this._touchPromptActivity();
+      }
+    };
+
+    child.stdout.on('data', (buf) => {
+      appendOutput(buf);
+      onTerminalActivity();
+    });
+    child.stderr.on('data', (buf) => {
+      appendOutput(buf);
+      onTerminalActivity();
+    });
 
     record.exitPromise = new Promise((resolve) => {
       const finish = (exitCode, signal) => {
@@ -1542,6 +1704,7 @@ class AcpSessionClient extends EventEmitter {
             exitCode: typeof exitCode === 'number' ? exitCode : null,
             signal: signal ? String(signal) : null,
           };
+          onTerminalActivity();
           resolve(record.exitStatus);
         }
       };
@@ -1586,7 +1749,7 @@ class AcpSessionClient extends EventEmitter {
         record.child.kill('SIGTERM');
       } catch (_) {}
     }
-    setTimeout(() => {
+    const killTimer = setTimeout(() => {
       if (!record.exitStatus) {
         try {
           if (pid) process.kill(-pid, 'SIGKILL');
@@ -1597,7 +1760,13 @@ class AcpSessionClient extends EventEmitter {
           } catch (_) {}
         }
       }
-    }, 1000).unref();
+    }, 1000);
+    if (typeof killTimer.unref === 'function') {
+      killTimer.unref();
+    }
+    if (record.exitPromise && typeof record.exitPromise.then === 'function') {
+      record.exitPromise.then(() => clearTimeout(killTimer));
+    }
   }
 
   _handleTerminalKill(params) {
@@ -1624,9 +1793,45 @@ class AcpSessionClient extends EventEmitter {
     this.terminals.clear();
   }
 
+  _clearPendingTimers(pending) {
+    if (!pending) return;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    if (pending.idleTimer) {
+      clearTimeout(pending.idleTimer);
+      pending.idleTimer = null;
+    }
+    if (pending.maxTimer) {
+      clearTimeout(pending.maxTimer);
+      pending.maxTimer = null;
+    }
+  }
+
+  _pausePromptIdleTimers() {
+    for (const pending of this.pendingRequests.values()) {
+      if (pending.method === 'session/prompt' && pending.idleTimer) {
+        clearTimeout(pending.idleTimer);
+        pending.idleTimer = null;
+      }
+    }
+  }
+
+  _touchPromptActivity() {
+    if (this._activePermissionWaits.size > 0) {
+      return;
+    }
+    for (const pending of this.pendingRequests.values()) {
+      if (pending.method === 'session/prompt' && typeof pending.armIdleTimer === 'function') {
+        pending.armIdleTimer();
+      }
+    }
+  }
+
   _rejectAllPending(err) {
     for (const pending of this.pendingRequests.values()) {
-      clearTimeout(pending.timer);
+      this._clearPendingTimers(pending);
       pending.reject(err);
     }
     this.pendingRequests.clear();
@@ -1635,6 +1840,10 @@ class AcpSessionClient extends EventEmitter {
 
 module.exports = {
   PROTOCOL_VERSION,
+  DEFAULT_INIT_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_PROMPT_IDLE_TIMEOUT_MS,
+  DEFAULT_PROMPT_MAX_TIMEOUT_MS,
   DEFAULT_AGENT_PRESETS,
   SAFE_AUTO_KINDS,
   FORBIDDEN_AUTO_KINDS,

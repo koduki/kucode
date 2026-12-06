@@ -7,6 +7,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,6 +23,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @Category(MediumTest::class)
@@ -441,9 +443,293 @@ class OpenVsCodeLauncherTest {
         } finally {
             proc?.let { if (it.isAlive) runCatching { it.destroyForcibly() } }
             if (grandchildPid != null && !isProcessReapedOrDead(grandchildPid!!, grandchildStart)) {
-                runCatching { ProcessBuilder("kill", "-KILL", grandchildPid.toString()).start().waitFor() }
+                forceKillFallback(grandchildPid!!)
             }
             deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun sendPosixSignalWithCandidates_usesExecutableExternalKillCandidateAndPathWithoutShFallback() {
+        val base = Files.createTempDirectory("kucode-kill-candidate").toFile()
+        try {
+            val killMarker = File(base, "kill-args.txt")
+            val shMarker = File(base, "sh-called.txt")
+            val fakeKill = File(base, "fake-kill").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    printf '%s %s\n' "$1" "$2" > '${killMarker.absolutePath}'
+                    exit 0
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+            val spySh = File(base, "spy-sh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    printf 'called\n' > '${shMarker.absolutePath}'
+                    exit 0
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+
+            assertTrue(
+                sendPosixSignalWithCandidates(
+                    pid = 4242L,
+                    signalName = "term",
+                    killCandidates = listOf("/nonexistent/kill", fakeKill.absolutePath),
+                    shCandidates = listOf(spySh.absolutePath),
+                    pathEnv = "",
+                ),
+            )
+            assertEquals("-TERM 4242", killMarker.readText().trim())
+            assertFalse("sh fallback must not run when external kill succeeds", shMarker.exists())
+
+            // Also verify PATH lookup resolves executable `kill` when killCandidates is empty
+            val pathBinDir = File(base, "bin").apply { mkdirs() }
+            val pathMarker = File(base, "path-kill-args.txt")
+            File(pathBinDir, "kill").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    printf '%s %s\n' "$1" "$2" > '${pathMarker.absolutePath}'
+                    exit 0
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+            assertTrue(
+                sendPosixSignalWithCandidates(
+                    pid = 5151L,
+                    signalName = " INT ",
+                    killCandidates = emptyList(),
+                    shCandidates = listOf(spySh.absolutePath),
+                    pathEnv = pathBinDir.absolutePath,
+                ),
+            )
+            assertEquals("-INT 5151", pathMarker.readText().trim())
+            assertFalse("sh fallback must not run when PATH kill succeeds", shMarker.exists())
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun sendPosixSignalWithCandidates_fallsBackToPosixShWhenExternalKillMissingOrEnoent() {
+        val base = Files.createTempDirectory("kucode-sh-fallback").toFile()
+        var procTerm: Process? = null
+        var procTermPid: Long? = null
+        var procKill: Process? = null
+        var procKillPid: Long? = null
+        try {
+            // 1. Missing external kill + empty PATH falls back to sh built-in kill
+            procTerm = ProcessBuilder("sleep", "30").start()
+            procTermPid = extractProcessPid(procTerm)
+            assertNotNull(procTermPid)
+            assertTrue(procTerm.isAlive)
+
+            assertTrue(
+                sendPosixSignalWithCandidates(
+                    pid = procTermPid!!,
+                    signalName = "TERM",
+                    killCandidates = listOf("/nonexistent/kill"),
+                    pathEnv = "",
+                ),
+            )
+            assertTrue(procTerm.waitFor(3, TimeUnit.SECONDS))
+            assertFalse(procTerm.isAlive)
+
+            // 2. Executable kill failing ProcessBuilder.start() with IOException (ENOENT) falls back to sh
+            val brokenKill = File(base, "broken-kill").apply {
+                writeText("#!/nonexistent/kucode/interpreter\n")
+                setExecutable(true)
+            }
+            procKill = ProcessBuilder("sleep", "30").start()
+            procKillPid = extractProcessPid(procKill)
+            assertNotNull(procKillPid)
+            assertTrue(procKill.isAlive)
+
+            assertTrue(
+                sendPosixSignalWithCandidates(
+                    pid = procKillPid!!,
+                    signalName = " kill ",
+                    killCandidates = listOf(brokenKill.absolutePath),
+                    pathEnv = "",
+                ),
+            )
+            assertTrue(procKill.waitFor(3, TimeUnit.SECONDS))
+            assertFalse(procKill.isAlive)
+        } finally {
+            procTerm?.let { if (it.isAlive) runCatching { it.destroyForcibly() } }
+            procKill?.let { if (it.isAlive) runCatching { it.destroyForcibly() } }
+            procTermPid?.let { forceKillFallback(it) }
+            procKillPid?.let { forceKillFallback(it) }
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun sendPosixSignalWithCandidates_doesNotFallbackWhenExternalKillExitsNonZero() {
+        val base = Files.createTempDirectory("kucode-kill-nonzero").toFile()
+        try {
+            val killMarker = File(base, "kill-ran.txt")
+            val shMarker = File(base, "sh-ran.txt")
+            val failingKill = File(base, "failing-kill").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    printf 'ran\n' > '${killMarker.absolutePath}'
+                    exit 1
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+            val spySh = File(base, "spy-sh").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    printf 'sh\n' > '${shMarker.absolutePath}'
+                    exit 0
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+
+            assertFalse(
+                sendPosixSignalWithCandidates(
+                    pid = 999_999L,
+                    signalName = "TERM",
+                    killCandidates = listOf(failingKill.absolutePath),
+                    shCandidates = listOf(spySh.absolutePath),
+                    pathEnv = "",
+                ),
+            )
+            assertTrue(killMarker.isFile)
+            assertFalse(shMarker.exists())
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun sendPosixSignalWithCandidates_rejectsInvalidPidAndUnknownOrInjectionSignals() {
+        val base = Files.createTempDirectory("kucode-kill-validate").toFile()
+        try {
+            val injectionMarker = File(base, "injected")
+            val spyMarker = File(base, "spy-called")
+            val spyKill = File(base, "spy-kill").apply {
+                writeText(
+                    """
+                    #!/bin/sh
+                    printf 'called\n' > '${spyMarker.absolutePath}'
+                    exit 0
+                    """.trimIndent() + "\n",
+                )
+                setExecutable(true)
+            }
+
+            for (badPid in listOf(-10L, -1L, 0L, 1L)) {
+                assertFalse(
+                    sendPosixSignalWithCandidates(
+                        pid = badPid,
+                        signalName = "TERM",
+                        killCandidates = listOf(spyKill.absolutePath),
+                        pathEnv = "",
+                    ),
+                )
+            }
+
+            val badSignals = listOf(
+                "",
+                "   ",
+                "SIGFOO",
+                "9",
+                "USR1",
+                "TERM; touch ${injectionMarker.absolutePath}",
+                "$(touch ${injectionMarker.absolutePath})",
+            )
+            for (badSig in badSignals) {
+                assertFalse(
+                    sendPosixSignalWithCandidates(
+                        pid = 12345L,
+                        signalName = badSig,
+                        killCandidates = listOf(spyKill.absolutePath),
+                        pathEnv = "",
+                    ),
+                )
+            }
+            assertFalse(spyMarker.exists())
+            assertFalse(injectionMarker.exists())
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun sendPosixSignalWithCandidates_preservesThreadInterruptedStatus() {
+        var proc: Process? = null
+        var childPid: Long? = null
+        try {
+            proc = ProcessBuilder("sleep", "30").start()
+            childPid = extractProcessPid(proc)
+            assertNotNull(childPid)
+
+            Thread.currentThread().interrupt()
+            var invalidPidOk = true
+            var badSigOk = true
+            var fallbackOk = false
+            val preserved = try {
+                invalidPidOk = sendPosixSignalWithCandidates(pid = 0L, signalName = "TERM")
+                badSigOk = sendPosixSignalWithCandidates(pid = childPid!!, signalName = "SIGFOO")
+                fallbackOk = sendPosixSignalWithCandidates(
+                    pid = childPid!!,
+                    signalName = "KILL",
+                    killCandidates = listOf("/nonexistent/kill"),
+                    pathEnv = "",
+                )
+                Thread.interrupted()
+            } finally {
+                Thread.interrupted()
+            }
+
+            assertFalse(invalidPidOk)
+            assertFalse(badSigOk)
+            assertTrue(fallbackOk)
+            assertTrue("Caller interrupt flag must remain preserved", preserved)
+            assertTrue(proc.waitFor(3, TimeUnit.SECONDS))
+        } finally {
+            proc?.let { if (it.isAlive) runCatching { it.destroyForcibly() } }
+            childPid?.let { forceKillFallback(it) }
+        }
+    }
+
+    private fun forceKillFallback(pid: Long) {
+        if (pid <= 1L) return
+        var wasInterrupted = Thread.interrupted()
+        var killer: Process? = null
+        try {
+            killer = ProcessBuilder("sh", "-c", "kill -KILL \"\$1\"", "kucode-kill", pid.toString()).start()
+            if (!killer.waitFor(2, TimeUnit.SECONDS)) {
+                runCatching { killer.destroyForcibly() }
+            }
+        } catch (_: InterruptedException) {
+            wasInterrupted = true
+            killer?.let { runCatching { it.destroyForcibly() } }
+        } catch (_: Exception) {
+            // Best-effort cleanup
+        } finally {
+            killer?.let { p ->
+                runCatching { p.outputStream.close() }
+                runCatching { p.inputStream.close() }
+                runCatching { p.errorStream.close() }
+                if (p.isAlive) runCatching { p.destroyForcibly() }
+            }
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 

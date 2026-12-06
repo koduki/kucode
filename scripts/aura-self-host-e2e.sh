@@ -16,7 +16,7 @@ kucode sdk doctor | tee "$out/sdk-doctor.json"
 python3 "$root/scripts/runtime-assets.py" fetch --lock "$root/runtime-assets.lock.json"
 cp "$root/runtime-assets.lock.json" "$out/"
 python3 -m unittest discover -s "$root/tests" -p test_runtime_assets.py -v
-(cd "$root"; node --test tests/*.test.cjs)
+(cd "$root"; env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node --test tests/*.test.cjs)
 gradle_args=(:app:testDebugUnitTest :app:testDebugMediumUnitTest :app:assembleDebug --no-daemon --max-workers=2)
 if [[ -n "${KUCODE_AAPT2:-}" ]]; then
   gradle_args+=("-Pandroid.aapt2FromMavenOverride=${KUCODE_AAPT2}")

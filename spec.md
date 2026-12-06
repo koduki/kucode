@@ -169,7 +169,7 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
 
 ### 5.3 ホスト連携・安全性
 
-PackageInstaller.SessionとIntentを利用し、APK対象/署名/パス検証、ステージング、Android標準承認、結果通知を実装する。バックグラウンド起動やpackage visibilityの制約に従う。標準権限を迂回しない。Stable/Devは独立UID・データ・SDK・認証情報・ポート・Authority・署名。Stable誤更新を防止。Dev診断は明示的なOS標準共有で取得し機密除去する。任意アプリのログ/JDWP等は保証しない。既存のトークン認証は同一UID内の隔離ではない。
+v0.10.6以降は`REQUEST_INSTALL_PACKAGES`権限を持たず、`PackageInstaller.Session`による直接インストールの代わりに、`KuCodeDocumentsProvider`と`Intent.ACTION_VIEW`を用いてAndroid標準の「Files」アプリへAPK導入を委譲する（`installMode: "files_app"`、`state: "manual_install_required"`）。Host BridgeはAPK対象・署名・パス検証（`/workspace`・`HOME`境界・`NOFOLLOW_LINKS`）、`/workspace/android-apks/`へのステージング、Stable（`dev.koduki.kucode`）誤更新防止、フォアグラウンド起動、バックグラウンド起動やpackage visibility制約の遵守を実装する。標準権限を迂回しない。Stable/Devは独立UID・データ・SDK・認証情報・ポート・Authority・署名。Dev診断は`FileProvider`等の明示的なOS標準共有で取得し機密除去する。任意アプリのログ/JDWP等は保証しない。既存のトークン認証は同一UID内の隔離ではない。
 
 ### 5.4 ビルド・配布・観測
 

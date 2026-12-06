@@ -314,4 +314,94 @@ exit 1
   }
 });
 
+test('aura-real-device-verify.sh enforces stale-APK guards and telemetry env isolation across verify/e2e/language scripts', () => {
+  const verifySrc = fs.readFileSync(VERIFY_SCRIPT, 'utf8');
+  const e2eSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'aura-self-host-e2e.sh'), 'utf8');
+  const langSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'aura-language-smoke.sh'), 'utf8');
+
+  assert.match(verifySrc, /^BUILD_GRADLE_FAILED=false$/m);
+  assert.match(verifySrc, /BUILD_GRADLE_FAILED=true/);
+  assert.match(verifySrc, /rm -f "\$OUT_DIR\/apk\.sha256"/);
+  assert.match(verifySrc, /Gradle failed before assembleDebug/);
+  assert.match(
+    verifySrc,
+    /env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node scripts\/guards\/run-oracle-tests\.mjs/,
+  );
+  assert.match(
+    verifySrc,
+    /env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node --test tests\/\*\.test\.cjs/,
+  );
+  assert.match(verifySrc, /apk_sha_mismatch_detail/);
+  assert.match(verifySrc, /results_gradle_failed/);
+  assert.match(verifySrc, /newer_android_source/);
+  assert.match(verifySrc, /-path "\$ROOT\/android\/app\/src\/main\/assets\/runtime" -prune/);
+  assert.match(verifySrc, /-newer "\$BUILT_APK"/);
+  assert.doesNotMatch(verifySrc, new RegExp('--disable-' + 'workspace-trust'));
+
+  assert.match(
+    e2eSrc,
+    /env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node --test tests\/\*\.test\.cjs/,
+  );
+  assert.match(langSrc, /import venv, ensurepip/);
+  assert.match(langSrc, /python\\tNOT RUN\\t0/);
+
+  // Behavioral check: reused --out dir with prior gradle-build-and-tests=FAIL refuses --interactive-install
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-aura-stale-guard-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const outDir = path.join(tmp, 'out-prior-fail');
+    const callLog = path.join(tmp, 'kucode-calls.log');
+    const fakeApk = path.join(tmp, 'app-debug.apk');
+
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(fakeApk, 'fake-apk-bytes\n', 'utf8');
+    fs.writeFileSync(
+      path.join(outDir, 'results.jsonl'),
+      JSON.stringify({ id: 'gradle-build-and-tests', phase: 'build', status: 'FAIL' }) + '\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(binDir, 'uname'),
+      '#!/usr/bin/env bash\nif [[ "${1:-}" == "-m" ]]; then echo "aarch64"; else echo "Linux 6.1 aarch64"; fi\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(binDir, 'kucode'),
+      `#!/usr/bin/env bash
+echo "$*" >> "${callLog}"
+if [[ "$1" == "android" && "$2" == "install" && "$3" == "/etc/hosts" ]]; then
+  echo '{"version":1,"state":"failed","message":"Path outside allowed roots"}'
+  exit 1
+fi
+echo '{"version":1,"state":"manual_install_required"}'
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const env = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      KUCODE_VERIFY_APK: fakeApk,
+    };
+    delete env.NODE_TEST_CONTEXT;
+
+    const res = spawnSync(
+      'bash',
+      [VERIFY_SCRIPT, '--phase', 'bridge', '--interactive-install', '--out', outDir],
+      { cwd: REPO_ROOT, env, encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const report = JSON.parse(fs.readFileSync(path.join(outDir, 'results.json'), 'utf8'));
+    const bridgeChk = report.checks.find((c) => c.id === 'bridge-install-launch');
+    assert.equal(bridgeChk?.status, 'NOT RUN');
+    assert.match(bridgeChk?.detail || '', /Gradle build\/tests failed/);
+    assert.doesNotMatch(fs.readFileSync(callLog, 'utf8'), /android install .*app-debug\.apk/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
 
