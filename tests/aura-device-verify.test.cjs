@@ -78,7 +78,7 @@ test('aura-verify-report.mjs redacts tokens, parses JUnit & language TSV, and co
     );
     fs.writeFileSync(
       path.join(tmp, 'android-capabilities.json'),
-      JSON.stringify({ version: 1, packageName: 'dev.koduki.kucode', canInstall: true, notifications: true }),
+      JSON.stringify({ version: 1, packageName: 'dev.koduki.kucode', installMode: 'files_app', canInstall: false, notifications: true }),
       'utf8',
     );
     fs.writeFileSync(
@@ -114,6 +114,8 @@ test('aura-verify-report.mjs redacts tokens, parses JUnit & language TSV, and co
 
     const report = mod.generateReportForDir(tmp);
     assert.equal(report.meta.hostPackage, 'dev.koduki.kucode');
+    assert.equal(report.meta.installMode, 'files_app');
+    assert.equal(report.meta.canInstall, false);
     assert.equal(report.meta.javaHome, '/usr/lib/jvm/java-17-openjdk-arm64');
     assert.equal(report.meta.apkSha256, 'deadbeef12345678');
     assert.equal(report.languages.length, 3);
@@ -139,6 +141,7 @@ test('aura-verify-report.mjs redacts tokens, parses JUnit & language TSV, and co
     const summary = fs.readFileSync(path.join(tmp, 'SUMMARY.md'), 'utf8');
     assert.ok(!summary.includes('leakme'), 'SUMMARY.md must redact leaked tokens');
     assert.match(summary, /tkn=\[REDACTED\]/);
+    assert.match(summary, /installMode=`files_app`/);
     assert.match(summary, /PosixShellExecutorTest/);
     assert.match(summary, /Manual Physical XR Gates/);
   } finally {
@@ -166,6 +169,8 @@ test('aura-real-device-verify.sh marks apk-verify NOT RUN when zipalign/apksigne
   assert.match(scriptSrc, /host bridge unavailable\|timed out\|ECONNREFUSED\|ECONNRESET/);
   assert.match(scriptSrc, /!Array\.isArray\(manifest\.files\) \|\| manifest\.files\.length === 0/);
   assert.match(scriptSrc, /d\.architecture !== "arm64" \|\| nonArm > 0 \|\| !d\.javaHome \|\| d\.javaHome === "unknown"/);
+  assert.match(scriptSrc, /INSTALL_MODE" == "files_app"/);
+  assert.match(scriptSrc, /manual_install_required/);
 
   const mod = await import('../scripts/aura-verify-report.mjs');
   const issues = mod.evaluateIssueReadiness([
@@ -179,4 +184,134 @@ test('aura-real-device-verify.sh marks apk-verify NOT RUN when zipalign/apksigne
   assert.equal(iss18.readyToClose, false);
   assert.deepEqual(iss18.autoNotRun, ['apk-verify']);
 });
+
+test('aura-real-device-verify.sh files_app gate never passes in non-TTY without explicit confirmation and matching SHA-256 handoff', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-aura-files-app-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const wsDir = path.join(tmp, 'workspace');
+    const out1 = path.join(tmp, 'out1');
+    const out2 = path.join(tmp, 'out2');
+    const out3 = path.join(tmp, 'out3');
+    const handoffPath = path.join(tmp, 'handoff.json');
+    const callLog = path.join(tmp, 'kucode-calls.log');
+    const fakeApk = path.join(wsDir, 'app-debug.apk');
+
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(fakeApk, 'fake-apk-bytes-v1', 'utf8');
+
+    // Stub uname to simulate aarch64 inside isolated PATH
+    const unameStub = path.join(binDir, 'uname');
+    fs.writeFileSync(
+      unameStub,
+      '#!/usr/bin/env bash\nif [[ "${1:-}" == "-m" ]]; then echo "aarch64"; else echo "Linux 6.1 aarch64"; fi\n',
+      { mode: 0o755 },
+    );
+
+    // Stub kucode CLI in v0.10.6 files_app mode where launch always succeeds immediately
+    const kucodeStub = path.join(binDir, 'kucode');
+    fs.writeFileSync(
+      kucodeStub,
+      `#!/usr/bin/env bash
+echo "$*" >> "${callLog}"
+if [[ "$1" == "android" && "$2" == "capabilities" ]]; then
+  echo '{"version":1,"canInstall":false,"installMode":"files_app","notifications":true,"packageName":"dev.koduki.kucode"}'
+  exit 0
+fi
+if [[ "$1" == "android" && "$2" == "install" ]]; then
+  if [[ "$3" == "/etc/hosts" ]]; then
+    echo '{"version":1,"state":"failed","message":"Path outside allowed roots"}'
+    exit 1
+  fi
+  echo '{"version":1,"state":"manual_install_required","installMode":"files_app","filesAppPath":"KuCode/app-debug.apk","workspacePath":"${fakeApk}","filesAppOpened":true}'
+  exit 0
+fi
+if [[ "$1" == "android" && "$2" == "launch" ]]; then
+  echo '{"version":1,"state":"launched","message":""}'
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+
+    const env = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      KUCODE_VERIFY_APK: fakeApk,
+      KUCODE_FILES_INSTALL_HANDOFF: handoffPath,
+    };
+
+    // 0. --confirm-files-install without --interactive-install must be rejected
+    const badFlag = spawnSync('bash', [VERIFY_SCRIPT, '--phase', 'bridge', '--confirm-files-install', '--out', out1], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: 'utf8',
+    });
+    assert.notEqual(badFlag.status, 0);
+
+    // 1. --confirm-files-install BEFORE handoff receipt exists must stay NOT RUN and never launch
+    const resBeforeHandoff = spawnSync(
+      'bash',
+      [VERIFY_SCRIPT, '--phase', 'bridge', '--interactive-install', '--confirm-files-install', '--out', out1],
+      { cwd: REPO_ROOT, env, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    assert.equal(resBeforeHandoff.status, 0, resBeforeHandoff.stderr);
+    const rep1 = JSON.parse(fs.readFileSync(path.join(out1, 'results.json'), 'utf8'));
+    const check1 = rep1.checks.find((c) => c.id === 'bridge-install-launch');
+    assert.equal(check1.status, 'NOT RUN');
+    assert.doesNotMatch(fs.readFileSync(callLog, 'utf8'), /android launch/);
+
+    // 2. Non-TTY --interactive-install (without --confirm-files-install) exposes APK, writes handoff receipt, stays NOT RUN, never launches
+    fs.writeFileSync(callLog, '', 'utf8');
+    const resNonTty = spawnSync(
+      'bash',
+      [VERIFY_SCRIPT, '--phase', 'bridge', '--interactive-install', '--out', out2],
+      { cwd: REPO_ROOT, env, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    assert.equal(resNonTty.status, 0, resNonTty.stderr);
+    const rep2 = JSON.parse(fs.readFileSync(path.join(out2, 'results.json'), 'utf8'));
+    const check2 = rep2.checks.find((c) => c.id === 'bridge-install-launch');
+    assert.equal(check2.status, 'NOT RUN', 'Non-TTY files_app handoff must NOT auto-pass without human install confirmation');
+    const calls2 = fs.readFileSync(callLog, 'utf8');
+    assert.match(calls2, /android install .*app-debug\.apk dev\.koduki\.kucode\.debug/);
+    assert.doesNotMatch(calls2, /android launch/);
+    assert.ok(fs.existsSync(handoffPath), 'Handoff receipt must be written');
+
+    // 3. After handoff receipt exists, --confirm-files-install verifies SHA-256, does NOT re-run install on the APK, launches, and marks PASS
+    fs.writeFileSync(callLog, '', 'utf8');
+    const resConfirmed = spawnSync(
+      'bash',
+      [VERIFY_SCRIPT, '--phase', 'bridge', '--interactive-install', '--confirm-files-install', '--out', out3],
+      { cwd: REPO_ROOT, env, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    assert.equal(resConfirmed.status, 0, resConfirmed.stderr);
+    const rep3 = JSON.parse(fs.readFileSync(path.join(out3, 'results.json'), 'utf8'));
+    const check3 = rep3.checks.find((c) => c.id === 'bridge-install-launch');
+    assert.equal(check3.status, 'PASS');
+    assert.match(check3.detail, /User confirmed Files-app install/);
+    const calls3 = fs.readFileSync(callLog, 'utf8');
+    assert.doesNotMatch(calls3, /android install .*app-debug\.apk/);
+    assert.match(calls3, /android launch dev\.koduki\.kucode\.debug/);
+
+    // 4. If APK is rebuilt (different bytes) after handoff, stale receipt must be rejected (NOT RUN)
+    fs.writeFileSync(fakeApk, 'fake-apk-bytes-v2-rebuilt', 'utf8');
+    fs.writeFileSync(callLog, '', 'utf8');
+    const out4 = path.join(tmp, 'out4');
+    const resStale = spawnSync(
+      'bash',
+      [VERIFY_SCRIPT, '--phase', 'bridge', '--interactive-install', '--confirm-files-install', '--out', out4],
+      { cwd: REPO_ROOT, env, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    assert.equal(resStale.status, 0, resStale.stderr);
+    const rep4 = JSON.parse(fs.readFileSync(path.join(out4, 'results.json'), 'utf8'));
+    const check4 = rep4.checks.find((c) => c.id === 'bridge-install-launch');
+    assert.equal(check4.status, 'NOT RUN');
+    assert.doesNotMatch(fs.readFileSync(callLog, 'utf8'), /android launch/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 
