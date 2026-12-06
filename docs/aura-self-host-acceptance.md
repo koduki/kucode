@@ -10,6 +10,7 @@
 4. Use the source-controlled `runtime-assets.lock.json` (when reviewed and available). CI and the device verify it just before APK packaging; `KUCODE_RUNTIME_LOCK` or `-PkucodeRuntimeLock` can select an explicitly reviewed alternative. See [runtime assets](self-host-runtime-assets.md).
 5. Run `bash scripts/aura-self-host-e2e.sh`. This verifies runtime assets, runs Node/JVM tests, builds the APK, records its hash, requests Android's native installation confirmation and launches the Dev app. Allow unknown-app installation for Stable and enable its notifications in Android Settings. Approve the installation in Android's system UI; keep Stable focused to launch. Do not sideload unreviewed APKs.
 6. After installing the other language SDKs, run `bash scripts/aura-language-smoke.sh`. Collect results.tsv, individual version/fixture logs and failures. Missing tooling is NOT RUN, not success. These are baseline smoke tests, not complete language compatibility tests.
+7. For a unified, resumable real-device verification bundle mapped directly to Epic `#17` and `#18`–`#27` (`SUMMARY.md` + `results.json`), run `bash scripts/aura-real-device-verify.sh` (pass `--create-sentinels` before an APK update, `--verify-sentinels` after, and `--interactive-install` when ready to confirm Dev APK installation in Android's UI) or invoke the agent skill [`.agents/skills/aura-device-verify/SKILL.md`](../.agents/skills/aura-device-verify/SKILL.md) inside KuCode's ACP chat.
 
 ### Observed Debian 12 (`glibc 2.36`) toolchain findings
 
