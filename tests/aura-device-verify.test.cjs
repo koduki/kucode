@@ -156,3 +156,27 @@ test('aura-device-verify SKILL.md has valid frontmatter and enforces truthfulnes
   assert.match(content, /diagnostics-import/);
   assert.doesNotMatch(content, new RegExp('--disable-' + 'workspace-trust'));
 });
+
+test('aura-real-device-verify.sh marks apk-verify NOT RUN when zipalign/apksigner is missing and keeps #18 non-closable', async () => {
+  const scriptSrc = fs.readFileSync(VERIFY_SCRIPT, 'utf8');
+  assert.match(scriptSrc, /apk_incomplete=false/);
+  assert.match(scriptSrc, /zipalign-16KB=NOT_RUN[\s\S]{0,120}apk_incomplete=true/);
+  assert.match(scriptSrc, /apksigner=NOT_RUN[\s\S]{0,120}apk_incomplete=true/);
+  assert.match(scriptSrc, /elif \[\[ "\$apk_incomplete" == true \]\]; then\s+record_check "apk-verify" "build" "17,18,27" "NOT RUN"/);
+  assert.match(scriptSrc, /host bridge unavailable\|timed out\|ECONNREFUSED\|ECONNRESET/);
+  assert.match(scriptSrc, /!Array\.isArray\(manifest\.files\) \|\| manifest\.files\.length === 0/);
+  assert.match(scriptSrc, /d\.architecture !== "arm64" \|\| nonArm > 0 \|\| !d\.javaHome \|\| d\.javaHome === "unknown"/);
+
+  const mod = await import('../scripts/aura-verify-report.mjs');
+  const issues = mod.evaluateIssueReadiness([
+    { id: 'env-arch', status: 'PASS' },
+    { id: 'sdk-doctor', status: 'PASS' },
+    { id: 'gradle-build-and-tests', status: 'PASS' },
+    { id: 'apk-verify', status: 'NOT RUN' },
+  ]);
+  const iss18 = issues.find((i) => i.number === 18);
+  assert.equal(iss18.automatedVerdict, 'NOT RUN');
+  assert.equal(iss18.readyToClose, false);
+  assert.deepEqual(iss18.autoNotRun, ['apk-verify']);
+});
+

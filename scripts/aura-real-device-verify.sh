@@ -253,6 +253,7 @@ if phase_enabled "preflight"; then
   if command -v kucode >/dev/null 2>&1; then
     doc_rc=0
     kucode sdk doctor > "$OUT_DIR/sdk-doctor.json" 2>"$OUT_DIR/logs/sdk-doctor.err" || doc_rc=$?
+    doc_eval_rc=0
     doc_detail="$(node -e '
       const fs = require("node:fs");
       try {
@@ -260,9 +261,10 @@ if phase_enabled "preflight"; then
         const nonArm = [...Object.values(d.tools || {}), ...Object.values(d.buildTools || {}).flatMap(v => Object.values(v || {}))]
           .filter(x => x && x.abi === "non-aarch64-elf").length;
         console.log(`arch=${d.architecture} javaHome=${d.javaHome} platforms=${(d.platforms || []).join(",")} nonArm64=${nonArm}`);
-      } catch (e) { console.log("unparseable sdk-doctor.json"); }
-    ' "$OUT_DIR/sdk-doctor.json")"
-    if [[ "$doc_rc" -eq 0 ]]; then
+        if (d.architecture !== "arm64" || nonArm > 0 || !d.javaHome || d.javaHome === "unknown") process.exit(1);
+      } catch (e) { console.log("unparseable sdk-doctor.json"); process.exit(1); }
+    ' "$OUT_DIR/sdk-doctor.json")" || doc_eval_rc=$?
+    if [[ "$doc_rc" -eq 0 && "$doc_eval_rc" -eq 0 ]]; then
       record_check "sdk-doctor" "preflight" "17,18,21,27" "PASS" "$((SECONDS - t0))" "$doc_detail"
     else
       record_check "sdk-doctor" "preflight" "17,18,21,27" "FAIL" "$((SECONDS - t0))" "exit=$doc_rc ($doc_detail)"
@@ -353,6 +355,10 @@ if phase_enabled "persistence"; then
         const { execSync } = require("node:child_process");
         const [manifestPath] = process.argv.slice(1);
         const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+          console.log("Sentinel manifest contains no files to verify");
+          process.exit(1);
+        }
         const missing = [];
         for (const item of manifest.files || []) {
           if (!fs.existsSync(item.path)) { missing.push(item.path + " (missing)"); continue; }
@@ -484,17 +490,19 @@ if phase_enabled "build"; then
     if [[ -f "$BUILT_APK" ]]; then
       sha256sum "$BUILT_APK" > "$OUT_DIR/apk.sha256"
       verify_notes=("sha256=$(awk '{print substr($1,1,16)}' "$OUT_DIR/apk.sha256")...")
-      apk_ok=true
+      apk_failed=false
+      apk_incomplete=false
 
       if zipalign_bin="$(find_native_build_tool zipalign)"; then
         if "$zipalign_bin" -c -P 16 4 "$BUILT_APK" >"$OUT_DIR/logs/zipalign.log" 2>&1; then
           verify_notes+=("zipalign-16KB=PASS")
         else
           verify_notes+=("zipalign-16KB=FAIL")
-          apk_ok=false
+          apk_failed=true
         fi
       else
         verify_notes+=("zipalign-16KB=NOT_RUN(no aarch64 zipalign)")
+        apk_incomplete=true
       fi
 
       apksigner_bin="$(find "${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -rV | head -n 1 || true)"
@@ -503,16 +511,19 @@ if phase_enabled "build"; then
           verify_notes+=("apksigner=PASS")
         else
           verify_notes+=("apksigner=FAIL")
-          apk_ok=false
+          apk_failed=true
         fi
       else
         verify_notes+=("apksigner=NOT_RUN")
+        apk_incomplete=true
       fi
 
-      if [[ "$apk_ok" == true ]]; then
-        record_check "apk-verify" "build" "17,18,27" "PASS" "$((SECONDS - t0))" "${verify_notes[*]}"
-      else
+      if [[ "$apk_failed" == true ]]; then
         record_check "apk-verify" "build" "17,18,27" "FAIL" "$((SECONDS - t0))" "${verify_notes[*]}"
+      elif [[ "$apk_incomplete" == true ]]; then
+        record_check "apk-verify" "build" "17,18,27" "NOT RUN" "$((SECONDS - t0))" "${verify_notes[*]}"
+      else
+        record_check "apk-verify" "build" "17,18,27" "PASS" "$((SECONDS - t0))" "${verify_notes[*]}"
       fi
     else
       record_check "apk-verify" "build" "17,18,27" "NOT RUN" 0 "Debug APK not found at $BUILT_APK"
@@ -529,10 +540,29 @@ if phase_enabled "bridge"; then
   if command -v kucode >/dev/null 2>&1; then
     refusal_rc=0
     kucode android install /etc/hosts dev.koduki.kucode.debug >"$OUT_DIR/logs/bridge-invalid-path.json" 2>&1 || refusal_rc=$?
-    if [[ "$refusal_rc" -ne 0 ]]; then
-      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "PASS" "$((SECONDS - t0))" "Host bridge rejected out-of-scope APK path (/etc/hosts, exit=$refusal_rc)"
+    refusal_status="$(node -e '
+      const fs = require("node:fs");
+      const raw = fs.readFileSync(process.argv[1], "utf8").trim();
+      try {
+        const j = JSON.parse(raw);
+        const msg = String(j.message || "");
+        if (/host bridge unavailable|timed out|ECONNREFUSED|ECONNRESET/i.test(msg)) {
+          console.log("NOT_RUN:" + msg);
+        } else if (j.version === 1 && j.state === "failed") {
+          console.log("PASS:" + (msg || "rejected out-of-scope path"));
+        } else {
+          console.log("FAIL:unexpected response state=" + j.state);
+        }
+      } catch {
+        console.log("NOT_RUN:non-JSON CLI response");
+      }
+    ' "$OUT_DIR/logs/bridge-invalid-path.json")"
+    if [[ "$refusal_rc" -ne 0 && "$refusal_status" == PASS:* ]]; then
+      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "PASS" "$((SECONDS - t0))" "Host bridge rejected /etc/hosts (${refusal_status#PASS:})"
+    elif [[ "$refusal_status" == NOT_RUN:* ]]; then
+      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "NOT RUN" "$((SECONDS - t0))" "Host bridge unavailable (${refusal_status#NOT_RUN:})"
     else
-      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "FAIL" "$((SECONDS - t0))" "Expected rejection for out-of-scope path /etc/hosts"
+      record_check "bridge-invalid-path-refusal" "bridge" "22,27" "FAIL" "$((SECONDS - t0))" "Expected rejection for /etc/hosts (exit=$refusal_rc, ${refusal_status})"
     fi
   else
     record_check "bridge-invalid-path-refusal" "bridge" "22,27" "NOT RUN" 0 "kucode CLI not found"
