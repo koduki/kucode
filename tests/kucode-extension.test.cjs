@@ -31,13 +31,16 @@ const acpWebviewPath = path.join(extDir, 'acp-webview.js');
 const packageJsonPath = path.join(extDir, 'package.json');
 const iconSvgPath = path.join(extDir, 'icon.svg');
 
-function loadExtensionWithMockVscode(mockVscode) {
+function loadExtensionWithMockVscode(mockVscode, options = {}) {
   delete require.cache[extensionPath];
   delete require.cache[acpWebviewPath];
   delete require.cache[acpClientPath];
   const origLoad = Module._load;
   Module._load = function patchedLoad(request, parent, isMain) {
     if (request === 'vscode') return mockVscode;
+    if (options.acpWebviewMock && request === './acp-webview') {
+      return options.acpWebviewMock;
+    }
     return origLoad.call(this, request, parent, isMain);
   };
   try {
@@ -47,7 +50,7 @@ function loadExtensionWithMockVscode(mockVscode) {
   }
 }
 
-function createMockVscode() {
+function createMockVscode(options = {}) {
   const commands = new Map();
   const executedCommands = [];
   const configUpdates = [];
@@ -82,6 +85,15 @@ function createMockVscode() {
         this.id = id;
       }
     },
+    ...(options.omitThemeColor
+      ? {}
+      : {
+          ThemeColor: class ThemeColor {
+            constructor(id) {
+              this.id = id;
+            }
+          },
+        }),
     commands: {
       registerCommand(id, handler) {
         commands.set(id, handler);
@@ -98,8 +110,8 @@ function createMockVscode() {
         treeProviders.set(viewId, provider);
         return { dispose() {} };
       },
-      registerWebviewViewProvider(viewId, provider, options) {
-        webviewViewProviders.set(viewId, { provider, options });
+      registerWebviewViewProvider(viewId, provider, viewOptions) {
+        webviewViewProviders.set(viewId, { provider, options: viewOptions });
         return { dispose() {} };
       },
       createTerminal(opts) {
@@ -123,10 +135,23 @@ function createMockVscode() {
         return term;
       },
       createStatusBarItem(alignment, priority) {
-        const item = { alignment, priority, shown: false, show() { this.shown = true; }, dispose() {} };
+        const item = options.minimalStatusBarMock
+          ? { alignment, priority, shown: false, show() { this.shown = true; }, dispose() {} }
+          : {
+              alignment,
+              priority,
+              shown: false,
+              disposed: false,
+              show() { this.shown = true; },
+              hide() { this.shown = false; },
+              dispose() { this.disposed = true; },
+            };
         statusItems.push(item);
         return item;
       },
+      ...(typeof options.createWebviewPanel === 'function'
+        ? { createWebviewPanel: options.createWebviewPanel }
+        : {}),
       setStatusBarMessage(msg, timeout) {
         statusMessages.push({ msg, timeout });
         return { dispose() {} };
@@ -246,14 +271,18 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.10.7');
+  assert.equal(pkg.version, '0.11.0');
   assert.equal(pkg.main, './extension.js');
-  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 20);
+  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 24);
 
   const commandIds = new Set(pkg.contributes.commands.map((c) => c.command));
   for (const required of [
     'kucode.openAcpChat',
     'kucode.toggleAcpChat',
+    'kucode.openAgentMissionControl',
+    'kucode.jumpToWaitingAcpSession',
+    'kucode.prevAcpSession',
+    'kucode.nextAcpSession',
     'kucode.sendSelectionToAcp',
     'kucode.askAcpFixDiagnostics',
     'kucode.setupAntigravityCli',
@@ -286,6 +315,13 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.ok(agentsProp);
   assert.equal(agentsProp.scope, 'application');
   assert.equal(agentsProp.restricted, true);
+  const maxSessProp = pkg.contributes.configuration.properties['kucode.acp.maxConcurrentSessions'];
+  assert.ok(maxSessProp);
+  assert.equal(maxSessProp.scope, 'application');
+  assert.equal(maxSessProp.restricted, true);
+  assert.equal(maxSessProp.default, 4);
+  assert.equal(maxSessProp.minimum, 1);
+  assert.equal(maxSessProp.maximum, 8);
   const idleTimeoutProp = pkg.contributes.configuration.properties['kucode.acp.promptIdleTimeoutMs'];
   assert.ok(idleTimeoutProp);
   assert.equal(idleTimeoutProp.type, 'number');
@@ -297,6 +333,10 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const keybindings = pkg.contributes.keybindings || [];
   assert.ok(keybindings.some((k) => k.command === 'kucode.toggleAcpChat' && k.key === 'ctrl+alt+i'));
+  assert.ok(keybindings.some((k) => k.command === 'kucode.jumpToWaitingAcpSession' && k.key === 'alt+j'));
+  assert.ok(keybindings.some((k) => k.command === 'kucode.openAgentMissionControl' && k.key === 'ctrl+shift+a'));
+  assert.ok(keybindings.some((k) => k.command === 'kucode.prevAcpSession' && k.key === 'ctrl+alt+['));
+  assert.ok(keybindings.some((k) => k.command === 'kucode.nextAcpSession' && k.key === 'ctrl+alt+]'));
   assert.ok(keybindings.some((k) => k.command === 'kucode.sendSelectionToAcp' && k.key === 'ctrl+shift+i' && k.when === 'editorTextFocus'));
   assert.ok(keybindings.some((k) => k.command === 'kucode.editorCopy' && k.key === 'ctrl+c' && k.when === 'editorTextFocus'));
   assert.ok(keybindings.some((k) => k.command === 'kucode.editorCut' && k.key === 'ctrl+x' && k.when === 'editorTextFocus && !editorReadonly'));
@@ -307,6 +347,7 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.ok(!keybindings.some((k) => k.key === 'ctrl+c' && String(k.when).includes('terminalFocus')));
 
   const editorTitle = pkg.contributes.menus['editor/title'].map((m) => m.command);
+  assert.ok(editorTitle.includes('kucode.openAgentMissionControl'));
   assert.ok(editorTitle.includes('kucode.toggleAcpChat'));
 
   const editorCtx = pkg.contributes.menus['editor/context'].map((m) => m.command);
@@ -323,7 +364,7 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.match(svg, /<svg\b/);
 });
 
-test('activate registers all manifest commands, ACP webview provider, sidebar tree provider, and status bar item', () => {
+test('activate registers all manifest commands, ACP webview provider, sidebar tree provider, and status bar items', () => {
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   const mock = createMockVscode();
   const ext = loadExtensionWithMockVscode(mock.vscode);
@@ -331,6 +372,7 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
 
   ext.activate(context);
 
+  assert.equal(ext.EXTENSION_VERSION, '0.11.0');
   for (const cmd of pkg.contributes.commands) {
     assert.ok(mock.commands.has(cmd.command), `Missing command handler for ${cmd.command}`);
   }
@@ -340,10 +382,11 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
   assert.ok(mock.treeProviders.has('kucode.menuView'));
   const provider = mock.treeProviders.get('kucode.menuView');
   const entries = provider.getChildren();
-  assert.ok(entries.length >= 16);
+  assert.ok(entries.length >= 17);
   const sidebarCommands = new Set(entries.map((e) => e.command));
   for (const required of [
     'kucode.openAcpChat',
+    'kucode.openAgentMissionControl',
     'kucode.setupAntigravityCli',
     'kucode.setupCopilotCli',
     'kucode.editorCopy',
@@ -359,9 +402,14 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
     const item = provider.getTreeItem(entry);
     assert.ok(mock.commands.has(item.command.command), `Sidebar entry references unknown command ${item.command.command}`);
   }
-  assert.equal(mock.statusItems.length, 1);
+  assert.equal(mock.statusItems.length, 2);
   assert.equal(mock.statusItems[0].shown, true);
   assert.equal(mock.statusItems[0].command, 'kucode.openMenu');
+  assert.equal(mock.statusItems[1].shown, true);
+  assert.equal(mock.statusItems[1].alignment, mock.vscode.StatusBarAlignment.Left);
+  assert.equal(mock.statusItems[1].priority, 99);
+  assert.equal(mock.statusItems[1].command, 'kucode.openAgentMissionControl');
+  assert.equal(mock.statusItems[1].text, '$(hubot) ACP');
 });
 
 test('commands invoke authenticated host endpoints and apply spatial scale & optical theme presets', async (t) => {
@@ -759,7 +807,7 @@ test('createSnapshotContentProvider stores, serves, and clears snapshots and reg
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
 
   const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
-  assert.equal(webviewProvider.extensionVersion, '0.10.7');
+  assert.equal(webviewProvider.extensionVersion, '0.11.0');
 
   ext.deactivate();
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
@@ -1123,10 +1171,10 @@ test('maybePromptBatteryOptimization prompts once per version until dismissed an
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), true);
   assert.equal(infoCalls.length, 1);
   assert.deepEqual(infoCalls[0].items, ['設定を開く', '今後表示しない']);
-  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.10.7');
+  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.11.0');
   assert.equal(batteryPostCount, 1);
 
-  // Already prompted for 0.10.7 -> skipped
+  // Already prompted for 0.11.0 -> skipped
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
   assert.equal(infoCalls.length, 1);
 
@@ -1156,6 +1204,284 @@ test('maybePromptBatteryOptimization prompts once per version until dismissed an
   await ext.deactivate();
   assert.equal(await inflight, false);
   assert.equal(infoCalls.length, 2);
+});
+
+test('multi-agent hub wires shared sessionManager, Mission Control, cycling/jump commands, live acpStatusItem telemetry, and cleanup on deactivate', async (t) => {
+  const { EventEmitter } = require('node:events');
+
+  let createdManagers = [];
+  let createdProviders = [];
+  let createdPanels = [];
+
+  class MockSessionManager extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.options = opts;
+      this.disposed = false;
+      this.summary = {
+        totalCount: 0,
+        liveCount: 0,
+        runningCount: 0,
+        waitingCount: 0,
+        unreadCount: 0,
+        overlapCount: 0,
+        maxConcurrentSessions: 4,
+        waitingSessions: [],
+      };
+      this.sessions = [
+        { localId: 'sess-1', agentId: 'antigravity', title: 'First', state: 'idle', connected: true, createdAt: 100, lastInteractionAt: 100 },
+        { localId: 'sess-2', agentId: 'copilot', title: 'Second', state: 'running', connected: true, createdAt: 200, lastInteractionAt: 200 },
+        { localId: 'sess-3', agentId: 'gemini', title: 'Third', state: 'awaiting_approval', connected: true, createdAt: 300, lastInteractionAt: 300 },
+      ];
+      this.waitingQueue = [{ localId: 'sess-3', permId: 'perm-3' }];
+      createdManagers.push(this);
+    }
+    getFleetStatusSummary() {
+      return { ...this.summary };
+    }
+    getNextWaitingSession(afterId) {
+      if (this.waitingQueue.length === 0) return null;
+      const idx = this.waitingQueue.findIndex((w) => w.localId === afterId);
+      if (idx === -1) return this.waitingQueue[0];
+      return this.waitingQueue[(idx + 1) % this.waitingQueue.length];
+    }
+    getWaitingSessions() {
+      return [...this.waitingQueue];
+    }
+    listFleetSummaries() {
+      // Intentionally return sorted by lastInteractionAt DESC to verify cycling stays stable when focus bumps lastInteractionAt
+      return [...this.sessions].sort((a, b) => b.lastInteractionAt - a.lastInteractionAt);
+    }
+    async dispose() {
+      this.disposed = true;
+    }
+  }
+
+  class MockChatViewProvider {
+    constructor(opts) {
+      this.options = opts;
+      this.sessionManager = opts.sessionManager;
+      this.extensionVersion = opts.extensionVersion;
+      this.focusedSessionId = 'sess-1';
+      this.currentLocalSessionId = 'sess-1';
+      this.focusCalls = [];
+      this.disposed = false;
+      createdProviders.push(this);
+    }
+    async focusSession(localId) {
+      this.focusCalls.push(localId);
+      this.focusedSessionId = localId;
+      this.currentLocalSessionId = localId;
+      const mgr = this.sessionManager;
+      const found = mgr && mgr.sessions.find((s) => s.localId === localId);
+      if (found) found.lastInteractionAt = Date.now() + this.focusCalls.length;
+    }
+    async dispose() {
+      this.disposed = true;
+    }
+  }
+
+  class MockMissionControlPanel {
+    constructor(opts) {
+      this.options = opts;
+      this.openCalls = [];
+      this.disposed = false;
+      createdPanels.push(this);
+    }
+    async openOrReveal(args) {
+      this.openCalls.push(args);
+      return { revealed: true, args };
+    }
+    dispose() {
+      this.disposed = true;
+    }
+  }
+
+  const mock = createMockVscode({
+    createWebviewPanel() {
+      return { dispose() {} };
+    },
+  });
+  const ext = loadExtensionWithMockVscode(mock.vscode, {
+    acpWebviewMock: {
+      AcpChatViewProvider: MockChatViewProvider,
+      AcpSessionManager: MockSessionManager,
+      AcpMissionControlPanel: MockMissionControlPanel,
+    },
+  });
+
+  assert.equal(ext.AcpSessionManager, MockSessionManager);
+  assert.equal(ext.AcpMissionControlPanel, MockMissionControlPanel);
+  for (const fnName of [
+    'openAgentMissionControlCommand',
+    'jumpToWaitingAcpSessionCommand',
+    'prevAcpSessionCommand',
+    'nextAcpSessionCommand',
+  ]) {
+    assert.equal(typeof ext[fnName], 'function');
+  }
+
+  const ctx = { subscriptions: [] };
+  ext.activate(ctx);
+  t.after(async () => { await ext.deactivate(); });
+
+  assert.equal(createdManagers.length, 1);
+  assert.equal(createdProviders.length, 1);
+  assert.equal(createdPanels.length, 1);
+
+  const mgr = createdManagers[0];
+  const provider = createdProviders[0];
+  const mcPanel = createdPanels[0];
+
+  assert.equal(mgr.options.extensionVersion, '0.11.0');
+  assert.equal(provider.options.extensionVersion, '0.11.0');
+  assert.equal(provider.options.sessionManager, mgr);
+  assert.equal(mcPanel.options.extensionVersion, '0.11.0');
+  assert.equal(mcPanel.options.sessionManager, mgr);
+
+  // Sidebar openMissionControl hook triggers Mission Control
+  await provider.options.onOpenMissionControl({ mode: 'split', focusSessionId: 'sess-2' });
+  assert.deepEqual(mcPanel.openCalls.at(-1), { mode: 'split', focusSessionId: 'sess-2' });
+
+  // Mission Control command and menu entry
+  await mock.commands.get('kucode.openAgentMissionControl')({ mode: 'single' });
+  assert.deepEqual(mcPanel.openCalls.at(-1), { mode: 'single' });
+
+  mock.setQuickPick((items) => items.find((it) => /Mission Control/.test(it.label)));
+  await mock.commands.get('kucode.openMenu')();
+  assert.equal(mcPanel.openCalls.length, 3);
+
+  // Mission Control onFocusSidebarSession opens ACP chat and focuses target session
+  await mcPanel.options.onFocusSidebarSession('sess-2');
+  assert.ok(mock.executedCommands.includes('kucode.acpChatView.focus'));
+  assert.equal(provider.currentLocalSessionId, 'sess-2');
+
+  // StatusBarItem index 0 & index 1 transitions: idle -> running -> waiting -> done -> idle
+  assert.equal(mock.statusItems.length, 2);
+  const acpStatus = mock.statusItems[1];
+  assert.equal(acpStatus.text, '$(hubot) ACP');
+  assert.equal(acpStatus.command, 'kucode.openAgentMissionControl');
+  assert.equal(acpStatus.backgroundColor, undefined);
+
+  mgr.summary = { waitingCount: 0, runningCount: 2, unreadCount: 0, overlapCount: 0 };
+  mgr.emit('fleetChanged', mgr.summary);
+  assert.equal(acpStatus.text, '$(hubot) ACP: 2 running');
+  assert.equal(acpStatus.command, 'kucode.openAgentMissionControl');
+  assert.equal(acpStatus.backgroundColor, undefined);
+
+  mgr.summary = { waitingCount: 1, runningCount: 1, unreadCount: 0, overlapCount: 1 };
+  mgr.emit('fleetChanged', mgr.summary);
+  assert.equal(acpStatus.text, '$(warning) ACP: 1 approval (1 running)');
+  assert.equal(acpStatus.command, 'kucode.jumpToWaitingAcpSession');
+  assert.equal(acpStatus.backgroundColor?.id, 'statusBarItem.warningBackground');
+  assert.match(acpStatus.tooltip, /Overlap: 1/);
+
+  mgr.summary = { waitingCount: 0, runningCount: 0, unreadCount: 3, overlapCount: 0 };
+  mgr.emit('fleetChanged', mgr.summary);
+  assert.equal(acpStatus.text, '$(check) ACP: 3 done');
+  assert.equal(acpStatus.command, 'kucode.openAgentMissionControl');
+  assert.equal(acpStatus.backgroundColor, undefined);
+
+  mgr.summary = { waitingCount: 0, runningCount: 0, unreadCount: 0, overlapCount: 0 };
+  mgr.emit('fleetChanged', mgr.summary);
+  assert.equal(acpStatus.text, '$(hubot) ACP');
+  assert.equal(acpStatus.command, 'kucode.openAgentMissionControl');
+  assert.equal(acpStatus.backgroundColor, undefined);
+
+  // jumpToWaitingAcpSession focuses waiting session & informs when none
+  mock.executedCommands.length = 0;
+  await mock.commands.get('kucode.jumpToWaitingAcpSession')();
+  assert.ok(mock.executedCommands.includes('kucode.acpChatView.focus'));
+  assert.equal(provider.currentLocalSessionId, 'sess-3');
+
+  mgr.waitingQueue = [];
+  await mock.commands.get('kucode.jumpToWaitingAcpSession')();
+  assert.match(mock.infoMessages.at(-1), /承認待ち/);
+
+  // prev/next cycle deterministically across all 3 sessions even when lastInteractionAt updates
+  await provider.focusSession('sess-1');
+  await mock.commands.get('kucode.nextAcpSession')();
+  assert.equal(provider.currentLocalSessionId, 'sess-2');
+  await mock.commands.get('kucode.nextAcpSession')();
+  assert.equal(provider.currentLocalSessionId, 'sess-3');
+  await mock.commands.get('kucode.nextAcpSession')();
+  assert.equal(provider.currentLocalSessionId, 'sess-1');
+  await mock.commands.get('kucode.prevAcpSession')();
+  assert.equal(provider.currentLocalSessionId, 'sess-3');
+
+  // Deactivate disposes panel, provider, sessionManager, status item, and unsubscribes fleetChanged
+  assert.equal(mgr.listenerCount('fleetChanged'), 1);
+  await ext.deactivate();
+  assert.equal(mcPanel.disposed, true);
+  assert.equal(provider.disposed, true);
+  assert.equal(mgr.disposed, true);
+  assert.equal(acpStatus.shown, false);
+  assert.equal(acpStatus.disposed, true);
+  assert.equal(mgr.listenerCount('fleetChanged'), 0);
+});
+
+test('multi-agent hub guards minimal StatusBarItem, missing ThemeColor, and missing createWebviewPanel', async (t) => {
+  const { EventEmitter } = require('node:events');
+
+  let minMgr = null;
+  class MinimalMockManager extends EventEmitter {
+    constructor() {
+      super();
+      this.summary = { waitingCount: 0, runningCount: 0, unreadCount: 0, overlapCount: 0 };
+      minMgr = this;
+    }
+    getFleetStatusSummary() {
+      return this.summary;
+    }
+    dispose() {}
+  }
+
+  class MinimalMockPanel {
+    async openOrReveal() {
+      throw new Error('Should not call openOrReveal when createWebviewPanel is absent');
+    }
+    dispose() {}
+  }
+
+  class MinimalMockProvider {
+    constructor(opts) {
+      this.extensionVersion = opts.extensionVersion;
+    }
+    dispose() {}
+  }
+
+  const minMock = createMockVscode({
+    minimalStatusBarMock: true,
+    omitThemeColor: true,
+  });
+  const ext = loadExtensionWithMockVscode(minMock.vscode, {
+    acpWebviewMock: {
+      AcpChatViewProvider: MinimalMockProvider,
+      AcpSessionManager: MinimalMockManager,
+      AcpMissionControlPanel: MinimalMockPanel,
+    },
+  });
+
+  ext.activate({ subscriptions: [] });
+  t.after(async () => { await ext.deactivate(); });
+
+  assert.equal(minMock.statusItems.length, 2);
+  const acpStatus = minMock.statusItems[1];
+  assert.equal(acpStatus.hide, undefined);
+  assert.equal(minMock.vscode.ThemeColor, undefined);
+
+  // Trigger waiting state without ThemeColor -> no throw, backgroundColor stays undefined
+  minMgr.summary = { waitingCount: 1, runningCount: 0, unreadCount: 0, overlapCount: 0 };
+  assert.doesNotThrow(() => minMgr.emit('fleetChanged', minMgr.summary));
+  assert.equal(acpStatus.command, 'kucode.jumpToWaitingAcpSession');
+  assert.equal(acpStatus.backgroundColor, undefined);
+
+  await assert.doesNotReject(() => minMock.commands.get('kucode.openAgentMissionControl')());
+  assert.match(minMock.infoMessages.at(-1), /Mission Control/);
+
+  // Deactivate cleanly without .hide()
+  await assert.doesNotReject(() => ext.deactivate());
+  assert.ok(acpStatus.shown);
 });
 
 test('AC-5 test harness isolates KUCODE_ADMIN_PORT, KUCODE_ADMIN_TOKEN, and TRACEPARENT from live host', async () => {

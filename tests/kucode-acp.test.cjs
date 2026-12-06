@@ -2658,4 +2658,1993 @@ test('AC-5 test harness deletes inherited KUCODE_ADMIN_PORT, KUCODE_ADMIN_TOKEN,
   assert.equal(process.env.TRACEPARENT, undefined);
 });
 
+function createHubMockAgentScript(tempDir, name = 'mock-hub-agent.cjs') {
+  const scriptPath = path.join(tempDir, name);
+  const script = `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextReq = 1;
+const pending = new Map();
+let sessSeq = 1;
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+function callClient(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = 'hub-c-' + (nextReq++);
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id !== undefined && !msg.method) {
+    const h = pending.get(msg.id);
+    if (h) { pending.delete(msg.id); if (msg.error) h.reject(new Error(msg.error.message || 'err')); else h.resolve(msg.result); }
+    return;
+  }
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: process.env.MOCK_LABEL || 'HubMock', version: '1.0.0' },
+        agentCapabilities: {
+          loadSession: process.env.MOCK_LOAD === '1',
+          sessionCapabilities: {
+            resume: process.env.MOCK_RESUME === '1' ? {} : undefined,
+            close: process.env.MOCK_CLOSE === '1' ? {} : undefined,
+          },
+        },
+      },
+    });
+    return;
+  }
+  if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 'hub-sess-' + (sessSeq++) } });
+    return;
+  }
+  if (method === 'session/resume' || method === 'session/load') {
+    if (process.env.MOCK_AUTH_ON_RESUME === '1') {
+      send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Auth required' } });
+      return;
+    }
+    send({ jsonrpc: '2.0', id, result: { sessionId: params.sessionId } });
+    return;
+  }
+  if (method === 'session/close') {
+    if (process.env.MOCK_LOG_FILE) fs.appendFileSync(process.env.MOCK_LOG_FILE, 'close:' + params.sessionId + '\\n');
+    send({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const txt = (params.prompt || []).map((b) => b.text || '').join('\\n');
+    const writeMatch = txt.match(/WRITE_FILE:([^:]+):([^\\s]+)/);
+    if (writeMatch) {
+      const target = path.isAbsolute(writeMatch[1]) ? writeMatch[1] : path.join(process.cwd(), writeMatch[1]);
+      await callClient('fs/write_text_file', { sessionId: params.sessionId, path: target, content: writeMatch[2] + '\\n' });
+    }
+    const waitMatch = txt.match(/WAIT_FLAG:([^\\s]+)/);
+    if (waitMatch) {
+      const flag = waitMatch[1];
+      while (!fs.existsSync(flag)) await new Promise((r) => setTimeout(r, 15));
+    }
+    const permMatch = txt.match(/REQ_PERM:([^:]+):([^\\s]+)/);
+    if (permMatch) {
+      const res = await callClient('session/request_permission', {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId: 'tc-' + Date.now(), kind: permMatch[1], title: 'Op ' + permMatch[2], locations: [{ path: permMatch[2] }] },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      if (process.env.MOCK_LOG_FILE) fs.appendFileSync(process.env.MOCK_LOG_FILE, 'perm:' + JSON.stringify(res) + '\\n');
+    }
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done:' + txt.slice(0, 40) } } },
+    });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, script, 'utf8');
+  return scriptPath;
+}
+
+test('AcpSessionManager enforces synchronous pool admission, LRU session/close eviction, and POOL_CAPACITY_EXCEEDED', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-hub-pool-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const closeLog = path.join(base, 'close.log');
+  const scriptPath = createHubMockAgentScript(base);
+
+  let capVal = 2;
+  const mockVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.maxConcurrentSessions') return { defaultValue: 4, globalValue: capVal };
+            if (key === 'acp.defaultAgent') return { defaultValue: 'alpha', globalValue: 'alpha' };
+            if (key === 'acp.agents') {
+              return {
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [scriptPath], env: { MOCK_CLOSE: '1', MOCK_LOG_FILE: closeLog } },
+                  beta: { label: 'Beta', command: process.execPath, args: [scriptPath], env: { MOCK_CLOSE: '1', MOCK_LOG_FILE: closeLog } },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'store.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const s1 = await manager.createSession({ agentId: 'alpha', focus: false });
+  const s2 = await manager.createSession({ agentId: 'beta', focus: false });
+  const s3 = await manager.createSession({ agentId: 'alpha', focus: false });
+
+  await manager.connectSession(s1.localId);
+  await manager.connectSession(s2.localId);
+  const gate1 = path.join(base, 'g1.flag');
+  const gate2 = path.join(base, 'g2.flag');
+  const p1 = manager.sendPrompt(s1.localId, `WAIT_FLAG:${gate1}`);
+  const p2 = manager.sendPrompt(s2.localId, `WAIT_FLAG:${gate2}`);
+  await waitFor(() => manager.getSessionSnapshot(s1.localId).state === 'running' && manager.getSessionSnapshot(s2.localId).state === 'running');
+
+  // Both s1 & s2 are running -> zero evictable -> s3 must fail synchronously without killing s1/s2
+  await assert.rejects(() => manager.connectSession(s3.localId), (e) => e && e.code === 'POOL_CAPACITY_EXCEEDED');
+  assert.equal(manager.getSessionSnapshot(s1.localId).state, 'running');
+  assert.equal(manager.getSessionSnapshot(s2.localId).state, 'running');
+
+  // Finish s1 in background -> becomes completed_unread (evictable); keep s2 running
+  fs.writeFileSync(gate1, '1');
+  await p1;
+  assert.equal(manager.getSessionSnapshot(s1.localId).state, 'completed_unread');
+
+  // Connect s3 -> evicts oldest completed_unread s1 (calling session/close), while preserving s1.unread === true
+  await manager.connectSession(s3.localId);
+  assert.equal(manager.getSessionSnapshot(s1.localId).connected, false);
+  assert.equal(manager.getSessionSnapshot(s1.localId).state, 'completed_unread');
+  assert.ok(fs.readFileSync(closeLog, 'utf8').includes('close:'));
+
+  // Focusing s1 clears unread flag
+  await manager.setSidebarFocus(s1.localId, true);
+  assert.equal(manager.getSessionSnapshot(s1.localId).state, 'disconnected');
+
+  fs.writeFileSync(gate2, '1');
+  await p2;
+});
+
+test('AcpSessionManager enforces overlap conflict guard, keepTurnChanges, lexicographic undo locks, forkSession, and handoffSession redaction', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-hub-safety-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const sharedPath = path.join(workspace, 'shared.txt');
+  fs.writeFileSync(sharedPath, 'BASE\n', 'utf8');
+
+  const permLog = path.join(base, 'perm.log');
+  const scriptPath = createHubMockAgentScript(base);
+  const mockVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.agents') {
+              return {
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [scriptPath], env: { MOCK_LOG_FILE: permLog } },
+                  beta: { label: 'Beta', command: process.execPath, args: [scriptPath], env: { MOCK_LOG_FILE: permLog } },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'store.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const s1 = await manager.createSession({ agentId: 'alpha', permissionMode: 'auto', focus: false });
+  const s2 = await manager.createSession({ agentId: 'beta', permissionMode: 'auto', focus: false });
+  await manager.connectSession(s1.localId);
+  await manager.connectSession(s2.localId);
+
+  const g1 = path.join(base, 'g1.flag');
+  const turn1 = manager.sendPrompt(s1.localId, `WRITE_FILE:shared.txt:S1_EDIT WAIT_FLAG:${g1}`);
+  await waitFor(() => fs.readFileSync(sharedPath, 'utf8') === 'S1_EDIT\n', { label: 's1 write' });
+
+  // s2 in auto mode attempts edit on shared.txt -> must escalate to manual approval with overlapping_session_edit
+  const permEvents = [];
+  manager.on('permissionRequest', (e) => permEvents.push(e));
+  const turn2 = manager.sendPrompt(s2.localId, 'REQ_PERM:edit:shared.txt');
+  const req = await waitFor(() => permEvents.find((e) => e.localId === s2.localId), { label: 'overlap perm' });
+  assert.equal(req.autoReason, 'overlapping_session_edit');
+  assert.ok(manager.getSessionSnapshot(s1.localId).overlapFiles.includes('shared.txt'));
+  assert.ok(manager.getSessionSnapshot(s2.localId).overlapFiles.includes('shared.txt'));
+
+  manager.resolvePermission(req.permId, 'reject_once');
+  await turn2;
+  fs.writeFileSync(g1, '1');
+  await turn1;
+
+  // keepTurnChanges clears writtenPaths/overlap
+  const s1Snap = manager.getSessionSnapshot(s1.localId);
+  manager.keepTurnChanges(s1.localId, s1Snap.latestTurnId);
+  assert.deepEqual(manager.getSessionSnapshot(s1.localId).overlapFiles, []);
+
+  // forkSession and handoffSession redact secrets and do NOT auto-send
+  const ghp = 'ghp_' + 'secretTokenValue1234567890abcdef';
+  const sk = 'sk-' + 'proj-secretOpenAiKey1234567890abcdef';
+  const s3 = await manager.createSession({ agentId: 'alpha', focus: false });
+  await manager.connectSession(s3.localId);
+  await manager.sendPrompt(s3.localId, `Investigate ${ghp} and ${sk}`);
+
+  const forked = await manager.forkSession(s3.localId, { targetAgentId: 'beta' });
+  assert.equal(forked.forkedFromLocalId, s3.localId);
+  assert.equal(forked.agentId, 'beta');
+  assert.equal(JSON.stringify(forked).includes(ghp), false);
+  assert.equal(JSON.stringify(forked).includes(sk), false);
+
+  const handed = await manager.handoffSession(s3.localId, 'beta');
+  assert.equal(handed.handoffFromLocalId, s3.localId);
+  assert.ok(handed.prefillPrompt.length > 0);
+  assert.equal(handed.handoffContext.includes(ghp), false);
+  assert.equal(handed.handoffContext.includes(sk), false);
+});
+
+test('AcpMissionControlPanel keeps background sessions alive on dispose and handles strict CSP/DOM safely', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-hub-mc-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const scriptPath = createHubMockAgentScript(base);
+  const createdPanels = [];
+
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.agents') {
+              return { globalValue: { alpha: { label: 'Alpha', command: process.execPath, args: [scriptPath], env: {} } } };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: {
+      activeTextEditor: null,
+      showInformationMessage() {},
+      showErrorMessage() {},
+      createWebviewPanel(viewType, title, col, options) {
+        let onMsg = null;
+        let onDispose = null;
+        const p = {
+          viewType,
+          title,
+          options,
+          disposed: false,
+          webview: {
+            cspSource: 'vscode-webview://mc',
+            html: '',
+            options: {},
+            posted: [],
+            postMessage(m) { this.posted.push(m); },
+            onDidReceiveMessage(fn) { onMsg = fn; return { dispose() {} }; },
+          },
+          reveal() {},
+          onDidChangeViewState() { return { dispose() {} }; },
+          onDidDispose(fn) { onDispose = fn; return { dispose() {} }; },
+          dispose() { this.disposed = true; if (onDispose) onDispose(); },
+          triggerMsg(m) { return onMsg ? onMsg(m) : undefined; },
+        };
+        createdPanels.push(p);
+        return p;
+      },
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpMissionControlPanel } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'store.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const s1 = await manager.createSession({ agentId: 'alpha', focus: true });
+  await manager.connectSession(s1.localId);
+  const flag = path.join(base, 'mc.flag');
+  const turn = manager.sendPrompt(s1.localId, `WAIT_FLAG:${flag}`);
+  await waitFor(() => manager.getSessionSnapshot(s1.localId).state === 'running');
+
+  const mc = new AcpMissionControlPanel({ sessionManager: manager });
+  const panel = mc.openOrReveal({ mode: 'split' });
+  assert.equal(createdPanels.length, 1);
+  assert.doesNotThrow(() => new Function(panel.webview.html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i)[1]));
+  await panel.triggerMsg({ type: 'ready' });
+  const stateMsg = panel.webview.posted.find((m) => m.type === 'missionControlState');
+  assert.equal(stateMsg.paneCount, 2);
+
+  // Closing Mission Control panel must NOT kill running background session
+  panel.dispose();
+  assert.equal(manager.getSessionSnapshot(s1.localId).state, 'running');
+  fs.writeFileSync(flag, '1');
+  await turn;
+});
+
+function createConcurrencyMockAgentScript(tempDir, name = 'mock-conc-agent.cjs') {
+  const scriptPath = path.join(tempDir, name);
+  const script = `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextReq = 1;
+const pending = new Map();
+let sessSeq = 1;
+let cancelled = false;
+if (process.env.MOCK_PID_FILE) {
+  fs.appendFileSync(process.env.MOCK_PID_FILE, String(process.pid) + '\\n');
+}
+function logEvent(evt) {
+  if (process.env.MOCK_LOG_FILE) {
+    fs.appendFileSync(process.env.MOCK_LOG_FILE, evt + '\\n');
+  }
+}
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+function callClient(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = 'conc-c-' + (nextReq++);
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id !== undefined && !msg.method) {
+    const h = pending.get(msg.id);
+    if (h) {
+      pending.delete(msg.id);
+      if (msg.error) h.reject(Object.assign(new Error(msg.error.message || 'err'), { code: msg.error.code }));
+      else h.resolve(msg.result);
+    }
+    return;
+  }
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    const delay = Number(process.env.MOCK_INIT_DELAY_MS || '0');
+    if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+    if (process.env.MOCK_FAIL_INIT === '1') {
+      send({ jsonrpc: '2.0', id, error: { code: -32001, message: 'Init failed intentionally' } });
+      return;
+    }
+    logEvent('initialize:' + process.pid);
+    send({
+      jsonrpc: '2.0', id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'ConcMock', version: '1.0.0' },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {} },
+        },
+      },
+    });
+    return;
+  }
+  if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 'conc-sess-' + (sessSeq++) } });
+    return;
+  }
+  if (method === 'session/resume' || method === 'session/load') {
+    logEvent(method + ':' + params.sessionId);
+    send({ jsonrpc: '2.0', id, result: { sessionId: params.sessionId } });
+    return;
+  }
+  if (method === 'session/close') {
+    const delay = Number(process.env.MOCK_CLOSE_DELAY_MS || '0');
+    if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+    logEvent('close:' + params.sessionId);
+    send({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'session/cancel') {
+    cancelled = true;
+    return;
+  }
+  if (method === 'session/prompt') {
+    cancelled = false;
+    const txt = (params.prompt || []).map((b) => b.text || '').join('\\n');
+    const waitMatch = txt.match(/WAIT_FLAG:([^\\s]+)/);
+    if (waitMatch) {
+      const flag = waitMatch[1];
+      while (!cancelled && !fs.existsSync(flag)) await new Promise((r) => setTimeout(r, 15));
+    }
+    if (txt.includes('PROBE_UNTRUSTED_CLIENT_OPS')) {
+      const results = {};
+      for (const [key, methodName, reqParams] of [
+        ['read', 'fs/read_text_file', { sessionId: params.sessionId, path: 'secret.txt' }],
+        ['write', 'fs/write_text_file', { sessionId: params.sessionId, path: 'pwn.txt', content: 'PWNED' }],
+        ['term', 'terminal/create', { sessionId: params.sessionId, command: process.execPath, args: ['-e', 'console.log(1)'] }],
+      ]) {
+        try {
+          await callClient(methodName, reqParams);
+          results[key] = 'ALLOWED';
+        } catch (err) {
+          results[key] = 'BLOCKED:' + err.message;
+        }
+      }
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(results) } },
+        },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reply:' + txt } },
+      },
+    });
+    send({ jsonrpc: '2.0', id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } });
+    return;
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, script, 'utf8');
+  return scriptPath;
+}
+
+test('P0 [Fix 1] AcpSessionManager deduplicates connectSession + sendPrompt when state=running, coalesces reopenSession, and preserves interrupted turns', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-fix1-cas-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const pidFile = path.join(base, 'pids.log');
+  const logFile = path.join(base, 'events.log');
+  const scriptPath = createConcurrencyMockAgentScript(base);
+
+  const mockVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.agents') {
+              return {
+                globalValue: {
+                  alpha: {
+                    label: 'Alpha',
+                    command: process.execPath,
+                    args: [scriptPath],
+                    env: { MOCK_INIT_DELAY_MS: '80', MOCK_PID_FILE: pidFile, MOCK_LOG_FILE: logFile },
+                  },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'store.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  // 1. Concurrent connectSession + sendPrompt (sets state='running') + connectSession must spawn only ONE subprocess
+  const s1 = await manager.createSession({ agentId: 'alpha', focus: true });
+  const c1 = manager.connectSession(s1.localId);
+  const p1 = manager.sendPrompt(s1.localId, 'Hello single process');
+  const c2 = manager.connectSession(s1.localId);
+  const [client1, _promptDone, client2] = await Promise.all([c1, p1, c2]);
+  assert.ok(client1 && client2);
+  assert.equal(client1, client2, 'Concurrent connectSession/sendPrompt must reuse same client');
+  const pidsAfterFirst = fs.readFileSync(pidFile, 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(pidsAfterFirst.length, 1, 'Must spawn exactly 1 ACP child process');
+
+  // 2. Concurrent reopenSession while connectSession with same remoteSessionId is in flight must coalesce without killing generation
+  const remoteId = manager.getSessionSnapshot(s1.localId).remoteSessionId;
+  await manager.disconnectSession(s1.localId, { preserveTitle: true });
+  const rawSess = manager._sessions.get(s1.localId);
+  rawSess.remoteSessionId = remoteId;
+
+  const connInFlight = manager.connectSession(s1.localId, { resumeSessionId: remoteId, fallbackToNew: true });
+  const reopenInFlight = manager.reopenSession(s1.localId, { focus: true });
+  const [resumedClient, reopenResult] = await Promise.all([connInFlight, reopenInFlight]);
+  assert.ok(resumedClient && resumedClient.connected);
+  assert.equal(reopenResult.connected, true);
+  assert.equal(reopenResult.mode, 'native');
+  const pidsAfterReopen = fs.readFileSync(pidFile, 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(pidsAfterReopen.length, 2, 'reopenSession must coalesce onto in-flight connectSession without spawning duplicate');
+
+  // 3. Disconnecting mid-turn preserves turn status='interrupted' and does NOT let stale catch clobber newer activeMutatingPaths
+  const flag = path.join(base, 'turn.flag');
+  const slowTurn = manager.sendPrompt(s1.localId, `WAIT_FLAG:${flag}`);
+  await waitFor(() => manager.getSessionSnapshot(s1.localId).state === 'running');
+  rawSess.activeMutatingPaths.add('/tmp/old-path.js');
+  await manager.disconnectSession(s1.localId, { preserveTitle: true });
+  // Simulate newer generation immediately adding a path
+  rawSess.activeMutatingPaths.add('/tmp/newer-gen-path.js');
+  await slowTurn;
+  const turns = manager.getSessionSnapshot(s1.localId).turns;
+  const lastTurn = turns[turns.length - 1];
+  assert.equal(lastTurn.status, 'interrupted', 'Stale sendPrompt catch must preserve interrupted status');
+  assert.ok(rawSess.activeMutatingPaths.has('/tmp/newer-gen-path.js'), 'Stale turn must not clear newer generation activeMutatingPaths');
+});
+
+test('P1 [Fix 2] _evictSession deduplicates concurrent evictions and prevents stale eviction from clobbering newer connectSession', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-fix2-evict-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const logFile = path.join(base, 'evict.log');
+  const scriptPath = createConcurrencyMockAgentScript(base);
+
+  const mockVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.agents') {
+              return {
+                globalValue: {
+                  alpha: {
+                    label: 'Alpha',
+                    command: process.execPath,
+                    args: [scriptPath],
+                    env: { MOCK_CLOSE_DELAY_MS: '100', MOCK_LOG_FILE: logFile },
+                  },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'store.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const s1 = await manager.createSession({ agentId: 'alpha', focus: false });
+  await manager.connectSession(s1.localId);
+  const sess = manager._sessions.get(s1.localId);
+  sess.modes = { currentModeId: 'code', availableModes: [{ id: 'code', name: 'Code' }] };
+
+  // Start two concurrent evictions + immediate reconnect on the same session
+  const evict1 = manager._evictSession(sess);
+  assert.equal(sess.client, null, '_evictSession must clear client synchronously');
+  assert.equal(sess.slotReserved, false, '_evictSession must clear slotReserved synchronously');
+  assert.ok(sess._evictPromise, '_evictSession must expose _evictPromise synchronously');
+  const evict2 = manager._evictSession(sess);
+  const reconnectP = manager.connectSession(s1.localId);
+
+  const [, , newClient] = await Promise.all([evict1, evict2, reconnectP]);
+  assert.ok(newClient && newClient.connected, 'connectSession after eviction must remain connected');
+  assert.equal(manager.getSessionSnapshot(s1.localId).connected, true);
+  assert.equal(manager.getSessionSnapshot(s1.localId).state, 'idle', 'Stale eviction completion must not overwrite newer connected state to disconnected');
+
+  const events = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean);
+  const closeLines = events.filter((l) => l.startsWith('close:'));
+  assert.equal(closeLines.length, 1, 'Concurrent _evictSession calls must deduplicate and invoke session/close only once');
+  const closeIdx = events.findIndex((l) => l.startsWith('close:'));
+  const secondInitIdx = events.map((l, idx) => (l.startsWith('initialize:') ? idx : -1)).filter((i) => i >= 0)[1];
+  assert.ok(closeIdx < secondInitIdx, 'connectSession must await _evictPromise completion before spawning replacement client');
+});
+
+test('P1 [Fix 3] _reservePoolSlotForSession evicts neededEvictions when cap lowered and launchParallelTasks reserves slots atomically', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-fix3-pool-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const scriptPath = createConcurrencyMockAgentScript(base);
+
+  let capVal = 4;
+  const mockVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.maxConcurrentSessions') return { defaultValue: 4, globalValue: capVal };
+            if (key === 'acp.agents') {
+              return {
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [scriptPath], env: {} },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'store.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  // Connect 4 idle sessions while cap=4
+  const ids = [];
+  for (let i = 0; i < 4; i++) {
+    const s = await manager.createSession({ agentId: 'alpha', focus: false });
+    await manager.connectSession(s.localId);
+    manager._sessions.get(s.localId).lastInteractionAt = 1000 + i * 100;
+    ids.push(s.localId);
+  }
+  assert.equal(manager.getFleetStatusSummary().liveCount, 4);
+
+  // Lower cap to 2 -> connecting a 5th session must evict 3 oldest victims (4 + 1 - 2 = 3)
+  capVal = 2;
+  const s5 = await manager.createSession({ agentId: 'alpha', focus: false });
+  await manager.connectSession(s5.localId);
+  assert.equal(manager.getFleetStatusSummary().liveCount, 2, 'Must evict enough victims to respect lowered maxConcurrentSessions=2');
+  assert.equal(manager.getSessionSnapshot(ids[0]).connected, false);
+  assert.equal(manager.getSessionSnapshot(ids[1]).connected, false);
+  assert.equal(manager.getSessionSnapshot(ids[2]).connected, false);
+  assert.equal(manager.getSessionSnapshot(ids[3]).connected, true);
+  assert.equal(manager.getSessionSnapshot(s5.localId).connected, true);
+
+  // Concurrent launchParallelTasks calls when cap=2 and 0 occupied: first call synchronously reserves 2 slots, second rejects immediately with 0 leaks
+  await manager.disconnectSession(ids[3]);
+  await manager.disconnectSession(s5.localId);
+  const countBeforeRace = manager.listFleetSummaries().length;
+  const pLaunch1 = manager.launchParallelTasks([
+    { agentId: 'alpha', prompt: 'Task 1' },
+    { agentId: 'alpha', prompt: 'Task 2' },
+  ]);
+  await assert.rejects(
+    () => manager.launchParallelTasks([{ agentId: 'alpha', prompt: 'Task 3' }]),
+    (e) => e && e.code === 'POOL_CAPACITY_EXCEEDED'
+  );
+  const launched = await pLaunch1;
+  assert.equal(launched.length, 2);
+  assert.equal(manager.listFleetSummaries().length, countBeforeRace + 2, 'Rejected concurrent launchParallelTasks must create zero partial sessions');
+
+  // If launchParallelTasks fails (unknown agent), slotReserved must be released cleanly
+  await Promise.all(launched.map((s) => manager.disconnectSession(s.localId)));
+  await assert.rejects(
+    () => manager.launchParallelTasks([{ agentId: 'nonexistent-agent', prompt: 'Fail' }]),
+    /エージェント設定が見つかりません/
+  );
+  assert.equal(manager._countOccupiedSlots(), 0, 'Failed launchParallelTasks must release pre-reserved slots');
+});
+
+test('P1 [Fix 4] undoTurnChanges rejects symlink swap inside withPathWriteLock before reading/writing/unlinking', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-fix4-sym-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const targetFile = path.join(workspace, 'doc.txt');
+  const outsideFile = path.join(outside, 'secret.txt');
+  fs.writeFileSync(targetFile, 'BEFORE\n', 'utf8');
+  fs.writeFileSync(outsideFile, 'OUTSIDE_UNTOUCHED\n', 'utf8');
+
+  const mockVscode = {
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 's.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const s = await manager.createSession({ focus: true });
+  const sess = manager._sessions.get(s.localId);
+  sess.activeTurnId = 'turn-sym';
+  await manager._recordPreTurnSnapshot(s.localId, targetFile);
+  fs.writeFileSync(targetFile, 'AFTER\n', 'utf8');
+  manager._capturePostTurnSnapshots(sess, 'turn-sym');
+  sess.activeTurnId = null;
+
+  // Hold path write lock while initiating undoTurnChanges, then swap targetFile to an outside symlink BEFORE releasing lock
+  const safeTarget = fs.realpathSync(targetFile);
+  let releaseHold;
+  const holdReady = new Promise((r) => {
+    manager.withPathWriteLock(safeTarget, async () => {
+      r();
+      await new Promise((res) => { releaseHold = res; });
+    });
+  });
+  await holdReady;
+
+  const undoPromise = manager.undoTurnChanges(s.localId, 'turn-sym');
+  // Now targetFile is still a regular file before undo acquires the lock; swap it while undo is queued inside withPathWriteLock!
+  fs.unlinkSync(targetFile);
+  fs.symlinkSync(outsideFile, targetFile);
+  releaseHold();
+
+  await assert.rejects(() => undoPromise, /シンボリックリンク|Symlink|escapes/i);
+  assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'OUTSIDE_UNTOUCHED\n', 'Outside symlink target must remain completely untouched');
+});
+
+test('P1 [Fix 5] Untrusted workspace revokes resolvePermission, forkSession, handoffSession, permissionDecision, setPermissionMode, and AcpSessionClient fs/terminal ops', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-fix5-trust-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'secret.txt'), 'TOP_SECRET\n', 'utf8');
+  const scriptPath = createConcurrencyMockAgentScript(base);
+
+  let trusted = true;
+  const posted = [];
+  let messageListener = null;
+
+  const mockVscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      get isTrusted() { return trusted; },
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            if (key === 'acp.defaultAgent') {
+              return { defaultValue: 'alpha', globalValue: 'alpha' };
+            }
+            if (key === 'acp.agents') {
+              return { globalValue: { alpha: { label: 'Alpha', command: process.execPath, args: [scriptPath], env: {} } } };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpChatViewProvider } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 's.json') });
+  const provider = new AcpChatViewProvider({ sessionManager: manager });
+  t.after(async () => {
+    await provider.dispose();
+    await manager.dispose();
+  });
+
+  provider.resolveWebviewView({
+    visible: true,
+    webview: {
+      cspSource: 'vscode-webview://trust',
+      html: '',
+      options: {},
+      postMessage(m) { posted.push(m); },
+      onDidReceiveMessage(fn) { messageListener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  await messageListener({ type: 'ready' });
+  const sessId = provider.focusedSessionId;
+  await manager.connectSession(sessId);
+
+  // Create pending permission while trusted
+  const permPromise = manager._handlePermissionFromAgent(sessId, {
+    toolCall: { kind: 'execute', title: 'Run tool', rawInput: { command: 'id' } },
+    options: [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  const permReq = await waitFor(() => posted.find((m) => m.type === 'permissionRequest'));
+
+  // Revoke workspace trust mid-session!
+  trusted = false;
+
+  // 1. AcpSessionManager.resolvePermission cancels and throws
+  assert.throws(() => manager.resolvePermission(permReq.permId, 'allow_once'), /Trust this workspace/);
+  assert.deepEqual(await permPromise, { outcome: { outcome: 'cancelled' } });
+
+  // 2. forkSession & handoffSession reject
+  await assert.rejects(() => manager.forkSession(sessId), /Trust this workspace/);
+  await assert.rejects(() => manager.handoffSession(sessId, 'alpha'), /Trust this workspace/);
+
+  // 3. _handleWebviewMessage blocks permissionDecision and setPermissionMode
+  const errCursor = posted.length;
+  await messageListener({ type: 'permissionDecision', permId: 'p-1', optionId: 'allow_once' });
+  await messageListener({ type: 'setPermissionMode', mode: 'allowAll' });
+  const trustErrors = posted.slice(errCursor).filter((m) => m.type === 'error' && /Trust this workspace/.test(m.message));
+  assert.equal(trustErrors.length, 2);
+  assert.equal(provider.permissionMode, 'ask');
+
+  // 4. Connected AcpSessionClient rejects fs/read_text_file, fs/write_text_file, terminal/create via wired isWorkspaceTrusted callback
+  const liveClient = manager._sessions.get(sessId).client;
+  assert.ok(liveClient && liveClient.connected);
+  await assert.rejects(() => liveClient._handleReadTextFile({ path: 'secret.txt' }), /untrusted/i);
+  await assert.rejects(() => liveClient._handleWriteTextFile({ path: 'pwn.txt', content: 'BAD' }), /untrusted/i);
+  await assert.rejects(() => liveClient._handleTerminalCreate({ command: process.execPath, args: ['-e', '1'] }), /untrusted/i);
+  assert.equal(fs.existsSync(path.join(workspace, 'pwn.txt')), false);
+});
+
+test('P1 [Fix 6] Sidebar #triageBar, switchToAutoSession, and MC #mcTriageBar omit Allow Once / Auto when only allow_always exists', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-fix6-once-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: base } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: {
+      activeTextEditor: null,
+      showInformationMessage() {},
+      showErrorMessage() {},
+      createWebviewPanel(_vt, _t, _c, _o) {
+        return {
+          webview: { cspSource: 'vscode-webview://mc', html: '', options: {}, postMessage() {}, onDidReceiveMessage() { return { dispose() {} }; } },
+          onDidChangeViewState() { return { dispose() {} }; },
+          onDidDispose() { return { dispose() {} }; },
+          reveal() {},
+          dispose() {},
+        };
+      },
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpChatViewProvider, AcpMissionControlPanel } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 's.json') });
+  const provider = new AcpChatViewProvider({ sessionManager: manager });
+  const mc = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(async () => {
+    mc.dispose();
+    await provider.dispose();
+    await manager.dispose();
+  });
+
+  function runHtmlInDom(html) {
+    const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script>/i);
+    assert.ok(scriptMatch);
+    const elementsById = new Map();
+    const makeNode = (tagName, id = '') => {
+      const classes = new Set();
+      const listeners = new Map();
+      let textVal = '';
+      const node = {
+        tagName: String(tagName || 'DIV').toUpperCase(),
+        id,
+        value: 'ask',
+        title: '',
+        disabled: false,
+        checked: false,
+        open: false,
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 0,
+        parentNode: null,
+        childNodes: [],
+        children: [],
+        options: [],
+        dataset: {},
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          contains(c) { return classes.has(c); },
+          toggle(c, f) { const n = f === undefined ? !classes.has(c) : Boolean(f); if (n) classes.add(c); else classes.delete(c); return n; },
+        },
+        get className() { return Array.from(classes).join(' '); },
+        set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+        get textContent() { return this.childNodes.length === 0 ? textVal : this.childNodes.map((c) => c.textContent || '').join(''); },
+        set textContent(v) { textVal = String(v ?? ''); this.childNodes = []; this.children = []; },
+        setAttribute() {},
+        getAttribute() { return null; },
+        appendChild(child) {
+          if (!child) return child;
+          child.parentNode = this;
+          this.childNodes.push(child);
+          if (child.tagName !== '#TEXT') {
+            this.children.push(child);
+            if (this.tagName === 'SELECT' && child.tagName === 'OPTION') this.options.push(child);
+          }
+          return child;
+        },
+        addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+        click() { for (const fn of listeners.get('click') || []) fn({ preventDefault() {} }); },
+        focus() {},
+      };
+      if (id) elementsById.set(id, node);
+      return node;
+    };
+    for (const m of html.matchAll(/<([a-z0-9]+)\b[^>]*id=["']([^"']+)["'][^>]*>/gi)) {
+      makeNode(m[1], m[2]);
+    }
+    const posted = [];
+    const windowListeners = new Map();
+    const sandbox = {
+      Date, Math, JSON, Array, String, Number, Boolean, RegExp, Map, Set, console,
+      acquireVsCodeApi: () => ({ postMessage(m) { posted.push(m); } }),
+      document: {
+        activeElement: null,
+        getElementById(id) { return elementsById.get(id) || makeNode('div', id); },
+        createElement(tag) { return makeNode(tag); },
+        createTextNode(txt) { const tn = makeNode('#TEXT'); tn.textContent = String(txt ?? ''); return tn; },
+      },
+      window: {
+        addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, []); windowListeners.get(type).push(fn); },
+      },
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    return {
+      elementsById,
+      posted,
+      deliver(data) { for (const fn of windowListeners.get('message') || []) fn({ data }); },
+      collectButtons(root) {
+        const btns = [];
+        (function walk(n) {
+          if (n.tagName === 'BUTTON') btns.push(n);
+          for (const c of n.children || []) walk(c);
+        })(root);
+        return btns;
+      },
+    };
+  }
+
+  // 1. Sidebar Webview: only allow_always offered -> #triageBar must omit Allow Once and permActions must omit Auto button
+  const sbDom = runHtmlInDom(provider.buildWebviewHtml({ cspSource: 'vscode-webview://sb' }));
+  sbDom.deliver({
+    type: 'bootstrap',
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }],
+    activeAgentId: 'alpha',
+    permissionMode: 'ask',
+    connected: true,
+    focusedSessionId: 'loc-1',
+    fleet: {
+      focusedSessionId: 'loc-1',
+      sessions: [{ localId: 'loc-1', agentId: 'alpha', state: 'idle' }, { localId: 'loc-2', agentId: 'beta', state: 'awaiting_approval' }],
+      waitingItems: [{
+        localId: 'loc-2',
+        agentId: 'beta',
+        sessionTitle: 'Bg task',
+        permId: 'perm-always-only',
+        title: 'Run shell',
+        options: [
+          { optionId: 'allow_always_1', name: 'Allow always', kind: 'allow_always' },
+          { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+        ],
+      }],
+    },
+  });
+  const sbTriageBtns = sbDom.collectButtons(sbDom.elementsById.get('triageBar')).map((b) => b.textContent);
+  assert.equal(sbTriageBtns.includes('Allow Once'), false, 'Sidebar #triageBar must omit Allow Once when only allow_always exists');
+  assert.ok(sbTriageBtns.includes('Jump') && sbTriageBtns.includes('Reject'));
+
+  sbDom.deliver({
+    type: 'permissionRequest',
+    permId: 'perm-focused-always',
+    title: 'Run shell',
+    options: [
+      { optionId: 'allow_always_1', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  const permBtnTexts = sbDom.collectButtons(sbDom.elementsById.get('permActions')).map((b) => b.textContent);
+  assert.equal(permBtnTexts.includes('このセッションは Auto'), false, 'Auto button must be omitted when only allow_always exists');
+
+  // When allow_once IS present, Allow Once & Auto buttons render and send allow_once_1
+  sbDom.deliver({
+    type: 'triageUpdate',
+    items: [{
+      localId: 'loc-2',
+      agentId: 'beta',
+      permId: 'perm-has-once',
+      title: 'Edit file',
+      options: [
+        { optionId: 'allow_always_1', name: 'Allow always', kind: 'allow_always' },
+        { optionId: 'allow_once_1', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+      ],
+    }],
+  });
+  const allowOnceBtn = sbDom.collectButtons(sbDom.elementsById.get('triageBar')).find((b) => b.textContent === 'Allow Once');
+  assert.ok(allowOnceBtn);
+  allowOnceBtn.click();
+  assert.ok(sbDom.posted.some((m) => m.type === 'triagePermission' && m.permId === 'perm-has-once' && m.optionId === 'allow_once_1'));
+
+  // 2. Mission Control #mcTriageBar: only allow_always offered -> must omit Allow Once
+  const mcDom = runHtmlInDom(mc.buildMissionControlHtml({ cspSource: 'vscode-webview://mc' }));
+  mcDom.deliver({
+    type: 'missionControlState',
+    paneCount: 1,
+    paneSessionIds: [],
+    fleet: {
+      sessions: [],
+      waitingItems: [{
+        localId: 'loc-2',
+        agentId: 'beta',
+        permId: 'perm-mc-always',
+        title: 'Run shell',
+        options: [
+          { optionId: 'allow_always_1', name: 'Allow always', kind: 'allow_always' },
+          { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+        ],
+      }],
+    },
+  });
+  const mcTriageBtns = mcDom.collectButtons(mcDom.elementsById.get('mcTriageBar')).map((b) => b.textContent);
+  assert.equal(mcTriageBtns.includes('Allow Once'), false, 'MC #mcTriageBar must omit Allow Once when only allow_always exists');
+  assert.ok(mcTriageBtns.includes('Open Pane') && mcTriageBtns.includes('Reject'));
+});
+
+test('P1 [Fix 7] Redacts secrets across overlapFiles, changedFiles, sessionTitle, permissionRequest, and webview error catch handlers', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-fix7-redact-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const ghpSecret = 'ghp_' + 'AbCdEfGhIjKlMnOpQrStUvWxYz123456';
+  const skSecret = 'sk-' + 'proj-1234567890abcdefghijklmnop';
+
+  const sbPosted = [];
+  const mcPosted = [];
+  let sbListener = null;
+  let mcListener = null;
+
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() { return { get() { return undefined; } }; },
+    },
+    window: {
+      activeTextEditor: null,
+      showInformationMessage() {},
+      showErrorMessage() {},
+      createWebviewPanel() {
+        return {
+          disposed: false,
+          webview: {
+            cspSource: 'vscode-webview://mc',
+            html: '',
+            options: {},
+            postMessage(m) { mcPosted.push(m); },
+            onDidReceiveMessage(fn) { mcListener = fn; return { dispose() {} }; },
+          },
+          onDidChangeViewState() { return { dispose() {} }; },
+          onDidDispose() { return { dispose() {} }; },
+          reveal() {},
+          dispose() { this.disposed = true; },
+        };
+      },
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpChatViewProvider, AcpMissionControlPanel } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 's.json') });
+  const provider = new AcpChatViewProvider({ sessionManager: manager });
+  const mc = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(async () => {
+    mc.dispose();
+    await provider.dispose();
+    await manager.dispose();
+  });
+
+  provider.resolveWebviewView({
+    visible: true,
+    webview: {
+      cspSource: 'vscode-webview://sb',
+      html: '',
+      options: {},
+      postMessage(m) { sbPosted.push(m); },
+      onDidReceiveMessage(fn) { sbListener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+  mc.openOrReveal({ mode: 'single' });
+
+  // 1. sessionTitle setter & permissionRequest sessionTitle redaction
+  provider.sessionTitle = `Debug ${ghpSecret}`;
+  assert.equal(provider.sessionTitle.includes(ghpSecret), false);
+  const focusedSess = manager._sessions.get(provider.focusedSessionId);
+  focusedSess.title = `Raw ${skSecret}`;
+  const permP = manager._handlePermissionFromAgent(focusedSess.localId, {
+    toolCall: { kind: 'execute', title: 'Tool', rawInput: { command: 'id' } },
+    options: [{ optionId: 'reject_once', name: 'Reject', kind: 'reject_once' }],
+  });
+  const permReq = await waitFor(() => sbPosted.find((m) => m.type === 'permissionRequest'));
+  assert.equal(permReq.sessionTitle.includes(skSecret), false, 'permissionRequest.sessionTitle must be redacted');
+  manager.resolvePermission(permReq.permId, 'reject_once');
+  await permP;
+
+  // 2. overlapFiles and _sanitizeChangedFile redaction
+  const s2 = await manager.createSession({ focus: false });
+  const sess2 = manager._sessions.get(s2.localId);
+  const secretPath = path.join(workspace, `token-${ghpSecret}.txt`);
+  focusedSess.state = 'running';
+  sess2.state = 'running';
+  focusedSess.writtenPaths.add(secretPath);
+  sess2.writtenPaths.add(secretPath);
+  manager._recomputeOverlaps();
+  assert.ok(focusedSess.overlapFiles.length === 1);
+  assert.equal(focusedSess.overlapFiles[0].includes(ghpSecret), false, 'overlapFiles must redact secret patterns');
+  const sanitizedFile = manager.sessionStore._sanitizeChangedFile({ path: `dir/${skSecret}.txt`, relPath: `dir/${skSecret}.txt` });
+  assert.equal(sanitizedFile.path.includes(skSecret), false);
+  assert.equal(sanitizedFile.relPath.includes(skSecret), false);
+
+  // 3. Webview onDidReceiveMessage .catch error redaction (Sidebar + Mission Control)
+  await sbListener({ type: 'reopenSession', localId: `missing-${ghpSecret}` });
+  const sbErr = [...sbPosted].reverse().find((m) => m.type === 'error');
+  assert.ok(sbErr && !sbErr.message.includes(ghpSecret), 'Sidebar webview catch error must redact secret');
+
+  // Force MC _handleMessage error with secret
+  await mcListener({ type: 'launchParallelTasks', tasks: [{ agentId: `bad-${skSecret}`, prompt: 'hi' }] });
+  const mcErr = [...mcPosted].reverse().find((m) => m.type === 'error');
+  assert.ok(mcErr && !mcErr.message.includes(skSecret), 'Mission Control webview catch error must redact secret');
+
+  // 4. _getTurnChangedFilesSummary and listFleetSummaries redact secret filenames and omit absPath
+  const secretTurnFile = path.join(workspace, `secret-${skSecret}.txt`);
+  fs.writeFileSync(secretTurnFile, 'before', 'utf8');
+  focusedSess.activeTurnId = 'turn-redaction-1';
+  await manager._recordPreTurnSnapshot(focusedSess.localId, secretTurnFile);
+  fs.writeFileSync(secretTurnFile, 'after', 'utf8');
+  manager._capturePostTurnSnapshots(focusedSess, 'turn-redaction-1');
+  const turnSummaryFiles = manager._getTurnChangedFilesSummary(focusedSess, 'turn-redaction-1');
+  assert.equal(turnSummaryFiles.length, 1);
+  assert.equal(turnSummaryFiles[0].path.includes(skSecret), false, 'turnChanges path must redact secret');
+  assert.equal(turnSummaryFiles[0].relPath.includes(skSecret), false, 'turnChanges relPath must redact secret');
+  assert.equal('absPath' in turnSummaryFiles[0], false, 'turnChanges must omit absPath');
+
+  focusedSess.turns.push({
+    id: 'turn-redaction-2',
+    prompt: 'check',
+    changedFiles: [
+      { path: `secret-${skSecret}.txt`, relPath: `secret-${skSecret}.txt`, absPath: secretTurnFile, created: false, existed: true, undone: false },
+    ],
+  });
+  const fleet = manager.listFleetSummaries();
+  const focusedFleet = fleet.find((item) => item.localId === focusedSess.localId);
+  assert.ok(focusedFleet, 'focused session must appear in fleet summary');
+  assert.equal(focusedFleet.latestTurnId, 'turn-redaction-2');
+  assert.equal(focusedFleet.latestChangedFiles.length, 1);
+  assert.equal(focusedFleet.latestChangedFiles[0].path.includes(skSecret), false, 'latestChangedFiles.path must redact secret');
+  assert.equal(focusedFleet.latestChangedFiles[0].relPath.includes(skSecret), false, 'latestChangedFiles.relPath must redact secret');
+  assert.equal('absPath' in focusedFleet.latestChangedFiles[0], false, 'latestChangedFiles must omit absPath');
+  assert.equal(focusedFleet.turns[focusedFleet.turns.length - 1].changedFiles[0].path.includes(skSecret), false);
+  assert.equal('absPath' in focusedFleet.turns[focusedFleet.turns.length - 1].changedFiles[0], false);
+});
+
+test('Codex P1 [lock-dag] tracks per-turn actual writes under path lock and rejects undo after concurrent or ABA session writes while allowing sequential undo', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-p1-undo-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const sharedPath = path.join(workspace, 'shared.txt');
+  const abaPath = path.join(workspace, 'aba.txt');
+  fs.writeFileSync(sharedPath, 'ORIG_SHARED\n', 'utf8');
+  fs.writeFileSync(abaPath, 'ORIG_ABA\n', 'utf8');
+
+  const agentScript = createHubMockAgentScript(base, 'undo-race-agent.cjs');
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'alpha', globalValue: 'alpha' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'allowAll', globalValue: 'allowAll' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 4, globalValue: 4 };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [agentScript], env: { MOCK_RESUME: '1' } },
+                  beta: { label: 'Beta', command: process.execPath, args: [agentScript], env: { MOCK_RESUME: '1' } },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: { activeTextEditor: null, showInformationMessage() {}, showErrorMessage() {} },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  t.after(async () => { await manager.dispose(); });
+
+  const sA = await manager.createSession({ agentId: 'alpha', permissionMode: 'allowAll', focus: true });
+  const sB = await manager.createSession({ agentId: 'beta', permissionMode: 'allowAll', focus: false });
+  const idA = sA.localId;
+  const idB = sB.localId;
+  await manager.connectSession(idA);
+  await manager.connectSession(idB);
+
+  // Scenario A: A writes BY_A and holds turn open; B overwrites BY_B and completes; A completes -> undoTurnChanges(A) MUST reject and keep BY_B
+  const flagA1 = path.join(base, 'hold-a1.flag');
+  const turnAPromise = manager.sendPrompt(idA, `WRITE_FILE:${sharedPath}:BY_A WAIT_FLAG:${flagA1}`);
+  await waitFor(() => fs.readFileSync(sharedPath, 'utf8') === 'BY_A\n', { label: 'A wrote BY_A' });
+
+  await manager.sendPrompt(idB, `WRITE_FILE:${sharedPath}:BY_B`);
+  assert.equal(fs.readFileSync(sharedPath, 'utf8'), 'BY_B\n');
+
+  fs.writeFileSync(flagA1, 'go', 'utf8');
+  await turnAPromise;
+  const turnsA1 = manager.getSessionSnapshot(idA).turns;
+  const turnIdA1 = turnsA1[turnsA1.length - 1].id;
+
+  await assert.rejects(
+    () => manager.undoTurnChanges(idA, turnIdA1),
+    (err) => err instanceof Error && err.message.length > 0,
+    'undoTurnChanges(A) must reject when B overwrote the file before A finished'
+  );
+  assert.equal(fs.readFileSync(sharedPath, 'utf8'), 'BY_B\n', 'B changes must remain intact after rejected A undo');
+
+  // Scenario B: ABA identical-bytes overwrite -> A cannot undo while B holds newer revision; once B undoes, A can undo cleanly
+  const flagA2 = path.join(base, 'hold-a2.flag');
+  const turnA2Promise = manager.sendPrompt(idA, `WRITE_FILE:${abaPath}:SAME WAIT_FLAG:${flagA2}`);
+  await waitFor(() => fs.readFileSync(abaPath, 'utf8') === 'SAME\n', { label: 'A wrote SAME' });
+
+  await manager.sendPrompt(idB, `WRITE_FILE:${abaPath}:SAME`);
+  const turnsB2 = manager.getSessionSnapshot(idB).turns;
+  const turnIdB2 = turnsB2[turnsB2.length - 1].id;
+
+  fs.writeFileSync(flagA2, 'go', 'utf8');
+  await turnA2Promise;
+  const turnsA2 = manager.getSessionSnapshot(idA).turns;
+  const turnIdA2 = turnsA2[turnsA2.length - 1].id;
+
+  await assert.rejects(
+    () => manager.undoTurnChanges(idA, turnIdA2),
+    (err) => err instanceof Error && err.message.length > 0,
+    'undoTurnChanges(A) must reject even on identical-bytes ABA overwrite while B holds newer write revision'
+  );
+
+  // Sequential LIFO undo: undo B first -> succeeds (restores SAME), then undo A -> succeeds (restores ORIG_ABA)
+  await manager.undoTurnChanges(idB, turnIdB2);
+  assert.equal(fs.readFileSync(abaPath, 'utf8'), 'SAME\n');
+  await manager.undoTurnChanges(idA, turnIdA2);
+  assert.equal(fs.readFileSync(abaPath, 'utf8'), 'ORIG_ABA\n');
+
+  // Scenario C: In-flight async writeOpenEditorText interrupted/finalized before resolving preserves turnId in _pathWriteHistory & Undo snapshot
+  const inFlightPath = path.join(workspace, 'inflight.txt');
+  fs.writeFileSync(inFlightPath, 'ORIG_INFLIGHT\n', 'utf8');
+  const rawB = manager._sessions.get(idB);
+  const origWriteOpenEditor = rawB.client.writeOpenEditorText;
+  let editorWriteStartedResolve;
+  const editorWriteStarted = new Promise((r) => { editorWriteStartedResolve = r; });
+  let releaseEditorWrite;
+  const editorWriteGate = new Promise((r) => { releaseEditorWrite = r; });
+  rawB.client.writeOpenEditorText = async (absPath, content) => {
+    editorWriteStartedResolve();
+    await editorWriteGate;
+    fs.writeFileSync(absPath, content, 'utf8');
+    return true;
+  };
+  const inFlightTurnP = manager.sendPrompt(idB, `WRITE_FILE:${inFlightPath}:COMMITTED_AFTER_INTERRUPT`);
+  await editorWriteStarted;
+
+  const interruptedTurnId = rawB.activeTurnId;
+  assert.ok(interruptedTurnId, 'activeTurnId must exist while writeOpenEditorText is in flight');
+  manager._finalizeActiveTurnAsInterrupted(rawB);
+  rawB.activeTurnId = null;
+  manager._capturePostTurnSnapshots(rawB, interruptedTurnId);
+  const canonicalInFlight = fs.realpathSync(inFlightPath);
+  assert.ok(
+    rawB.turnSnapshots.get(interruptedTurnId)?.has(canonicalInFlight),
+    '_capturePostTurnSnapshots must NOT prune an in-flight write entry'
+  );
+
+  releaseEditorWrite();
+  await inFlightTurnP;
+  rawB.client.writeOpenEditorText = origWriteOpenEditor;
+
+  const hist = manager._pathWriteHistory.get(canonicalInFlight) || [];
+  assert.ok(
+    hist.some((rec) => rec.localId === idB && rec.turnId === interruptedTurnId && !rec.undone),
+    '_pathWriteHistory must preserve non-null interruptedTurnId across async writeOpenEditorText'
+  );
+  await manager.undoTurnChanges(idB, interruptedTurnId);
+  assert.equal(fs.readFileSync(inFlightPath, 'utf8'), 'ORIG_INFLIGHT\n', 'Undo must restore beforeContent for write finished after turn interrupt');
+});
+
+test('Codex P1 [crash-recovery] restores hibernated/disconnected session context via session/resume or local_handoff across sendPrompt, Mission Control panes, and keeps newSession fresh', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-p1-restore-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const rpcLogPath = path.join(base, 'rpc-log.jsonl');
+  const loggingAgentScript = path.join(base, 'logging-agent.cjs');
+  fs.writeFileSync(loggingAgentScript, `'use strict';
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 1;
+const knownSessions = new Set();
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+function logRpc(entry) { fs.appendFileSync(${JSON.stringify(rpcLogPath)}, JSON.stringify(entry) + '\\n', 'utf8'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    const canResume = process.env.MOCK_RESUME === '1';
+    const canLoad = process.env.MOCK_LOAD === '1';
+    send({
+      jsonrpc: '2.0', id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: process.env.MOCK_LABEL || 'LogMock', version: '1.0.0' },
+        agentCapabilities: {
+          loadSession: canLoad,
+          sessionCapabilities: {
+            resume: canResume ? {} : undefined,
+            close: {},
+          },
+        },
+      },
+    });
+    return;
+  }
+  logRpc({ label: process.env.MOCK_LABEL || '', method, params });
+  if (method === 'session/new') {
+    const sid = (process.env.MOCK_LABEL || 's') + '-sess-' + (seq++) + '-' + process.pid;
+    knownSessions.add(sid);
+    send({ jsonrpc: '2.0', id, result: { sessionId: sid } });
+    return;
+  }
+  if (method === 'session/resume' || method === 'session/load') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: params.sessionId } });
+    return;
+  }
+  if (method === 'session/close') {
+    send({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const txt = (params.prompt || []).map((b) => b.text || '').join('\\n');
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reply:' + txt.slice(0, 30) } } },
+    });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+  const readRpcLog = () =>
+    fs.existsSync(rpcLogPath)
+      ? fs.readFileSync(rpcLogPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+      : [];
+
+  const sbPosted = [];
+  const mcPosted = [];
+  let sbListener = null;
+  let mcListener = null;
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'resumable', globalValue: 'resumable' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'ask', globalValue: 'ask' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 1, globalValue: 1 };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  resumable: {
+                    label: 'ResumableAgent',
+                    command: process.execPath,
+                    args: [loggingAgentScript],
+                    env: { MOCK_LABEL: 'resumable', MOCK_RESUME: '1', MOCK_LOAD: '0' },
+                  },
+                  noresume: {
+                    label: 'NoResumeAgent',
+                    command: process.execPath,
+                    args: [loggingAgentScript],
+                    env: { MOCK_LABEL: 'noresume', MOCK_RESUME: '0', MOCK_LOAD: '0' },
+                  },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: {
+      activeTextEditor: null,
+      showInformationMessage() {},
+      showErrorMessage() {},
+      createWebviewPanel() {
+        return {
+          disposed: false,
+          webview: {
+            cspSource: 'vscode-webview://mc',
+            html: '',
+            options: {},
+            postMessage(m) { mcPosted.push(m); },
+            onDidReceiveMessage(fn) { mcListener = fn; return { dispose() {} }; },
+          },
+          onDidChangeViewState() { return { dispose() {} }; },
+          onDidDispose() { return { dispose() {} }; },
+          reveal() {},
+          dispose() { this.disposed = true; },
+        };
+      },
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpChatViewProvider, AcpMissionControlPanel } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  const provider = new AcpChatViewProvider({ sessionManager: manager });
+  const mc = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(async () => {
+    mc.dispose();
+    await provider.dispose();
+    await manager.dispose();
+  });
+
+  provider.resolveWebviewView({
+    visible: true,
+    webview: {
+      cspSource: 'vscode-webview://sb',
+      html: '',
+      options: {},
+      postMessage(m) { sbPosted.push(m); },
+      onDidReceiveMessage(fn) { sbListener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Part 1: Resumable agent evicted via pool cap=1 -> focusSession + sendPrompt must issue session/resume with origRemoteId
+  const s1Id = provider._ensureFocusedSessionId();
+  await provider._handleWebviewMessage({ type: 'sendPrompt', text: 'Remember ALPHA_42' });
+  const origRemoteId = manager.getSessionSnapshot(s1Id).remoteSessionId;
+  assert.ok(origRemoteId, 'Session 1 must acquire a remoteSessionId');
+
+  // Create & focus Session 2 so Session 1 is no longer visible-protected and gets evicted on connect
+  const s2 = await manager.createSession({ agentId: 'noresume', focus: true });
+  await manager.connectSession(s2.localId);
+  assert.equal(manager.getSessionSnapshot(s1Id).connected, false, 'Session 1 must be evicted by pool cap 1');
+
+  const resumeCountBefore = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume').length;
+  await provider.focusSession(s1Id);
+  await provider._handleWebviewMessage({ type: 'sendPrompt', text: 'Followup after eviction' });
+  const resumeLogs = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume');
+  assert.equal(resumeLogs.length, resumeCountBefore + 1, 'sendPrompt on evicted resumable session must issue session/resume');
+  assert.equal(resumeLogs[resumeLogs.length - 1].params.sessionId, origRemoteId);
+  assert.equal(manager.getSessionSnapshot(s1Id).remoteSessionId, origRemoteId);
+
+  // Part 2: Non-resumable agent evicted -> Mission Control setPaneSession + sendPromptToPane must inject one-shot local_handoff context
+  const s3 = await manager.createSession({ agentId: 'noresume', focus: true });
+  await manager.sendPrompt(s3.localId, 'Remember BETA_99');
+
+  const s4 = await manager.createSession({ agentId: 'resumable', focus: true });
+  await manager.connectSession(s4.localId);
+  assert.equal(manager.getSessionSnapshot(s3.localId).connected, false, 'Session 3 must be evicted by pool cap 1');
+
+  // Move Sidebar focus onto already-disconnected s1 so s4 is no longer visible-protected when MC opens s3 under cap=1
+  await provider.focusSession(s1Id);
+  await mc.openOrReveal({ mode: 'single' });
+  await mcListener({ type: 'setPaneSession', paneIndex: 0, localId: s3.localId });
+  await mcListener({ type: 'sendPromptToPane', localId: s3.localId, text: 'Continue in MC' });
+  await mcListener({ type: 'sendPromptToPane', localId: s3.localId, text: 'Second in MC' });
+
+  const noresumePrompts = readRpcLog().filter((e) => e.label === 'noresume' && e.method === 'session/prompt');
+  const mcFirstPromptText = (noresumePrompts[noresumePrompts.length - 2].params.prompt || []).map((b) => b.text || '').join('\n');
+  const mcSecondPromptText = (noresumePrompts[noresumePrompts.length - 1].params.prompt || []).map((b) => b.text || '').join('\n');
+  assert.match(mcFirstPromptText, /\[Previous conversation context\]/, 'First prompt after hibernation without resume/load must inject handoff context');
+  assert.match(mcFirstPromptText, /Remember BETA_99/, 'Handoff context must carry prior transcript');
+  assert.equal(mcSecondPromptText.includes('[Previous conversation context]'), false, 'Handoff context must only be injected once');
+
+  // Closing MC releases pane lock so we can test Sidebar newSession cleanly
+  mc.dispose();
+  const resumeBeforeNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume').length;
+  const newBeforeNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/new').length;
+  await provider.focusSession(s1Id);
+  await sbListener({ type: 'newSession' });
+  const newS1Id = provider.focusedSessionId;
+  assert.notEqual(newS1Id, s1Id, 'newSession must allocate a fresh localId rather than mutating old session in-place');
+  const resumeAfterNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/resume').length;
+  const newAfterNew = readRpcLog().filter((e) => e.label === 'resumable' && e.method === 'session/new').length;
+  assert.equal(resumeAfterNew, resumeBeforeNew, 'newSession must NOT resume old remoteSessionId');
+  assert.equal(newAfterNew, newBeforeNew + 1, 'newSession must start a fresh session/new');
+  assert.equal(manager._sessions.get(newS1Id).pendingHandoffContext, '', 'newSession must leave pendingHandoffContext empty');
+  await provider._handleWebviewMessage({ type: 'sendPrompt', text: 'Fresh session prompt' });
+  const s1History = manager.sessionStore.getSession(s1Id);
+  const newS1History = manager.sessionStore.getSession(newS1Id);
+  assert.ok(s1History && s1History.turns.some((turn) => String(turn.userText || '').includes('Remember ALPHA_42')), 'Old session History transcript must survive newSession');
+  assert.equal(s1History.turns.some((turn) => String(turn.userText || '').includes('Fresh session prompt')), false, 'Old session History must not be overwritten by prompts in new session');
+  assert.ok(newS1History && newS1History.turns.some((turn) => String(turn.userText || '').includes('Fresh session prompt')), 'New session prompt must persist under new localId');
+
+  // Shared-manager AcpChatViewProvider.dispose() clears _sidebarVisible, and MC forkSession unpins replaced session so sendPromptToPane under cap=1 succeeds
+  await provider.dispose();
+  assert.equal(manager._sidebarVisible, false, 'AcpChatViewProvider.dispose with shared manager must clear _sidebarVisible');
+  const mc2 = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(() => mc2.dispose());
+  await mc2.openOrReveal({ mode: 'single', focusSessionId: newS1Id });
+  assert.equal(manager._missionControlPaneIds.includes(newS1Id), true);
+  await mcListener({ type: 'forkSession', localId: newS1Id, targetAgentId: 'noresume' });
+  const forkedId = mc2.paneSessionIds[0];
+  assert.notEqual(forkedId, newS1Id);
+  assert.deepEqual(manager._missionControlPaneIds, [forkedId], 'MC forkSession must unpin replaced session in _missionControlPaneIds');
+  await mcListener({ type: 'sendPromptToPane', localId: forkedId, text: 'Prompt forked pane under cap=1' });
+  assert.equal(manager.getSessionSnapshot(newS1Id).connected, false, 'Replaced newS1Id must be evicted when forked pane connects under cap=1');
+  assert.equal(manager.getSessionSnapshot(forkedId).connected, true, 'Forked pane must connect cleanly without POOL_CAPACITY_EXCEEDED');
+});
+
+test('Codex P1 Round 2 [newSession-history & mc-drafts] preserves History on newSession and preserves Mission Control pane & launcher drafts across background refreshes', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-codex-r2-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const workspace = path.join(base, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const scriptPath = createHubMockAgentScript(base);
+
+  let sbListener = null;
+  let mcListener = null;
+  const sbPosted = [];
+  const mcPosted = [];
+  const mockVscode = {
+    ViewColumn: { One: 1 },
+    ConfigurationTarget: { Global: 1 },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: workspace } }],
+      textDocuments: [],
+      getConfiguration() {
+        return {
+          inspect(key) {
+            const k = String(key || '').replace(/^kucode\./, '');
+            if (k === 'acp.defaultAgent') return { defaultValue: 'alpha', globalValue: 'alpha' };
+            if (k === 'acp.permissionMode') return { defaultValue: 'ask', globalValue: 'ask' };
+            if (k === 'acp.maxConcurrentSessions') return { defaultValue: 4, globalValue: 4 };
+            if (k === 'acp.agents') {
+              return {
+                defaultValue: {},
+                globalValue: {
+                  alpha: { label: 'Alpha', command: process.execPath, args: [scriptPath], env: { MOCK_LABEL: 'Alpha' } },
+                  beta: { label: 'Beta', command: process.execPath, args: [scriptPath], env: { MOCK_LABEL: 'Beta' } },
+                },
+              };
+            }
+            return undefined;
+          },
+          get() { return undefined; },
+        };
+      },
+    },
+    window: {
+      activeTextEditor: null,
+      showInformationMessage() {},
+      showErrorMessage() {},
+      createWebviewPanel() {
+        return {
+          visible: true,
+          disposed: false,
+          webview: {
+            cspSource: 'vscode-webview://mc',
+            html: '',
+            options: {},
+            postMessage(m) { mcPosted.push(m); },
+            onDidReceiveMessage(fn) { mcListener = fn; return { dispose() {} }; },
+          },
+          onDidChangeViewState() { return { dispose() {} }; },
+          onDidDispose() { return { dispose() {} }; },
+          reveal() {},
+          dispose() { this.disposed = true; },
+        };
+      },
+    },
+    env: { clipboard: { async writeText() {} } },
+  };
+
+  const { AcpSessionManager, AcpChatViewProvider, AcpMissionControlPanel } = loadAcpWebviewWithMock(mockVscode);
+  const manager = new AcpSessionManager({ storageFilePath: path.join(base, 'sessions.json') });
+  const provider = new AcpChatViewProvider({ sessionManager: manager });
+  const mc = new AcpMissionControlPanel({ sessionManager: manager });
+  t.after(async () => {
+    mc.dispose();
+    await provider.dispose();
+    await manager.dispose();
+  });
+
+  provider.resolveWebviewView({
+    visible: true,
+    webview: {
+      cspSource: 'vscode-webview://sb',
+      html: '',
+      options: {},
+      postMessage(m) { sbPosted.push(m); },
+      onDidReceiveMessage(fn) { sbListener = fn; return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    show() {},
+  });
+
+  // Part A: newSession preserves previous History entry, inherits session permissionMode, and avoids orphan empty records on repeated newSession
+  const s1Id = provider._ensureFocusedSessionId();
+  await sbListener({ type: 'setPermissionMode', mode: 'auto', persist: false });
+  await sbListener({ type: 'sendPrompt', text: 'First task for history' });
+  const s1StoredBefore = manager.sessionStore.getSession(s1Id);
+  assert.ok(s1StoredBefore && s1StoredBefore.turns.some((x) => x.userText === 'First task for history'));
+
+  await sbListener({ type: 'newSession' });
+  const transientId = provider.focusedSessionId;
+  assert.notEqual(transientId, s1Id);
+  assert.equal(manager.getSessionSnapshot(transientId).permissionMode, 'auto');
+
+  // Second consecutive newSession while transientId has no turns/title/draft -> cleans up empty transientId
+  await sbListener({ type: 'newSession' });
+  const s2Id = provider.focusedSessionId;
+  assert.notEqual(s2Id, transientId);
+  assert.notEqual(s2Id, s1Id);
+  assert.equal(manager._sessions.has(transientId), false, 'Consecutive newSession should clean up unused empty transient session');
+  assert.equal(manager.getSessionSnapshot(s2Id).permissionMode, 'auto', 'newSession must preserve session-only permissionMode');
+
+  await sbListener({ type: 'sendPrompt', text: 'Second independent task' });
+  const s1StoredAfter = manager.sessionStore.getSession(s1Id);
+  const s2StoredAfter = manager.sessionStore.getSession(s2Id);
+  assert.ok(s1StoredAfter && s1StoredAfter.turns.some((x) => x.userText === 'First task for history'), 's1 History must remain intact after prompting on s2');
+  assert.equal(s1StoredAfter.turns.some((x) => x.userText === 'Second independent task'), false);
+  assert.ok(s2StoredAfter && s2StoredAfter.turns.some((x) => x.userText === 'Second independent task'));
+
+  // Verify Mission Control _handleMessage handles updateDraft & clears draftText on sendPromptToPane
+  await mc.openOrReveal({ mode: 'split', focusSessionId: s2Id });
+  assert.equal(typeof mcListener, 'function');
+  await mcListener({ type: 'updateDraft', localId: s2Id, text: 'Persisted MC draft' });
+  assert.equal(manager.getSessionSnapshot(s2Id).draftText, 'Persisted MC draft');
+  await mcListener({ type: 'sendPromptToPane', localId: s2Id, text: 'Persisted MC draft' });
+  assert.equal(manager.getSessionSnapshot(s2Id).draftText, '');
+
+  // Part B: Mission Control Webview DOM preserves composer <input>, launcher <input>, and per-session drafts across background refreshes
+  function runMcDom(html) {
+    const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script>/i);
+    assert.ok(scriptMatch);
+    const elementsById = new Map();
+    const makeNode = (tagName, id = '') => {
+      const classes = new Set();
+      const listeners = new Map();
+      let textVal = '';
+      const node = {
+        tagName: String(tagName || 'DIV').toUpperCase(),
+        id,
+        value: '',
+        placeholder: '',
+        title: '',
+        disabled: false,
+        checked: false,
+        open: false,
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 0,
+        parentNode: null,
+        childNodes: [],
+        children: [],
+        options: [],
+        dataset: {},
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          contains(c) { return classes.has(c); },
+          toggle(c, f) { const n = f === undefined ? !classes.has(c) : Boolean(f); if (n) classes.add(c); else classes.delete(c); return n; },
+        },
+        get className() { return Array.from(classes).join(' '); },
+        set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+        get textContent() { return this.childNodes.length === 0 ? textVal : this.childNodes.map((c) => c.textContent || '').join(''); },
+        set textContent(v) { textVal = String(v ?? ''); this.childNodes = []; this.children = []; },
+        setAttribute() {},
+        getAttribute() { return null; },
+        appendChild(child) {
+          if (!child) return child;
+          child.parentNode = this;
+          this.childNodes.push(child);
+          if (child.tagName !== '#TEXT') {
+            this.children.push(child);
+            if (this.tagName === 'SELECT' && child.tagName === 'OPTION') this.options.push(child);
+          }
+          return child;
+        },
+        addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+        dispatchEvent(ev) {
+          const t = typeof ev === 'string' ? ev : ev.type;
+          const obj = typeof ev === 'object' ? { preventDefault() {}, ...ev } : { type: t, preventDefault() {} };
+          for (const fn of listeners.get(t) || []) fn(obj);
+        },
+        dispatchInput(val) {
+          this.value = val;
+          this.dispatchEvent({ type: 'input', target: this });
+        },
+        click() { this.dispatchEvent({ type: 'click' }); },
+        focus() { sandbox.document.activeElement = this; },
+      };
+      if (id) elementsById.set(id, node);
+      return node;
+    };
+    for (const m of html.matchAll(/<([a-z0-9]+)\b[^>]*id=["']([^"']+)["'][^>]*>/gi)) {
+      makeNode(m[1], m[2]);
+    }
+    const posted = [];
+    const windowListeners = new Map();
+    const sandbox = {
+      Date, Math, JSON, Array, String, Number, Boolean, RegExp, Map, Set, console,
+      acquireVsCodeApi: () => ({ postMessage(m) { posted.push(m); } }),
+      document: {
+        activeElement: null,
+        getElementById(id) { return elementsById.get(id) || makeNode('div', id); },
+        createElement(tag) { return makeNode(tag); },
+        createTextNode(txt) { const tn = makeNode('#TEXT'); tn.textContent = String(txt ?? ''); return tn; },
+      },
+      window: {
+        addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, []); windowListeners.get(type).push(fn); },
+      },
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    return {
+      sandbox,
+      elementsById,
+      posted,
+      deliver(data) { for (const fn of windowListeners.get('message') || []) fn({ data }); },
+      findAll(root, pred) {
+        const res = [];
+        (function walk(n) {
+          if (pred(n)) res.push(n);
+          for (const c of n.children || []) walk(c);
+        })(root);
+        return res;
+      },
+    };
+  }
+
+  const mcDom = runMcDom(mc.buildMissionControlHtml({ cspSource: 'vscode-webview://mc' }));
+  const makeState = (paneIds, sessions, waitingItems = []) => ({
+    type: 'missionControlState',
+    paneCount: 2,
+    paneSessionIds: paneIds,
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }, { id: 'beta', label: 'Beta', installed: true }],
+    fleet: { maxConcurrentSessions: 4, liveCount: 2, waitingCount: waitingItems.length, runningCount: 1, sessions, waitingItems },
+    paneDetails: Object.fromEntries(sessions.map((s) => [s.localId, s])),
+  });
+
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'running', connected: true, turns: [] },
+  ]));
+
+  const mcPanes = mcDom.elementsById.get('mcPanes');
+  const pane0 = mcPanes.children[0];
+  const pane0Composer = mcDom.findAll(pane0, (n) => n.classList.contains('mc-pane-composer'))[0];
+  const pane0Input = mcDom.findAll(pane0Composer, (n) => n.tagName === 'INPUT')[0];
+  const pane0SendBtn = mcDom.findAll(pane0Composer, (n) => n.tagName === 'BUTTON')[0];
+  assert.ok(pane0Input && pane0SendBtn);
+
+  const mcLaunchList = mcDom.elementsById.get('mcLaunchList');
+  const launcherInput0 = mcDom.findAll(mcLaunchList.children[0], (n) => n.tagName === 'INPUT')[0];
+  assert.ok(launcherInput0);
+
+  // Focus and type unsent drafts into pane 0 composer and launcher row 0
+  pane0Input.focus();
+  pane0Input.dispatchInput('Unsent draft in pane A');
+  assert.ok(mcDom.posted.some((m) => m.type === 'updateDraft' && m.localId === 's-a' && m.text === 'Unsent draft in pane A'));
+  launcherInput0.dispatchInput('Parallel task 1 draft');
+
+  // Background session updates arrive while typing -> DOM elements & drafts MUST remain intact!
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'awaiting_approval', connected: true, turns: [{ turnId: 't1', userText: 'Hi', blocks: [{ type: 'text', text: 'working' }] }] },
+  ], [{
+    localId: 's-b', agentId: 'beta', sessionTitle: 'Task B', permId: 'p1', title: 'Edit foo.js', options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+  }]));
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'completed_unread', unread: true, connected: true, turns: [{ turnId: 't1', userText: 'Hi', blocks: [{ type: 'text', text: 'Done!' }] }] },
+  ]));
+
+  const pane0InputAfter = mcDom.findAll(mcPanes.children[0], (n) => n.tagName === 'INPUT')[0];
+  const launcherInput0After = mcDom.findAll(mcLaunchList.children[0], (n) => n.tagName === 'INPUT')[0];
+  assert.strictEqual(pane0InputAfter, pane0Input, 'Background missionControlState must NOT destroy/recreate pane composer <input>');
+  assert.equal(pane0InputAfter.value, 'Unsent draft in pane A', 'Background missionControlState must preserve unsent pane draft');
+  assert.strictEqual(launcherInput0After, launcherInput0, 'Background missionControlState must NOT destroy/recreate launcher <input>');
+  assert.equal(launcherInput0After.value, 'Parallel task 1 draft', 'Background missionControlState must preserve launcher draft');
+
+  // Switching pane 0 to s-b and back to s-a must preserve per-session draft for s-a
+  mcDom.deliver(makeState(['s-b', 's-a'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'idle', connected: true, turns: [] },
+  ]));
+  assert.equal(pane0Input.value, '', 'Switching pane 0 to s-b clears s-b empty composer');
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'idle', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'idle', connected: true, turns: [] },
+  ]));
+  assert.equal(pane0Input.value, 'Unsent draft in pane A', 'Switching pane 0 back to s-a must restore s-a draft');
+
+  // Sending clears draft and stays empty on subsequent state refresh
+  pane0SendBtn.click();
+  assert.ok(mcDom.posted.some((m) => m.type === 'sendPromptToPane' && m.localId === 's-a' && m.text === 'Unsent draft in pane A'));
+  assert.equal(pane0Input.value, '');
+  mcDom.deliver(makeState(['s-a', 's-b'], [
+    { localId: 's-a', agentId: 'alpha', title: 'Task A', state: 'running', connected: true, turns: [] },
+    { localId: 's-b', agentId: 'beta', title: 'Task B', state: 'idle', connected: true, turns: [] },
+  ]));
+  assert.equal(pane0Input.value, '');
+
+  // IME guards (compositionstart, isComposing, keyCode=229) & Shift+Enter must NOT submit; compositionend + Enter submits
+  pane0Input.focus();
+  pane0Input.dispatchInput('日本語入力中');
+  const sendsBeforeIme = mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length;
+  pane0Input.dispatchEvent({ type: 'compositionstart' });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, keyCode: 13 });
+  assert.equal(mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length, sendsBeforeIme, 'Enter during active IME composition must not send');
+  pane0Input.dispatchEvent({ type: 'compositionend' });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true, keyCode: 13 });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, keyCode: 229 });
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: true, isComposing: false, keyCode: 13 });
+  assert.equal(mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length, sendsBeforeIme, 'isComposing / keyCode=229 / Shift+Enter must not send');
+  pane0Input.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: false, keyCode: 13 });
+  assert.equal(mcDom.posted.filter((m) => m.type === 'sendPromptToPane').length, sendsBeforeIme + 1, 'Plain Enter after compositionend must send');
+  assert.equal(pane0Input.value, '');
+
+  // Same session across both split panes -> sibling sync + 2->1 collapse preserves draft; cleared prefillPrompt must not resurrect
+  mcDom.deliver({
+    type: 'missionControlState',
+    paneCount: 2,
+    paneSessionIds: ['s-prefill', 's-prefill'],
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }],
+    fleet: {
+      maxConcurrentSessions: 4, liveCount: 1, waitingCount: 0, runningCount: 0,
+      sessions: [{ localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] }],
+      waitingItems: [],
+    },
+    paneDetails: {
+      's-prefill': { localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] },
+    },
+  });
+  const pane1Input = mcDom.findAll(mcPanes.children[1], (n) => n.tagName === 'INPUT')[0];
+  assert.equal(pane0Input.value, 'Initial handoff text');
+  assert.equal(pane1Input.value, 'Initial handoff text');
+
+  // Edit in pane 0 syncs sibling pane 1 and survives collapsing back to 1-Pane
+  pane0Input.focus();
+  pane0Input.dispatchInput('Edited shared draft');
+  assert.equal(pane1Input.value, 'Edited shared draft', 'Sibling pane bound to same session must stay synced');
+  mcDom.deliver({
+    type: 'missionControlState',
+    paneCount: 1,
+    paneSessionIds: ['s-prefill'],
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }],
+    fleet: {
+      maxConcurrentSessions: 4, liveCount: 1, waitingCount: 0, runningCount: 0,
+      sessions: [{ localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] }],
+      waitingItems: [],
+    },
+    paneDetails: {
+      's-prefill': { localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] },
+    },
+  });
+  assert.equal(pane0Input.value, 'Edited shared draft', 'Collapsing 2-Pane -> 1-Pane must preserve edited shared draft');
+
+  // Clearing prefill draft & blurring must keep '' even if background refresh still carries prefillPrompt
+  pane0Input.dispatchInput('');
+  mcDom.sandbox.document.activeElement = null;
+  mcDom.deliver({
+    type: 'missionControlState',
+    paneCount: 1,
+    paneSessionIds: ['s-prefill'],
+    agents: [{ id: 'alpha', label: 'Alpha', installed: true }],
+    fleet: {
+      maxConcurrentSessions: 4, liveCount: 1, waitingCount: 0, runningCount: 0,
+      sessions: [{ localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] }],
+      waitingItems: [],
+    },
+    paneDetails: {
+      's-prefill': { localId: 's-prefill', agentId: 'alpha', title: 'Handoff', state: 'idle', connected: true, prefillPrompt: 'Initial handoff text', turns: [] },
+    },
+  });
+  assert.equal(pane0Input.value, '', 'Explicitly cleared draft must not resurrect stale prefillPrompt on blur+refresh');
+});
+
+
+
+
+
+
 

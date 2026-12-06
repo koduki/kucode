@@ -2,7 +2,7 @@
   "name": "kucode-tools",
   "displayName": "KuCode Diagnostics & Tools",
   "description": "Built-in Android XR ACP AI agent chat, diagnostics, clipboard bridge, optical presets, log viewer, and storage menu for KuCode",
-  "version": "0.10.7",
+  "version": "0.11.0",
   "publisher": "koduki",
   "engines": {
     "vscode": "^1.80.0"
@@ -31,6 +31,23 @@
         "command": "kucode.toggleAcpChat",
         "title": "KuCode: AI エージェント (ACP) チャットを開閉",
         "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "kucode.openAgentMissionControl",
+        "title": "KuCode: AI エージェント Mission Control を開く",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "kucode.jumpToWaitingAcpSession",
+        "title": "KuCode: 承認待ち ACP セッションへ移動"
+      },
+      {
+        "command": "kucode.prevAcpSession",
+        "title": "KuCode: 前の ACP セッションへ切替"
+      },
+      {
+        "command": "kucode.nextAcpSession",
+        "title": "KuCode: 次の ACP セッションへ切替"
       },
       {
         "command": "kucode.sendSelectionToAcp",
@@ -117,6 +134,22 @@
         "key": "ctrl+alt+i"
       },
       {
+        "command": "kucode.jumpToWaitingAcpSession",
+        "key": "alt+j"
+      },
+      {
+        "command": "kucode.openAgentMissionControl",
+        "key": "ctrl+shift+a"
+      },
+      {
+        "command": "kucode.prevAcpSession",
+        "key": "ctrl+alt+["
+      },
+      {
+        "command": "kucode.nextAcpSession",
+        "key": "ctrl+alt+]"
+      },
+      {
         "command": "kucode.sendSelectionToAcp",
         "key": "ctrl+shift+i",
         "when": "editorTextFocus"
@@ -149,6 +182,10 @@
     ],
     "menus": {
       "editor/title": [
+        {
+          "command": "kucode.openAgentMissionControl",
+          "group": "navigation@997"
+        },
         {
           "command": "kucode.toggleAcpChat",
           "group": "navigation@998"
@@ -281,6 +318,15 @@
           "restricted": true,
           "default": {},
           "description": "カスタム ACP エージェント定義マップ（キー: ID, 値: { label, command, args, env, installCommand, loginCommand }）"
+        },
+        "kucode.acp.maxConcurrentSessions": {
+          "type": "integer",
+          "scope": "application",
+          "restricted": true,
+          "default": 4,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "同時に接続維持する ACP エージェントセッション数の上限 (1〜8、超過時は待機中の古いセッションを自動ハイバネート)"
         },
         "kucode.acp.promptIdleTimeoutMs": {
           "type": "number",
