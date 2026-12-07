@@ -170,8 +170,6 @@ class DiagnosticsTriageOracleTest {
         val auditEntries = CopyOnWriteArrayList<String>()
 
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { true },
             onOpenExternalUrl = { url ->
                 openedUrls.add(url)

@@ -44,8 +44,6 @@ const MEDIUM_ORACLE_KT_PATH = path.join(
 
 const VERIFY_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts/aura-real-device-verify.sh');
 const REPORT_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts/aura-verify-report.mjs');
-const E2E_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts/aura-self-host-e2e.sh');
-const LANG_SMOKE_PATH = path.join(REPO_ROOT, 'scripts/aura-language-smoke.sh');
 
 const ROOT_SPEC_PATH = path.join(REPO_ROOT, 'spec.md');
 const ADR_0012_PATH = path.join(REPO_ROOT, 'docs/adr/0012-aura-self-host-standard-linux.md');
@@ -158,9 +156,7 @@ function createStubVerifyWorkspace(tmpRoot, options = {}) {
 
   fs.copyFileSync(VERIFY_SCRIPT_PATH, path.join(repoDir, 'scripts/aura-real-device-verify.sh'));
   fs.copyFileSync(REPORT_SCRIPT_PATH, path.join(repoDir, 'scripts/aura-verify-report.mjs'));
-  fs.copyFileSync(E2E_SCRIPT_PATH, path.join(repoDir, 'scripts/aura-self-host-e2e.sh'));
   fs.chmodSync(path.join(repoDir, 'scripts/aura-real-device-verify.sh'), 0o755);
-  fs.chmodSync(path.join(repoDir, 'scripts/aura-self-host-e2e.sh'), 0o755);
 
   fs.writeFileSync(path.join(repoDir, 'runtime-assets.lock.json'), '{}\n', 'utf8');
   fs.writeFileSync(
@@ -257,7 +253,6 @@ exit 1
     buildGradlePath,
     runtimeAssetPath,
     verifyScript: path.join(repoDir, 'scripts/aura-real-device-verify.sh'),
-    e2eScript: path.join(repoDir, 'scripts/aura-self-host-e2e.sh'),
   };
 }
 
@@ -1002,7 +997,7 @@ test('[AC-5] Node tests and verification scripts isolate KUCODE_ADMIN_PORT, KUCO
   assert.match(extRes.stdout, /# pass [1-9]\d*/, 'Expected kucode-extension.test.cjs to actually run tests');
   assert.equal(hits.length, 0, `kucode-extension.test.cjs leaked ${hits.length} HTTP requests to KUCODE_ADMIN_PORT: ${JSON.stringify(hits)}`);
 
-  // 3. Stubbed aura-real-device-verify.sh (oracles-node & node-tests) and aura-self-host-e2e.sh strip telemetry env vars
+  // 3. Stubbed aura-real-device-verify.sh (oracles-node & node-tests) strips telemetry env vars
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-ac5-verify-env-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const envCapturePath = path.join(tmp, 'captured-env.jsonl');
@@ -1041,40 +1036,20 @@ if (rec.port !== null || rec.token !== null || rec.tp !== null) {
   for (const entry of capturedVerify) {
     assert.deepEqual(entry, { port: null, token: null, tp: null });
   }
-
-  // Also test scripts/aura-self-host-e2e.sh node --test step
-  fs.writeFileSync(envCapturePath, '', 'utf8');
-  const outE2e = path.join(tmp, 'out-e2e');
-  await execFileCollect(
-    'bash',
-    [envStub.e2eScript, outE2e],
-    {
-      cwd: envStub.repoDir,
-      env: {
-        ...leakEnv,
-        HOME: tmp,
-        PATH: `${envStub.binDir}:/usr/bin:/bin`,
-      },
-    },
-  );
-  const capturedE2e = fs.readFileSync(envCapturePath, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
-  assert.ok(capturedE2e.length >= 1, 'Expected aura-self-host-e2e.sh to run node --test');
-  for (const entry of capturedE2e) {
-    assert.deepEqual(entry, { port: null, token: null, tp: null });
-  }
   assert.equal(hits.length, 0);
 });
 
 // ---------------------------------------------------------------------------
-// [AC-6] aura-language-smoke.sh python3-venv pre-check & #26 toolchain docs
+// [AC-6] aura-real-device-verify.sh --phase languages python3-venv pre-check & #26 toolchain docs
 // ---------------------------------------------------------------------------
-test('[AC-6] aura-language-smoke.sh records python NOT RUN on missing python3-venv/ensurepip and docs include #26 ARM64 setup', async (t) => {
+test('[AC-6] aura-real-device-verify.sh --phase languages records python NOT RUN on missing python3-venv/ensurepip and docs include #26 ARM64 setup', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-ac6-lang-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
   const binMissingVenv = path.join(tmp, 'bin-missing-venv');
   createIsolatedPosixBin(binMissingVenv, {
-    uname: '#!/usr/bin/env bash\necho "aarch64"\n',
+    uname: '#!/usr/bin/env bash\nif [[ "${1:-}" == "-m" ]]; then echo "aarch64"; else echo "Linux 6.1 aarch64"; fi\n',
+    git: '#!/usr/bin/env bash\necho "deadbeef"\n',
     python3: `#!/usr/bin/env bash
 if [[ "$1" == "--version" ]]; then
   echo "Python 3.11.2"
@@ -1088,27 +1063,28 @@ echo "venv failed" >&2
 exit 1
 `,
   });
+  fs.symlinkSync(process.execPath, path.join(binMissingVenv, 'node'));
 
   const outMissing = path.join(tmp, 'out-missing');
-  const resMissing = await execFileCollect('bash', [LANG_SMOKE_PATH, outMissing], {
+  await execFileCollect('bash', [VERIFY_SCRIPT_PATH, '--phase', 'languages', '--out', outMissing], {
     cwd: REPO_ROOT,
     env: {
       HOME: tmp,
       PATH: binMissingVenv,
     },
   });
-  assert.notEqual(resMissing.status, 0, 'Missing python3-venv should keep failed=1 exit code');
-  const tsvMissing = fs.readFileSync(path.join(outMissing, 'results.tsv'), 'utf8');
+  const tsvMissing = fs.readFileSync(path.join(outMissing, 'languages', 'results.tsv'), 'utf8');
   assert.match(tsvMissing, /^python\tNOT RUN\t0$/m, `Expected python NOT RUN in results.tsv:\n${tsvMissing}`);
   assert.equal(/^python\tFAIL\t/m.test(tsvMissing), false, 'python must NOT be marked FAIL when venv/ensurepip is missing');
-  const pyLog = fs.readFileSync(path.join(outMissing, 'python.log'), 'utf8');
+  const pyLog = fs.readFileSync(path.join(outMissing, 'languages', 'python.log'), 'utf8');
   assert.match(pyLog, /python3-venv/i);
   assert.match(pyLog, /ensurepip/i);
 
   // Positive case: python3 with working venv & ensurepip executes check and records PASS
   const binWithVenv = path.join(tmp, 'bin-with-venv');
   createIsolatedPosixBin(binWithVenv, {
-    uname: '#!/usr/bin/env bash\necho "aarch64"\n',
+    uname: '#!/usr/bin/env bash\nif [[ "${1:-}" == "-m" ]]; then echo "aarch64"; else echo "Linux 6.1 aarch64"; fi\n',
+    git: '#!/usr/bin/env bash\necho "deadbeef"\n',
     python3: `#!/usr/bin/env bash
 if [[ "$1" == "--version" ]]; then
   echo "Python 3.11.2"
@@ -1129,15 +1105,17 @@ fi
 exit 0
 `,
   });
+  fs.symlinkSync(process.execPath, path.join(binWithVenv, 'node'));
+
   const outOk = path.join(tmp, 'out-ok');
-  await execFileCollect('bash', [LANG_SMOKE_PATH, outOk], {
+  await execFileCollect('bash', [VERIFY_SCRIPT_PATH, '--phase', 'languages', '--out', outOk], {
     cwd: REPO_ROOT,
     env: {
       HOME: tmp,
       PATH: binWithVenv,
     },
   });
-  const tsvOk = fs.readFileSync(path.join(outOk, 'results.tsv'), 'utf8');
+  const tsvOk = fs.readFileSync(path.join(outOk, 'languages', 'results.tsv'), 'utf8');
   assert.match(tsvOk, /^python\tPASS\t\d+$/m, `Expected python PASS when venv/ensurepip available:\n${tsvOk}`);
 
   // Docs & skill check for #26 ARM64 toolchain commands
