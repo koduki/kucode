@@ -41,6 +41,9 @@ function loadExtensionWithMockVscode(mockVscode, options = {}) {
     if (options.acpWebviewMock && request === './acp-webview') {
       return options.acpWebviewMock;
     }
+    if (options.childProcessMock && (request === 'child_process' || request === 'node:child_process')) {
+      return options.childProcessMock;
+    }
     return origLoad.call(this, request, parent, isMain);
   };
   try {
@@ -271,11 +274,13 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.11.0');
+  assert.equal(pkg.version, '0.12.0');
   assert.equal(pkg.main, './extension.js');
   assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 24);
 
   const commandIds = new Set(pkg.contributes.commands.map((c) => c.command));
+  assert.equal(commandIds.has('kucode.runDiagnostics'), false);
+  assert.equal(commandIds.has('kucode.openLogs'), false);
   for (const required of [
     'kucode.openAcpChat',
     'kucode.toggleAcpChat',
@@ -292,6 +297,8 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
     'kucode.editorPaste',
     'kucode.terminalCopy',
     'kucode.terminalPaste',
+    'kucode.runDoctor',
+    'kucode.openSessionLogs',
     'kucode.openBatterySettings',
   ]) {
     assert.ok(commandIds.has(required), `Missing command ${required} in package.json`);
@@ -355,6 +362,16 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.ok(editorCtx.includes('kucode.editorCopy'));
   assert.ok(editorCtx.includes('kucode.editorPaste'));
   assert.ok(editorCtx.includes('kucode.sendSelectionToAcp'));
+  assert.ok(editorCtx.includes('kucode.runDoctor'));
+  assert.ok(editorCtx.includes('kucode.openSessionLogs'));
+  assert.ok(!editorCtx.includes('kucode.runDiagnostics'));
+  assert.ok(!editorCtx.includes('kucode.openLogs'));
+
+  const explorerCtx = pkg.contributes.menus['explorer/context'].map((m) => m.command);
+  assert.ok(explorerCtx.includes('kucode.runDoctor'));
+  assert.ok(explorerCtx.includes('kucode.openSessionLogs'));
+  assert.ok(!explorerCtx.includes('kucode.runDiagnostics'));
+  assert.ok(!explorerCtx.includes('kucode.openLogs'));
 
   const terminalCtx = pkg.contributes.menus['terminal/context'].map((m) => m.command);
   assert.ok(terminalCtx.includes('kucode.terminalCopy'));
@@ -372,7 +389,9 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
 
   ext.activate(context);
 
-  assert.equal(ext.EXTENSION_VERSION, '0.11.0');
+  assert.equal(ext.EXTENSION_VERSION, '0.12.0');
+  assert.equal(mock.commands.has('kucode.runDiagnostics'), false);
+  assert.equal(mock.commands.has('kucode.openLogs'), false);
   for (const cmd of pkg.contributes.commands) {
     assert.ok(mock.commands.has(cmd.command), `Missing command handler for ${cmd.command}`);
   }
@@ -384,6 +403,8 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
   const entries = provider.getChildren();
   assert.ok(entries.length >= 17);
   const sidebarCommands = new Set(entries.map((e) => e.command));
+  assert.equal(sidebarCommands.has('kucode.runDiagnostics'), false);
+  assert.equal(sidebarCommands.has('kucode.openLogs'), false);
   for (const required of [
     'kucode.openAcpChat',
     'kucode.openAgentMissionControl',
@@ -394,6 +415,8 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
     'kucode.editorPaste',
     'kucode.terminalCopy',
     'kucode.terminalPaste',
+    'kucode.runDoctor',
+    'kucode.openSessionLogs',
     'kucode.openBatterySettings',
   ]) {
     assert.ok(sidebarCommands.has(required), `Sidebar missing ${required}`);
@@ -412,7 +435,7 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
   assert.equal(mock.statusItems[1].text, '$(hubot) ACP');
 });
 
-test('commands invoke authenticated host endpoints and apply spatial scale & optical theme presets', async (t) => {
+test('commands invoke kucode doctor, authenticated host endpoints, and apply spatial scale & optical theme presets', async (t) => {
   const received = [];
   const expectedToken = 'test-admin-token-42';
   const server = http.createServer((req, res) => {
@@ -426,12 +449,9 @@ test('commands invoke authenticated host endpoints and apply spatial scale & opt
         return;
       }
       received.push({ method: req.method, url: req.url, body });
-      if (req.method === 'GET' && req.url === '/diagnostics') {
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end('# Diagnostics OK');
-      } else if (req.method === 'GET' && req.url === '/logs') {
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end('boot log');
+      if (req.method === 'GET' && req.url === '/host-status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ state: 'READY', batteryOptIgnored: true }));
       } else {
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end('ok');
@@ -453,20 +473,43 @@ test('commands invoke authenticated host endpoints and apply spatial scale & opt
     else process.env.KUCODE_ADMIN_TOKEN = prevToken;
   });
 
+  const realCp = require('node:child_process');
+  const execCalls = [];
+  let doctorMode = 'ok';
+  const doctorReport = '# KuCode Environment & Runtime Doctor\n- [PASS] runtime-binaries\n';
+  const mockExecFile = (bin, args, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    const options = typeof opts === 'function' ? {} : (opts || {});
+    execCalls.push({ bin, args, options });
+    if (doctorMode === 'fail') {
+      callback(new Error('spawn ENOENT ' + expectedToken), '', 'stderr ' + expectedToken);
+      return;
+    }
+    callback(null, doctorReport, '');
+  };
+
   const mock = createMockVscode();
-  const ext = loadExtensionWithMockVscode(mock.vscode);
+  const ext = loadExtensionWithMockVscode(mock.vscode, {
+    childProcessMock: { ...realCp, execFile: mockExecFile },
+  });
   ext.activate({ subscriptions: [] });
 
-  await mock.commands.get('kucode.runDiagnostics')();
-  assert.deepEqual(mock.openedDocs[0], { content: '# Diagnostics OK', language: 'markdown' });
+  await mock.commands.get('kucode.runDoctor')();
+  assert.equal(execCalls.length, 1);
+  assert.equal(execCalls[0].bin, '/usr/local/bin/kucode');
+  assert.deepEqual(execCalls[0].args, ['doctor', '--markdown']);
+  assert.equal(execCalls[0].options.timeout, 30000);
+  assert.equal(execCalls[0].options.maxBuffer, 512 * 1024);
+  assert.deepEqual(mock.openedDocs[0], { content: doctorReport, language: 'markdown' });
   assert.equal(mock.openedDocOptions[0].preview, true);
-  assert.equal(mock.clipboardWrites[0], '# Diagnostics OK');
-  assert.ok(received.some((r) => r.method === 'GET' && r.url === '/diagnostics'));
-  assert.ok(received.some((r) => r.method === 'POST' && r.url === '/copy' && r.body === '# Diagnostics OK'));
+  assert.equal(mock.clipboardWrites[0], doctorReport);
+  assert.ok(received.some((r) => r.method === 'POST' && r.url === '/copy' && r.body === doctorReport));
 
-  await mock.commands.get('kucode.openLogs')();
-  assert.deepEqual(mock.openedDocs[1], { content: 'boot log', language: 'plaintext' });
-  assert.equal(mock.openedDocOptions[1].preview, false);
+  // Doctor failure path reports error cleanly without leaking KUCODE_ADMIN_TOKEN
+  doctorMode = 'fail';
+  await mock.commands.get('kucode.runDoctor')();
+  assert.equal(mock.errorMessages.length, 1);
+  assert.equal(mock.errorMessages[0].includes(expectedToken), false);
 
   await mock.commands.get('kucode.setupAntigravityCli')();
   assert.equal(mock.createdTerminals.length, 1);
@@ -492,11 +535,11 @@ test('commands invoke authenticated host endpoints and apply spatial scale & opt
   await mock.commands.get('kucode.selectOpticalTheme')();
   assert.ok(mock.configUpdates.some((u) => u.key === 'workbench.colorCustomizations' && u.value['editor.background'] === '#12141a'));
 
-  // Missing port / wrong token fails cleanly
+  // Missing port / wrong token fails cleanly against /host-status
   process.env.KUCODE_ADMIN_TOKEN = 'bad-token';
-  await assert.rejects(ext.callHost('GET', '/logs'), /HTTP 403/);
+  await assert.rejects(ext.callHost('GET', '/host-status'), /HTTP 403/);
   delete process.env.KUCODE_ADMIN_PORT;
-  await assert.rejects(ext.callHost('GET', '/logs'), /KUCODE_ADMIN_PORT is not configured/);
+  await assert.rejects(ext.callHost('GET', '/host-status'), /KUCODE_ADMIN_PORT is not configured/);
 });
 
 test('editor and terminal copy/cut/paste bridge uses Android host clipboard safely', async (t) => {
@@ -807,7 +850,7 @@ test('createSnapshotContentProvider stores, serves, and clears snapshots and reg
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
 
   const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
-  assert.equal(webviewProvider.extensionVersion, '0.11.0');
+  assert.equal(webviewProvider.extensionVersion, '0.12.0');
 
   ext.deactivate();
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
@@ -1171,10 +1214,10 @@ test('maybePromptBatteryOptimization prompts once per version until dismissed an
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), true);
   assert.equal(infoCalls.length, 1);
   assert.deepEqual(infoCalls[0].items, ['設定を開く', '今後表示しない']);
-  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.11.0');
+  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.12.0');
   assert.equal(batteryPostCount, 1);
 
-  // Already prompted for 0.11.0 -> skipped
+  // Already prompted for 0.12.0 -> skipped
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
   assert.equal(infoCalls.length, 1);
 
@@ -1333,10 +1376,10 @@ test('multi-agent hub wires shared sessionManager, Mission Control, cycling/jump
   const provider = createdProviders[0];
   const mcPanel = createdPanels[0];
 
-  assert.equal(mgr.options.extensionVersion, '0.11.0');
-  assert.equal(provider.options.extensionVersion, '0.11.0');
+  assert.equal(mgr.options.extensionVersion, '0.12.0');
+  assert.equal(provider.options.extensionVersion, '0.12.0');
   assert.equal(provider.options.sessionManager, mgr);
-  assert.equal(mcPanel.options.extensionVersion, '0.11.0');
+  assert.equal(mcPanel.options.extensionVersion, '0.12.0');
   assert.equal(mcPanel.options.sessionManager, mgr);
 
   // Sidebar openMissionControl hook triggers Mission Control

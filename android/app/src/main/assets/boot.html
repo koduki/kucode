@@ -60,6 +60,9 @@
     }
     .badge.ready { border-color: var(--ok); color: var(--ok); }
     .badge.error { border-color: var(--err); color: var(--err); }
+    .variant-badge { vertical-align: middle; }
+    .badge.variant-dev { border-color: #a5b4fc; color: #a5b4fc; }
+    .badge.variant-stable { border-color: var(--ok); color: var(--ok); }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -74,7 +77,7 @@
       border: 1px solid var(--err);
       border-radius: 8px;
       padding: 10px 12px;
-      display: none;
+      display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
@@ -95,6 +98,7 @@
       color: var(--warn);
     }
     .hidden,
+    .alert-banner.hidden,
     .warn-banner.hidden {
       display: none;
     }
@@ -105,17 +109,23 @@
       gap: 10px;
       flex-wrap: wrap;
     }
-    .bar-bg {
+    .progress-bar {
+      appearance: none;
+      -webkit-appearance: none;
       width: 100%;
       height: 8px;
+      border: 0;
       background: #18181b;
       border-radius: 4px;
       overflow: hidden;
     }
-    .bar-fill {
-      height: 100%;
-      width: 0%;
+    .progress-bar::-webkit-progress-bar {
+      background: #18181b;
+      border-radius: 4px;
+    }
+    .progress-bar::-webkit-progress-value {
       background: var(--accent);
+      border-radius: 4px;
       transition: width 0.25s ease;
     }
     .actions {
@@ -223,7 +233,7 @@
   <div class="wrap">
     <header>
       <div>
-        <div class="title"><span id="appTitle">KuCode</span> <span id="variantBadge" class="badge" style="display:none; vertical-align:middle;"></span></div>
+        <div class="title"><span id="appTitle">KuCode</span> <span id="variantBadge" class="badge variant-badge hidden"></span></div>
         <div class="hint">空間に、書く。 — Debian minimal + 内蔵 openvscode-server（Ctrl+Alt+D でこの画面とエディタを切替）</div>
       </div>
       <span id="stateBadge" class="badge">起動中</span>
@@ -231,7 +241,7 @@
 
     <section class="card">
       <div id="statusMessage">ランタイム状態を確認しています...</div>
-      <div class="bar-bg"><div id="progressBar" class="bar-fill"></div></div>
+      <progress id="progressBar" class="progress-bar" value="0" max="100"></progress>
       <div id="batteryWarnBanner" class="warn-banner hidden" role="status">
         バッテリー最適化が有効（制限あり）のため、バックグラウンドや長時間利用時にサーバーが停止される場合があります。下の「バッテリー設定を開く」ボタンから「バッテリー → 制限なし」を設定してください。
       </div>
@@ -251,13 +261,13 @@
       <div class="card-head">
         <div>
           <strong>セッション診断履歴 &amp; AI インプット出力（起動〜終了単位 / 正常・異常終了対応）</strong>
-          <div class="hint">アプリの起動から終了（正常終了・クラッシュ・ANR・メモリ不足強制終了）までを 1 セッションとして全標準出力・WebView・Logcat・メトリクスを自動記録します。Android「Files」の <b>KuCode Logs</b> や CLI <code>kucode-logs</code> からも取得できます。</div>
+          <div class="hint">アプリの起動から終了（正常終了・クラッシュ・ANR・メモリ不足強制終了）までを 1 セッションとして全標準出力・WebView・Logcat・メトリクスを自動記録します。Android「Files」の <b>KuCode Logs</b> や CLI <code>kucode logs</code> からも取得できます。</div>
         </div>
         <div class="actions">
           <button id="refreshSessionsBtn">履歴更新</button>
         </div>
       </div>
-      <div id="abnormalBanner" class="alert-banner">
+      <div id="abnormalBanner" class="alert-banner hidden">
         <span id="abnormalText">前回のセッションが異常終了しました。</span>
         <button id="openAbnormalBtn" class="danger">前回異常終了レポートを表示 &amp; コピー</button>
       </div>
@@ -334,22 +344,8 @@
     <section class="card">
       <div class="card-head">
         <div>
-          <strong>実機チェック &amp; 診断レポート（コピペ用）</strong>
-          <div class="hint">端末/WebView/入力/16KBページ/SELinux・DocumentsProvider・PRoot(seccomp有無)・Node・node-pty実起動・@parcel/watcher・マウント・CA証明書/apt設定・Debian/GitHub疎通・直近エラーログを一括チェックします</div>
-        </div>
-        <div class="actions">
-          <button id="runDiagBtn" class="primary">実機チェックを実行</button>
-          <button id="copyDiagBtn" disabled>結果をコピー</button>
-        </div>
-      </div>
-      <pre id="diagReport">（「実機チェックを実行」を押すと、ここにコピペ可能な診断レポートが出力されます）</pre>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <div>
           <strong>POSIX ミニターミナル（フォールバック / CLI 確認用）</strong>
-          <div class="hint">例: <code>kucode-logs list</code> / <code>apt update &amp;&amp; apt install -y ca-certificates git gh</code> / <code>gh auth login</code></div>
+          <div class="hint">例: <code>kucode doctor</code> / <code>kucode logs list</code> / <code>apt update &amp;&amp; apt install -y ca-certificates git gh</code> / <code>gh auth login</code></div>
         </div>
         <div class="actions">
           <button id="copyCliBtn">出力をコピー</button>
@@ -360,17 +356,6 @@
         <button id="cliRunBtn">実行</button>
       </div>
       <pre id="cliOutput">(出力なし)</pre>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <strong>リアルタイム起動 / サーバー出力ログ</strong>
-        <div class="actions">
-          <button id="refreshLogsBtn">ログ更新</button>
-          <button id="copyLogsBtn">ログをコピー</button>
-        </div>
-      </div>
-      <pre id="serverLogs"></pre>
     </section>
 
     <section class="card">
@@ -391,7 +376,7 @@
         <button data-license="MIT-OpenVSCode.txt">MIT (OpenVSCode)</button>
         <button data-license="debian-manifest.txt">Debian パッケージ一覧</button>
       </div>
-      <pre id="licenseViewer" style="display:none;"></pre>
+      <pre id="licenseViewer" class="hidden"></pre>
     </section>
   </div>
 
@@ -419,22 +404,25 @@
     const sessionExportStatus = document.getElementById('sessionExportStatus');
     const sessionReportViewer = document.getElementById('sessionReportViewer');
 
-    const runDiagBtn = document.getElementById('runDiagBtn');
-    const copyDiagBtn = document.getElementById('copyDiagBtn');
-    const diagReport = document.getElementById('diagReport');
     const cliInput = document.getElementById('cliInput');
     const cliRunBtn = document.getElementById('cliRunBtn');
     const cliOutput = document.getElementById('cliOutput');
     const copyCliBtn = document.getElementById('copyCliBtn');
-    const serverLogs = document.getElementById('serverLogs');
-    const refreshLogsBtn = document.getElementById('refreshLogsBtn');
-    const copyLogsBtn = document.getElementById('copyLogsBtn');
 
-    let latestReportText = '';
     let latestSessionBundleText = '';
     let previousAbnormalId = '';
     let autoCopyNextSessionLoad = false;
-    let autoDiagTriggeredOnError = false;
+
+    function clearSelectOptions(selectEl) {
+      if (!selectEl) return;
+      if (typeof selectEl.replaceChildren === 'function') {
+        selectEl.replaceChildren();
+      } else {
+        selectEl.textContent = '';
+        if (Array.isArray(selectEl.options)) selectEl.options.length = 0;
+        if (Array.isArray(selectEl.children)) selectEl.children.length = 0;
+      }
+    }
 
     function copyText(text, btn, defaultLabel) {
       if (!text) return;
@@ -464,17 +452,17 @@
         const data = JSON.parse(window.KuCodeHost.listSessions() || '{}');
         const sessions = Array.isArray(data.sessions) ? data.sessions : [];
         const previousSelection = sessionSelect.value;
-        sessionSelect.innerHTML = '';
+        clearSelectOptions(sessionSelect);
         previousAbnormalId = data.previousAbnormalSessionId || '';
 
         if (previousAbnormalId) {
           const abn = sessions.find((s) => s.sessionId === previousAbnormalId);
-          abnormalBanner.style.display = 'flex';
+          abnormalBanner.classList.remove('hidden');
           abnormalText.textContent = abn
             ? '前回セッション (' + abn.sessionId + ') が異常終了しました: ' + abn.exitCategory + ' — ' + (abn.exitSummary || '')
             : '前回セッションが異常終了しました (' + previousAbnormalId + ')';
         } else {
-          abnormalBanner.style.display = 'none';
+          abnormalBanner.classList.add('hidden');
         }
 
         for (const s of sessions) {
@@ -525,22 +513,6 @@
       exportSessionBtn.disabled = false;
     };
 
-    function runDiagnostics() {
-      if (!window.KuCodeHost || typeof window.KuCodeHost.startDiagnostics !== 'function') return;
-      runDiagBtn.disabled = true;
-      copyDiagBtn.disabled = true;
-      diagReport.textContent = '実機チェックを実行中（PRoot / PTY / マウント / 疎通 / ログ収集）...';
-      window.KuCodeHost.startDiagnostics();
-    }
-
-    window.__onDiagnosticsResult = function(report) {
-      latestReportText = report || '(empty)';
-      diagReport.textContent = latestReportText;
-      copyDiagBtn.disabled = false;
-      runDiagBtn.disabled = false;
-      refreshSessions();
-    };
-
     window.__onCommandResult = function(cmd, res) {
       cliOutput.textContent = '$ ' + cmd + '\n' + ((res && res.output) || '') + '\n[exit ' + (res ? res.exitCode : -1) + ']';
       cliRunBtn.disabled = false;
@@ -557,16 +529,16 @@
         const variantEl = document.getElementById('variantBadge');
         if (variantEl) {
           const isDev = status.packageName.endsWith('.debug');
-          variantEl.style.display = 'inline-block';
           variantEl.textContent = isDev ? 'DEV (' + status.packageName + ')' : 'STABLE (' + status.packageName + ')';
-          variantEl.style.borderColor = isDev ? '#a5b4fc' : '#34d399';
-          variantEl.style.color = isDev ? '#a5b4fc' : '#34d399';
+          variantEl.classList.remove('hidden');
+          variantEl.classList.remove(isDev ? 'variant-stable' : 'variant-dev');
+          variantEl.classList.add(isDev ? 'variant-dev' : 'variant-stable');
         }
       }
       stateBadge.textContent = status.state;
       stateBadge.className = 'badge' + (status.state === 'READY' ? ' ready' : status.state === 'ERROR' ? ' error' : '');
       statusMessage.textContent = status.message || status.state;
-      progressBar.style.width = Math.max(0, Math.min(100, status.progress || 0)) + '%';
+      progressBar.value = Math.max(0, Math.min(100, Number(status.progress) || 0));
       openEditorBtn.disabled = status.state !== 'READY';
 
       storageBtn.textContent = 'Android Files で /workspace を開く';
@@ -576,25 +548,6 @@
           batteryWarnBanner.classList.remove('hidden');
         } else {
           batteryWarnBanner.classList.add('hidden');
-        }
-      }
-      refreshLogs();
-
-      // If startup hits ERROR, automatically run diagnostics once so the user can copy-paste immediately
-      if (status.state === 'ERROR' && !autoDiagTriggeredOnError) {
-        autoDiagTriggeredOnError = true;
-        runDiagnostics();
-      }
-    }
-
-    function refreshLogs() {
-      if (!window.KuCodeHost) return;
-      const wasAtBottom = (serverLogs.scrollHeight - serverLogs.scrollTop - serverLogs.clientHeight) < 36;
-      const txt = window.KuCodeHost.getLogs() || '(ログなし)';
-      if (serverLogs.textContent !== txt) {
-        serverLogs.textContent = txt;
-        if (wasAtBottom) {
-          serverLogs.scrollTop = serverLogs.scrollHeight;
         }
       }
     }
@@ -608,7 +561,6 @@
     notifSettingsBtn.addEventListener('click', () => window.KuCodeHost?.openNotificationSettings?.());
     batterySettingsBtn.addEventListener('click', () => window.KuCodeHost?.openBatterySettings?.());
     restartBtn.addEventListener('click', () => {
-      autoDiagTriggeredOnError = false;
       window.KuCodeHost?.restartServer();
     });
 
@@ -753,10 +705,6 @@
       }
     };
 
-    runDiagBtn.addEventListener('click', runDiagnostics);
-    copyDiagBtn.addEventListener('click', () => copyText(latestReportText, copyDiagBtn, '結果をコピー'));
-    refreshLogsBtn.addEventListener('click', refreshLogs);
-    copyLogsBtn.addEventListener('click', () => copyText(serverLogs.textContent || '', copyLogsBtn, 'ログをコピー'));
     copyCliBtn.addEventListener('click', () => copyText(cliOutput.textContent || '', copyCliBtn, '出力をコピー'));
 
     function runCli() {
@@ -769,7 +717,7 @@
 
     cliRunBtn.addEventListener('click', runCli);
     cliInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.isComposing) {
+      if (e && e.key === 'Enter' && !e.isComposing) {
         e.preventDefault();
         runCli();
       }
@@ -779,17 +727,19 @@
     const licenseViewer = document.getElementById('licenseViewer');
     let activeLicenseFile = '';
     licenseButtons.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-license]');
+      const btn = e && e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('button[data-license]')
+        : null;
       if (!btn || !window.KuCodeHost || typeof window.KuCodeHost.readLicenseAsset !== 'function') return;
       const fileName = btn.getAttribute('data-license');
-      if (activeLicenseFile === fileName && licenseViewer.style.display !== 'none') {
-        licenseViewer.style.display = 'none';
+      if (activeLicenseFile === fileName) {
+        licenseViewer.classList.add('hidden');
         activeLicenseFile = '';
         return;
       }
       activeLicenseFile = fileName;
       licenseViewer.textContent = window.KuCodeHost.readLicenseAsset(fileName) || '(empty)';
-      licenseViewer.style.display = 'block';
+      licenseViewer.classList.remove('hidden');
       licenseViewer.scrollTop = 0;
     });
 

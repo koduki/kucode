@@ -33,7 +33,8 @@ Usage: bash scripts/aura-real-device-verify.sh [options]
 
 Options:
   --phase <list>          Comma-separated phases or 'all' (default: all)
-                          Phases: preflight,persistence,build,bridge,languages,observability
+                          Phases: preflight,persistence,build,bridge,languages,observability,arm64-probe
+                          (Note: arm64-probe is opt-in only and excluded from default 'all')
   --out <dir>             Output evidence directory
                           (default: $HOME/kucode-self-host-evidence/verify-<UTC>)
   --create-sentinels      Create persistence sentinel files before an APK update (#19)
@@ -56,6 +57,9 @@ Examples:
 
   # 4. Non-TTY (e.g. ACP chat) v0.10.6+ Files-app confirmation step after installing in Android Files:
   bash scripts/aura-real-device-verify.sh --phase bridge --interactive-install --confirm-files-install
+
+  # 5. Standalone minimal ARM64 SDK build/signature/16KB-alignment probe (SH-01):
+  bash scripts/aura-real-device-verify.sh --phase arm64-probe
 EOF
 }
 
@@ -169,7 +173,10 @@ OVERALL_FAILED=0
 
 phase_enabled() {
   local target="$1"
-  [[ "$PHASES" == "all" ]] && return 0
+  if [[ "$PHASES" == "all" ]]; then
+    [[ "$target" != "arm64-probe" ]]
+    return $?
+  fi
   case ",$PHASES," in
     *",$target,"*) return 0 ;;
     *) return 1 ;;
@@ -251,6 +258,9 @@ echo "[aura-verify] Host: $KERNEL | HEAD: $GIT_HEAD | Phases: $PHASES"
 
 if [[ "$ARCH" != "aarch64" && "$ARCH" != "arm64" ]]; then
   record_check "env-arch" "preflight" "17,18,27" "NOT RUN" 0 "Native ARM64 XREAL AURA required (detected $ARCH)"
+  if phase_enabled "arm64-probe"; then
+    record_check "arm64-probe" "arm64-probe" "18" "NOT RUN" 0 "Native ARM64 XREAL AURA required (detected $ARCH)"
+  fi
   node "$REPORT_SCRIPT" "$OUT_DIR"
   echo "[aura-verify] NOT RUN: Physical XREAL AURA ARM64 environment required (detected $ARCH)."
   exit 2
@@ -842,10 +852,109 @@ fi
 # ---------------------------------------------------------------------------
 # Phase 5: languages (#26 SH-09)
 # ---------------------------------------------------------------------------
+run_embedded_language_smoke() {
+  local lang_out="$1"
+  mkdir -p "$lang_out"
+  local lang_work
+  lang_work="$(mktemp -d "$lang_out/work.XXXXXX")"
+  local lang_report="$lang_out/results.tsv"
+  printf 'test\tresult\tduration_seconds\n' > "$lang_report"
+  printf 'utc=%s\narchitecture=%s\n' "$(date -u +%FT%TZ)" "$ARCH" > "$lang_out/environment.txt"
+
+  run_one_lang() {
+    local name="$1" tools_csv="$2" start="$SECONDS"
+    shift 2
+    local IFS=',' tool
+    for tool in $tools_csv; do
+      if ! command -v "$tool" >/dev/null 2>&1; then
+        printf '%s\tNOT RUN\t0\n' "$name" >> "$lang_report"
+        printf 'missing required tool: %s\n' "$tool" > "$lang_out/$name.log"
+        return 0
+      fi
+    done
+    if (cd "$lang_work" && timeout 180 "$@") >"$lang_out/$name.log" 2>&1; then
+      printf '%s\tPASS\t%s\n' "$name" "$((SECONDS - start))" >> "$lang_report"
+    else
+      printf '%s\tFAIL\t%s\n' "$name" "$((SECONDS - start))" >> "$lang_report"
+    fi
+  }
+
+  cat > "$lang_work/Main.java" <<'JAVA'
+class Main { public static void main(String[] a) { if (6*7!=42) throw new AssertionError(); } }
+JAVA
+  cat > "$lang_work/Main.kt" <<'KOTLIN'
+fun main() { check(6 * 7 == 42) }
+KOTLIN
+  cat > "$lang_work/check.js" <<'JS'
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const cp = require('node:child_process');
+assert.equal(cp.execFileSync(process.execPath, ['-p','6*7']).toString().trim(),'42');
+fs.writeFileSync('watch.txt','before');
+const watcher = fs.watch('watch.txt', () => { clearTimeout(timer); watcher.close(); });
+const timer = setTimeout(() => { watcher.close(); process.exitCode = 1; }, 5000);
+setTimeout(() => fs.appendFileSync('watch.txt','after'), 100);
+JS
+  cat > "$lang_work/types.ts" <<'TS'
+const answer: number = 6 * 7;
+if (answer !== 42) throw new Error('wrong result');
+TS
+  cat > "$lang_work/check.py" <<'PY'
+import os, pty, subprocess, sqlite3, socket, threading
+assert sqlite3.connect(':memory:').execute('select 6*7').fetchone()[0] == 42
+master, slave = pty.openpty()
+p = subprocess.Popen(['sh','-c','printf ok'], stdout=slave)
+os.close(slave); assert os.read(master, 10) == b'ok'; os.close(master); assert p.wait() == 0
+server = socket.socket(); server.bind(('127.0.0.1', 0)); server.listen(1)
+def serve():
+    conn, _ = server.accept()
+    with conn: conn.sendall(b'ok')
+t=threading.Thread(target=serve); t.start()
+with socket.create_connection(server.getsockname(), timeout=3) as client:
+    assert client.recv(10)==b'ok'
+t.join(); server.close()
+PY
+  cat > "$lang_work/main_test.go" <<'GO'
+package smoke
+import "testing"
+func TestArithmetic(t *testing.T) { if 6*7 != 42 { t.Fatal("wrong result") } }
+GO
+  cat > "$lang_work/check.rb" <<'RUBY'
+require 'openssl'
+abort unless 6 * 7 == 42 && OpenSSL::Digest::SHA256.hexdigest('test').length == 64
+RUBY
+  mkdir -p "$lang_work/rust/src"
+  printf '[package]\nname="smoke"\nversion="0.1.0"\nedition="2021"\n' > "$lang_work/rust/Cargo.toml"
+  printf '#[test] fn arithmetic() { assert_eq!(6*7,42); }\n' > "$lang_work/rust/src/lib.rs"
+  mkdir -p "$lang_work/cmake"
+  printf 'cmake_minimum_required(VERSION 3.16)\nproject(smoke C CXX)\nadd_executable(c-check check.c)\nadd_executable(cxx-check check.cpp)\n' > "$lang_work/cmake/CMakeLists.txt"
+  printf 'int main(void){return 6*7!=42;}\n' > "$lang_work/cmake/check.c"
+  printf 'int main(){return 6*7!=42;}\n' > "$lang_work/cmake/check.cpp"
+
+  run_one_lang java java,javac bash -c 'java -version && javac Main.java && java Main'
+  run_one_lang kotlin java,kotlinc bash -c 'kotlinc -version && kotlinc Main.kt -include-runtime -d check.jar && java -jar check.jar'
+  run_one_lang javascript node,npm bash -c 'node --version && npm --version && node check.js'
+  run_one_lang typescript node,tsc bash -c 'tsc --version && tsc types.ts && node types.js'
+  if ! command -v python3 >/dev/null 2>&1; then
+    run_one_lang python python3 bash -c 'python3 --version'
+  elif ! python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then
+    printf 'python\tNOT RUN\t0\n' >> "$lang_report"
+    printf 'missing python3-venv / ensurepip (apt-get install -y python3-venv)\n' > "$lang_out/python.log"
+  else
+    run_one_lang python python3 bash -c 'python3 --version && (command -v uv >/dev/null 2>&1 && uv --version || echo "uv: not installed") && python3 -m venv venv && venv/bin/python check.py'
+  fi
+  run_one_lang go go bash -c 'go version && GO111MODULE=off go test -v'
+  run_one_lang ruby ruby,bundle bash -c 'ruby --version && bundle --version && ruby check.rb'
+  run_one_lang rust cargo bash -c 'cargo --version && cd rust && cargo test --offline'
+  run_one_lang cpp cmake,cc,c++ bash -c 'cmake --version && cc --version && c++ --version && cmake -S cmake -B build && cmake --build build && ./build/c-check && ./build/cxx-check'
+  rm -rf "$lang_work"
+  cat "$lang_report"
+}
+
 if phase_enabled "languages"; then
   t0="$SECONDS"
   lang_rc=0
-  bash "$ROOT/scripts/aura-language-smoke.sh" "$OUT_DIR/languages" >"$OUT_DIR/logs/languages.log" 2>&1 || lang_rc=$?
+  run_embedded_language_smoke "$OUT_DIR/languages" >"$OUT_DIR/logs/languages.log" 2>&1 || lang_rc=$?
   if [[ -f "$OUT_DIR/languages/results.tsv" ]]; then
     lang_summary="$(node -e '
       const fs = require("node:fs");
@@ -868,7 +977,7 @@ if phase_enabled "languages"; then
       record_check "language-smoke" "languages" "17,26,27" "PASS" "$((SECONDS - t0))" "All $lp language smoke tests passed"
     fi
   else
-    record_check "language-smoke" "languages" "17,26,27" "FAIL" "$((SECONDS - t0))" "aura-language-smoke.sh exited $lang_rc without results.tsv"
+    record_check "language-smoke" "languages" "17,26,27" "FAIL" "$((SECONDS - t0))" "embedded language smoke exited $lang_rc without results.tsv"
   fi
 fi
 
@@ -877,18 +986,123 @@ fi
 # ---------------------------------------------------------------------------
 if phase_enabled "observability"; then
   t0="$SECONDS"
-  if command -v kucode-logs >/dev/null 2>&1; then
+  if command -v kucode >/dev/null 2>&1; then
     obs_ok=true
-    kucode-logs list --json >"$OUT_DIR/flight-recorder-sessions.json" 2>"$OUT_DIR/logs/kucode-logs-list.err" || obs_ok=false
-    kucode-logs show latest --ai --summary >"$OUT_DIR/flight-recorder-latest-ai.md" 2>"$OUT_DIR/logs/kucode-logs-show.err" || obs_ok=false
+    kucode logs list --json >"$OUT_DIR/flight-recorder-sessions.json" 2>"$OUT_DIR/logs/observability-list.err" || obs_ok=false
+    kucode logs show latest --ai --summary >"$OUT_DIR/flight-recorder-latest-ai.md" 2>"$OUT_DIR/logs/observability-show.err" || obs_ok=false
+    doc_json_rc=0
+    kucode doctor --json >"$OUT_DIR/logs/kucode-doctor.json" 2>"$OUT_DIR/logs/observability-doctor.err" || doc_json_rc=$?
+    if [[ ! -s "$OUT_DIR/logs/kucode-doctor.json" ]]; then
+      obs_ok=false
+    fi
     if [[ "$obs_ok" == true && -s "$OUT_DIR/flight-recorder-latest-ai.md" ]]; then
-      has_build_span="$(grep -Eq 'proot\.command|selfhost\.build' "$OUT_DIR/flight-recorder-latest-ai.md" && echo yes || echo no)"
-      record_check "flight-recorder-export" "observability" "17,25,27" "PASS" "$((SECONDS - t0))" "Exported redacted Flight Recorder AI summary (buildSpanOrEvent=$has_build_span)"
+      has_build_span="$(grep -Eq 'proot\.command|selfhost\.build|kucode\.doctor' "$OUT_DIR/flight-recorder-latest-ai.md" && echo yes || echo no)"
+      record_check "flight-recorder-export" "observability" "17,25,27" "PASS" "$((SECONDS - t0))" "Exported redacted Flight Recorder AI summary & kucode doctor report (doctorExit=$doc_json_rc, buildSpanOrEvent=$has_build_span)"
     else
-      record_check "flight-recorder-export" "observability" "17,25,27" "FAIL" "$((SECONDS - t0))" "kucode-logs list/show failed (see logs/kucode-logs-*.err)"
+      record_check "flight-recorder-export" "observability" "17,25,27" "FAIL" "$((SECONDS - t0))" "kucode logs list/show or kucode doctor failed (see logs/observability-*.err)"
     fi
   else
-    record_check "flight-recorder-export" "observability" "17,25,27" "NOT RUN" 0 "kucode-logs CLI not found on PATH"
+    record_check "flight-recorder-export" "observability" "17,25,27" "NOT RUN" 0 "kucode CLI not found on PATH"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 7: arm64-probe (#18 SH-01 — opt-in only, excluded from default 'all')
+# ---------------------------------------------------------------------------
+run_embedded_arm64_probe() {
+  local probe_out="$1"
+  mkdir -p "$probe_out"
+  echo "Evidence: $probe_out"
+  echo "UTC: $(date -u +%FT%TZ)"
+  echo "Host: $(uname -sm)"
+  echo "HEAD: $GIT_HEAD"
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [[ -z "$sdk" || ! -f "$sdk/platforms/android-37/android.jar" ]]; then
+    echo "FAIL: API 37 SDK not found (expected ANDROID_HOME/platforms/android-37/android.jar)"
+    return 1
+  fi
+  export ANDROID_HOME="$sdk"
+  local tools="$sdk/build-tools/${KUCODE_BUILD_TOOLS:-36.0.0}"
+  local aapt="${EXPLICIT_AAPT2:-${KUCODE_AAPT2:-$tools/aapt2}}"
+  local zipalign_bin="$tools/zipalign"
+  local apksigner_bin="$tools/apksigner"
+  local gradle_bin="${KUCODE_GRADLE:-gradle}"
+  local cmd
+  for cmd in java "$gradle_bin"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "FAIL: required command not found: $cmd"
+      return 1
+    fi
+  done
+  java -version
+  "$gradle_bin" --version
+  if command -v android >/dev/null 2>&1; then android --version || true; fi
+  local bin
+  for bin in "$aapt" "$zipalign_bin"; do
+    if [[ ! -x "$bin" ]]; then
+      echo "FAIL: missing executable $bin"
+      return 1
+    fi
+    if command -v file >/dev/null 2>&1; then file -L "$bin" || true; fi
+    if ! is_aarch64_elf "$bin"; then
+      echo "FAIL: expected native Linux AArch64 ELF for $bin"
+      return 1
+    fi
+  done
+  if [[ ! -x "$apksigner_bin" ]]; then
+    echo "FAIL: missing executable $apksigner_bin"
+    return 1
+  fi
+  "$aapt" version
+  "$apksigner_bin" version
+  if [[ ! -d "$ROOT/tests/fixtures/android-arm64" ]]; then
+    echo "FAIL: fixture directory missing at $ROOT/tests/fixtures/android-arm64"
+    return 1
+  fi
+  local fixture
+  fixture="$(mktemp -d "$probe_out/fixture.XXXXXX")"
+  cp -R "$ROOT/tests/fixtures/android-arm64/." "$fixture/"
+  local rc=0
+  "$gradle_bin" -p "$fixture" --no-daemon --max-workers=2 \
+    "-Pandroid.aapt2FromMavenOverride=$aapt" \
+    :app:testDebugUnitTest :app:assembleDebug --stacktrace || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    rm -rf "$fixture"
+    echo "FAIL: fixture Gradle build exited $rc"
+    return 1
+  fi
+  local apk="$fixture/app/build/outputs/apk/debug/app-debug.apk"
+  if [[ ! -f "$apk" ]]; then
+    rm -rf "$fixture"
+    echo "FAIL: built fixture APK missing at $apk"
+    return 1
+  fi
+  if ! "$apksigner_bin" verify --verbose "$apk"; then
+    rm -rf "$fixture"
+    echo "FAIL: apksigner verify failed"
+    return 1
+  fi
+  if ! "$zipalign_bin" -c -P 16 -v 4 "$apk"; then
+    rm -rf "$fixture"
+    echo "FAIL: zipalign 16KB verification failed"
+    return 1
+  fi
+  sha256sum "$apk" "$aapt" "$zipalign_bin" > "$probe_out/checksums.txt"
+  rm -rf "$fixture"
+  echo "PASS: minimal native ARM64 Android build/signature/alignment; KuCode build and AURA E2E NOT RUN by this phase"
+  return 0
+}
+
+if phase_enabled "arm64-probe"; then
+  t0="$SECONDS"
+  mkdir -p "$OUT_DIR/arm64-probe"
+  if run_embedded_arm64_probe "$OUT_DIR/arm64-probe" >"$OUT_DIR/arm64-probe/probe.log" 2>&1; then
+    cp "$OUT_DIR/arm64-probe/probe.log" "$OUT_DIR/logs/arm64-probe.log" 2>/dev/null || true
+    record_check "arm64-probe" "arm64-probe" "18" "PASS" "$((SECONDS - t0))" "Minimal ARM64 fixture build, apksigner & 16KB zipalign verified (see arm64-probe/checksums.txt)"
+  else
+    cp "$OUT_DIR/arm64-probe/probe.log" "$OUT_DIR/logs/arm64-probe.log" 2>/dev/null || true
+    probe_err="$(tail -n 1 "$OUT_DIR/arm64-probe/probe.log" 2>/dev/null || echo "arm64-probe failed")"
+    record_check "arm64-probe" "arm64-probe" "18" "FAIL" "$((SECONDS - t0))" "$probe_err"
   fi
 fi
 

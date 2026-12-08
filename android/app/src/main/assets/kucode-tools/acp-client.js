@@ -1051,7 +1051,7 @@ class AcpSessionClient extends EventEmitter {
       options.promptMaxTimeoutMs,
       DEFAULT_PROMPT_MAX_TIMEOUT_MS
     );
-    this.clientVersion = (options && options.clientVersion) || '0.11.0';
+    this.clientVersion = (options && options.clientVersion) || '0.12.0';
 
     this.proc = null;
     this.connected = false;

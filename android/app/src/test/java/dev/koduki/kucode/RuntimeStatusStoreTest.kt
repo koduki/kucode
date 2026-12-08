@@ -1,10 +1,14 @@
 package dev.koduki.kucode
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class RuntimeStatusStoreTest {
 
@@ -87,16 +91,38 @@ class RuntimeStatusStoreTest {
     }
 
     @Test
-    fun logBufferBoundsEntriesAndSupportsClear() {
-        val store = RuntimeStatusStore(maxLogLines = 3)
-        store.appendLog("line-1")
-        store.appendLog("line-2")
-        store.appendLog("line-3")
-        store.appendLog("line-4")
+    fun omitsRetiredLogMethodsAndPreservesConcurrentCasUpdates() {
+        val methodNames = RuntimeStatusStore::class.java.declaredMethods.map { it.name }.toSet()
+        assertFalse(methodNames.contains("appendLog"))
+        assertFalse(methodNames.contains("getLogsText"))
+        assertFalse(methodNames.contains("clearLogs"))
 
-        assertEquals("line-2\nline-3\nline-4", store.getLogsText())
+        val store = RuntimeStatusStore()
+        val threads = 4
+        val incrementsPerThread = 50
+        val startGate = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val futures = (0 until threads).map { idx ->
+                pool.submit {
+                    startGate.await(3, TimeUnit.SECONDS)
+                    repeat(incrementsPerThread) {
+                        store.update(hasAllFilesAccess = true, notify = false) { prev ->
+                            prev.copy(progress = prev.progress + 1)
+                        }
+                        if (it % 10 == 0) {
+                            store.setEditorWorkspaceQuery("folder=/workspace/t$idx")
+                        }
+                    }
+                }
+            }
+            startGate.countDown()
+            futures.forEach { it.get(5, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
 
-        store.clearLogs()
-        assertEquals("", store.getLogsText())
+        assertEquals(threads * incrementsPerThread, store.currentState().progress)
+        assertTrue(store.currentState().editorWorkspaceQuery.startsWith("folder=/workspace/t"))
     }
 }

@@ -1,6 +1,8 @@
 #!/opt/openvscode-server/node
 'use strict';
 const http = require('node:http');
+const https = require('node:https');
+const dns = require('node:dns');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -9,6 +11,7 @@ const {spawn} = require('node:child_process');
 const ZERO_TRACE_ID = '0'.repeat(32);
 const ZERO_SPAN_ID = '0'.repeat(16);
 const TRACEPARENT_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/i;
+const MAX_DIAGNOSTICS_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 function parseTraceParent(raw) {
   if (typeof raw !== 'string') return null;
@@ -53,19 +56,72 @@ function deriveChildTraceParent(raw) {
   };
 }
 
-function request(method, route, body) {
+function statOrNull(targetPath) {
+  try {
+    return fs.statSync(targetPath);
+  } catch (_) {
+    return null;
+  }
+}
+
+function lstatOrNull(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (_) {
+    return null;
+  }
+}
+
+function isRegularFile(targetPath) {
+  const st = statOrNull(targetPath);
+  return Boolean(st && st.isFile());
+}
+
+function isDirectory(targetPath) {
+  const st = statOrNull(targetPath);
+  return Boolean(st && st.isDirectory());
+}
+
+function isExecutableFile(targetPath) {
+  try {
+    if (!isRegularFile(targetPath)) return false;
+    fs.accessSync(targetPath, fs.constants.X_OK);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function redactAdminToken(text) {
+  const str = String(text ?? '');
+  const tok = process.env.KUCODE_ADMIN_TOKEN;
+  if (typeof tok === 'string' && tok.length > 0 && str.includes(tok)) {
+    return str.split(tok).join('[REDACTED]');
+  }
+  return str;
+}
+
+function getAdminConfig() {
   const port = Number(process.env.KUCODE_ADMIN_PORT);
   const token = process.env.KUCODE_ADMIN_TOKEN;
   if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) {
+    return null;
+  }
+  return {port, token};
+}
+
+function request(method, route, body) {
+  const admin = getAdminConfig();
+  if (!admin) {
     return Promise.reject(new Error('KuCode host bridge unavailable'));
   }
   const payload = body ? Buffer.from(JSON.stringify(body)) : Buffer.alloc(0);
-  const headers = {'X-KuCode-Token': token, 'Content-Type': 'application/json', 'Content-Length': payload.length};
+  const headers = {'X-KuCode-Token': admin.token, 'Content-Type': 'application/json', 'Content-Length': payload.length};
   const tp = parseTraceParent(process.env.TRACEPARENT);
   if (tp) headers.traceparent = tp.normalized;
   return new Promise((resolve, reject) => {
     const req = http.request({
-      host: '127.0.0.1', port, method, path: route, timeout: 10000,
+      host: '127.0.0.1', port: admin.port, method, path: route, timeout: 10000,
       headers,
     }, res => {
       let length = 0;
@@ -95,6 +151,60 @@ function request(method, route, body) {
     req.on('timeout', () => req.destroy(new Error('Host request timed out')));
     req.on('error', reject);
     req.end(payload);
+  });
+}
+
+function requestHostText(method, route, rawBody = '', timeoutMs = 15000) {
+  const admin = getAdminConfig();
+  if (!admin) {
+    const unavailable = new Error('KuCode host bridge unavailable');
+    unavailable.bridgeUnavailable = true;
+    return Promise.reject(unavailable);
+  }
+  const payload = rawBody ? Buffer.from(rawBody, 'utf8') : Buffer.alloc(0);
+  const headers = {'X-KuCode-Token': admin.token};
+  if (method === 'POST') {
+    headers['Content-Length'] = String(payload.length);
+    if (payload.length > 0) {
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+    }
+  }
+  const tp = parseTraceParent(process.env.TRACEPARENT);
+  if (tp) headers.traceparent = tp.normalized;
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: admin.port,
+      method,
+      path: route,
+      timeout: timeoutMs,
+      headers,
+    }, res => {
+      let length = 0;
+      const chunks = [];
+      res.on('data', chunk => {
+        length += chunk.length;
+        if (length > MAX_DIAGNOSTICS_RESPONSE_BYTES) {
+          res.destroy(new Error('Host diagnostics response exceeds 32 MiB limit'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('error', reject);
+      res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          resolve(body);
+        } else {
+          const httpErr = new Error('HTTP ' + res.statusCode + ': ' + redactAdminToken(body.trim().slice(0, 400)));
+          httpErr.httpStatus = res.statusCode;
+          reject(httpErr);
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('Host request timed out')));
+    req.on('error', reject);
+    req.end(method === 'POST' ? payload : undefined);
   });
 }
 
@@ -178,17 +288,171 @@ function resolveJavaHome(tools = {}, env = process.env, options = {}) {
   return 'unknown';
 }
 
+const SDK_DOCTOR_TOOL_NAMES = [
+  'java', 'javac', 'kotlinc', 'gradle', 'android', 'sdkmanager', 'mise',
+  'node', 'npm', 'tsc', 'python3', 'uv', 'go', 'ruby', 'bundle', 'cargo',
+  'gcc', 'g++', 'clang', 'cmake', 'git',
+];
+
+function collectSdkDoctor() {
+  const tools = Object.fromEntries(SDK_DOCTOR_TOOL_NAMES.map(name => [name, findTool(name)]));
+  const buildTools = androidBuildTools();
+  const platforms = androidPlatforms();
+  const result = {
+    version: 1,
+    architecture: process.arch,
+    buildTools,
+    platforms,
+    home: process.env.HOME,
+    androidHome: process.env.ANDROID_HOME,
+    javaHome: resolveJavaHome(tools, process.env),
+    tools,
+  };
+  const nonArm64 = [];
+  for (const [name, info] of Object.entries(tools)) {
+    if (info && info.abi === 'non-aarch64-elf') nonArm64.push(name);
+  }
+  for (const [ver, group] of Object.entries(buildTools)) {
+    for (const [name, info] of Object.entries(group || {})) {
+      if (info && info.abi === 'non-aarch64-elf') nonArm64.push(`build-tools/${ver}/${name}`);
+    }
+  }
+  const ok = process.arch === 'arm64' && nonArm64.length === 0;
+  return {result, exit: ok ? 0 : 1, nonArm64};
+}
+
+async function checkWatcher(watcher, workspace, timeoutMs = 6000) {
+  const markerName = `.kucode-watch-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const marker = path.join(workspace, markerName);
+  const resolvedMarker = path.resolve(marker);
+  let subscription;
+  let timer;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.unlinkSync(marker);
+    } catch (_) {}
+  };
+  process.once('exit', cleanup);
+  try {
+    let onEvent;
+    const received = new Promise((resolve, reject) => {
+      onEvent = (error, events) => {
+        if (error) {
+          reject(error);
+        } else if (
+          Array.isArray(events) &&
+          events.some(e =>
+            e &&
+            e.type === 'create' &&
+            (e.path === marker ||
+              path.resolve(String(e.path || '')) === resolvedMarker ||
+              path.basename(String(e.path || '')) === markerName)
+          )
+        ) {
+          resolve();
+        }
+      };
+    });
+    received.catch(() => {});
+    subscription = await watcher.subscribe(workspace, onEvent);
+    fs.writeFileSync(marker, 'watch', {flag: 'wx', mode: 0o600});
+    await Promise.race([
+      received,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Watcher check timed out: no create event for the workspace file')),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    try {
+      if (subscription && typeof subscription.unsubscribe === 'function') {
+        await subscription.unsubscribe();
+      }
+    } finally {
+      process.removeListener('exit', cleanup);
+      cleanup();
+    }
+  }
+}
+
+async function checkPty(pty, timeoutMs = 6000) {
+  const sentinel = `__kucode_pty_${crypto.randomBytes(8).toString('hex')}__`;
+  const terminal = pty.spawn('/bin/sh', [], {cols: 80, rows: 24});
+  let timer;
+  let dataDisposable;
+  let exitDisposable;
+  let killed = false;
+  let output = '';
+  const cleanup = () => {
+    if (killed) return;
+    killed = true;
+    try {
+      terminal.kill();
+    } catch (_) {}
+  };
+  process.once('exit', cleanup);
+  try {
+    await new Promise((resolve, reject) => {
+      const check = () => {
+        const hasSize = /(?:^|[\r\n])\s*30\s+100\s*(?:[\r\n]|$)/.test(output);
+        const hasSentinel = output.split(/\r?\n/).some(line => line.trim() === sentinel);
+        if (hasSize && hasSentinel) resolve();
+      };
+      timer = setTimeout(
+        () => reject(new Error('PTY check timed out: resized 30 100 size or sentinel acknowledgement missing')),
+        timeoutMs,
+      );
+      dataDisposable = terminal.onData(chunk => {
+        output = (output + String(chunk ?? '')).slice(-8192);
+        check();
+      });
+      if (typeof terminal.onExit === 'function') {
+        exitDisposable = terminal.onExit((info = {}) => {
+          const exitCode = info.exitCode ?? 0;
+          const signal = info.signal;
+          if (exitCode !== 0 || signal) {
+            reject(new Error('PTY exited: ' + exitCode + ', signal=' + signal));
+          } else {
+            check();
+          }
+        });
+      }
+      try {
+        terminal.resize(100, 30);
+        terminal.write(`stty size; echo '${sentinel}'\n`);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  } finally {
+    clearTimeout(timer);
+    if (dataDisposable && typeof dataDisposable.dispose === 'function') {
+      try { dataDisposable.dispose(); } catch (_) {}
+    }
+    if (exitDisposable && typeof exitDisposable.dispose === 'function') {
+      try { exitDisposable.dispose(); } catch (_) {}
+    }
+    process.removeListener('exit', cleanup);
+    cleanup();
+  }
+}
+
 // Use the existing Flight Recorder event route; never include command arguments or secrets.
-async function event(level, message, traceparent) {
-  const port = Number(process.env.KUCODE_ADMIN_PORT);
-  const token = process.env.KUCODE_ADMIN_TOKEN;
-  if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) return;
-  const payload = Buffer.from(JSON.stringify({level, source: 'selfhost.build', msg: message}));
-  const headers = {'X-KuCode-Token': token, 'Content-Type': 'application/json', 'Content-Length': payload.length};
+async function postEventWithSource(source, level, message, traceparent) {
+  const admin = getAdminConfig();
+  if (!admin) return;
+  const payload = Buffer.from(JSON.stringify({level, source, msg: redactAdminToken(message)}));
+  const headers = {'X-KuCode-Token': admin.token, 'Content-Type': 'application/json', 'Content-Length': payload.length};
   const tp = parseTraceParent(traceparent || process.env.TRACEPARENT);
   if (tp) headers.traceparent = tp.normalized;
   await new Promise(resolve => {
-    const req = http.request({host: '127.0.0.1', port, path: '/event', method: 'POST', timeout: 1500,
+    const req = http.request({host: '127.0.0.1', port: admin.port, path: '/event', method: 'POST', timeout: 1500,
       headers}, res => { res.resume(); res.on('end', resolve); });
     req.on('error', resolve);
     req.on('timeout', () => req.destroy(new Error('event timeout')));
@@ -196,22 +460,461 @@ async function event(level, message, traceparent) {
   });
 }
 
+async function event(level, message, traceparent) {
+  await postEventWithSource('selfhost.build', level, message, traceparent);
+}
+
 // Post completed OTel span to Flight Recorder; never include command arguments or secrets.
 async function postSpan(spanPayload, traceparent) {
-  const port = Number(process.env.KUCODE_ADMIN_PORT);
-  const token = process.env.KUCODE_ADMIN_TOKEN;
-  if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) return;
+  const admin = getAdminConfig();
+  if (!admin) return;
   const payload = Buffer.from(JSON.stringify(spanPayload));
-  const headers = {'X-KuCode-Token': token, 'Content-Type': 'application/json', 'Content-Length': payload.length};
+  const headers = {'X-KuCode-Token': admin.token, 'Content-Type': 'application/json', 'Content-Length': payload.length};
   const tp = parseTraceParent(traceparent || process.env.TRACEPARENT);
   if (tp) headers.traceparent = tp.normalized;
   await new Promise(resolve => {
-    const req = http.request({host: '127.0.0.1', port, path: '/span', method: 'POST', timeout: 1500,
+    const req = http.request({host: '127.0.0.1', port: admin.port, path: '/span', method: 'POST', timeout: 1500,
       headers}, res => { res.resume(); res.on('end', resolve); });
     req.on('error', resolve);
     req.on('timeout', () => req.destroy(new Error('span timeout')));
     req.end(payload);
   });
+}
+
+function probeBindMountSentinel(dir) {
+  const sentinel = path.join(
+    dir,
+    `.kucode-mount-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.tmp`,
+  );
+  const expected = `kucode-mount-${crypto.randomBytes(6).toString('hex')}`;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.unlinkSync(sentinel);
+    } catch (_) {}
+  };
+  process.once('exit', cleanup);
+  try {
+    fs.writeFileSync(sentinel, expected, {encoding: 'utf8', flag: 'wx', mode: 0o600});
+    const actual = fs.readFileSync(sentinel, 'utf8');
+    if (actual !== expected) {
+      throw new Error('sentinel read-back mismatch');
+    }
+    fs.unlinkSync(sentinel);
+    cleaned = true;
+  } finally {
+    process.removeListener('exit', cleanup);
+    cleanup();
+  }
+}
+
+function readSystemCaBundle(options = {}) {
+  const hasExplicitOverride = Boolean(options.caCertPath || process.env.SSL_CERT_FILE);
+  const caPath = options.caCertPath || process.env.SSL_CERT_FILE || '/etc/ssl/certs/ca-certificates.crt';
+  try {
+    const pem = fs.readFileSync(caPath, 'utf8');
+    const matches = pem.match(/-----BEGIN CERTIFICATE-----/g);
+    const certCount = matches ? matches.length : 0;
+    if (certCount === 0) {
+      return {status: 'FAIL', caPath, pem: null, certCount: 0, detail: `no PEM certificates found in ${caPath}`};
+    }
+    return {status: 'PASS', caPath, pem, certCount, detail: `${certCount} certificate(s) loaded from ${caPath}`};
+  } catch (err) {
+    if (err && err.code === 'ENOENT' && !hasExplicitOverride && process.platform !== 'linux') {
+      return {status: 'NOT RUN', caPath, pem: null, certCount: 0, detail: `${caPath} absent on ${process.platform} host`};
+    }
+    return {
+      status: 'FAIL',
+      caPath,
+      pem: null,
+      certCount: 0,
+      detail: `${caPath}: ${redactAdminToken(err.message)}`,
+    };
+  }
+}
+
+function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'https:') {
+      reject(new Error(`Unsupported non-HTTPS URL: ${parsed.protocol}`));
+      return;
+    }
+    dns.promises.lookup(parsed.hostname).then(() => {
+      const req = https.request({
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: (parsed.pathname || '/') + (parsed.search || ''),
+        method: 'GET',
+        ca: [systemCaPem],
+        rejectUnauthorized: true,
+        agent: false,
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': 'KuCode-Doctor/0.12.0',
+          Connection: 'close',
+        },
+      }, res => {
+        res.resume();
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 400) {
+            resolve(`${parsed.origin} -> HTTP ${res.statusCode}`);
+          } else {
+            reject(new Error(`${parsed.origin} returned HTTP ${res.statusCode}`));
+          }
+        });
+      });
+      req.on('timeout', () => req.destroy(new Error(`HTTPS request timed out for ${parsed.origin}`)));
+      req.on('error', err => reject(new Error(`${parsed.origin}: ${err.message}`)));
+      req.end();
+    }).catch(err => reject(new Error(`DNS lookup failed for ${parsed.hostname}: ${err.message}`)));
+  });
+}
+
+async function doctor(args = [], options = {}) {
+  const sdkOnly = args.includes('--sdk-only');
+  const runtimeOnly = args.includes('--runtime-only');
+  const networkFlag = args.includes('--network');
+  const probeTimeoutMs = options.probeTimeoutMs || 6000;
+
+  const startMs = Date.now();
+  const checks = [];
+  let sdk = null;
+
+  async function runCheck(id, name, fn) {
+    const t0 = Date.now();
+    try {
+      const outcome = await fn();
+      checks.push({
+        id,
+        name,
+        status: outcome.status,
+        durationMs: Math.max(0, Date.now() - t0),
+        detail: redactAdminToken(outcome.detail || ''),
+      });
+    } catch (err) {
+      checks.push({
+        id,
+        name,
+        status: 'FAIL',
+        durationMs: Math.max(0, Date.now() - t0),
+        detail: redactAdminToken(err && err.message ? err.message : String(err)),
+      });
+    }
+  }
+
+  if (!runtimeOnly) {
+    await runCheck('sdk-abi', 'SDK & Toolchain ELF ABI', async () => {
+      const collected = collectSdkDoctor();
+      sdk = collected.result;
+      if (collected.exit === 0) {
+        return {
+          status: 'PASS',
+          detail: `arch=${sdk.architecture}, javaHome=${sdk.javaHome}, platforms=${sdk.platforms.length}`,
+        };
+      }
+      const reasons = [];
+      if (sdk.architecture !== 'arm64') reasons.push(`architecture=${sdk.architecture} (expected arm64)`);
+      if (collected.nonArm64.length > 0) reasons.push(`non-aarch64-elf: ${collected.nonArm64.join(', ')}`);
+      return {status: 'FAIL', detail: reasons.join('; ') || 'ABI verification failed'};
+    });
+  }
+
+  if (!sdkOnly) {
+    await runCheck('runtime-binaries', 'Node & OpenVSCode Binaries', async () => {
+      if (options.openvscodeBin) {
+        if (isExecutableFile(options.openvscodeBin)) {
+          return {status: 'PASS', detail: `node=${process.version}, openvscode=${options.openvscodeBin}`};
+        }
+        return {status: 'FAIL', detail: `openvscode binary missing or non-executable: ${options.openvscodeBin}`};
+      }
+      const guestRoot = '/opt/openvscode-server';
+      const defaultBin = '/opt/openvscode-server/bin/openvscode-server';
+      if (!lstatOrNull(guestRoot)) {
+        return {status: 'NOT RUN', detail: `node=${process.version}; ${guestRoot} absent on host`};
+      }
+      if (isExecutableFile(defaultBin)) {
+        return {status: 'PASS', detail: `node=${process.version}, openvscode=${defaultBin}`};
+      }
+      return {status: 'FAIL', detail: `${defaultBin} missing or non-executable`};
+    });
+
+    await runCheck('pty', 'POSIX PTY Round-Trip & Resize', async () => {
+      let ptyMod = options.ptyModule || null;
+      if (!ptyMod) {
+        const modPath = '/opt/openvscode-server/node_modules/node-pty';
+        if (!lstatOrNull(modPath)) {
+          return {status: 'NOT RUN', detail: 'node-pty module not present on this host'};
+        }
+        ptyMod = require(modPath);
+      }
+      await checkPty(ptyMod, probeTimeoutMs);
+      return {status: 'PASS', detail: 'PTY resized to 100x30 and echoed sentinel'};
+    });
+
+    await runCheck('watcher', 'Workspace File Watcher', async () => {
+      let watcherMod = options.watcherModule || null;
+      if (!watcherMod) {
+        const modPath = '/opt/openvscode-server/node_modules/@parcel/watcher';
+        if (!lstatOrNull(modPath)) {
+          return {status: 'NOT RUN', detail: '@parcel/watcher module not present on this host'};
+        }
+        watcherMod = require(modPath);
+      }
+      const targetWs = options.workspaceDir || (isDirectory('/workspace') ? '/workspace' : process.cwd());
+      await checkWatcher(watcherMod, targetWs, probeTimeoutMs);
+      return {status: 'PASS', detail: `create event delivered in ${targetWs}`};
+    });
+
+    await runCheck('bind-mounts', 'Persistent Bind Mounts', async () => {
+      const hasExplicitMounts = Array.isArray(options.mountDirs);
+      const mountDirs = hasExplicitMounts
+        ? options.mountDirs
+        : [process.env.HOME || '/root', '/workspace', '/var/log/kucode'];
+      const verified = [];
+      const missingNonGuest = [];
+      const failed = [];
+      for (const dir of mountDirs) {
+        const st = statOrNull(dir);
+        if (!st) {
+          if (!hasExplicitMounts && !lstatOrNull(dir)) {
+            missingNonGuest.push(dir);
+          } else {
+            failed.push(`${dir} (not a directory)`);
+          }
+          continue;
+        }
+        if (!st.isDirectory()) {
+          failed.push(`${dir} (not a directory)`);
+          continue;
+        }
+        try {
+          probeBindMountSentinel(dir);
+          verified.push(dir);
+        } catch (err) {
+          failed.push(`${dir} (${err.message})`);
+        }
+      }
+      if (failed.length > 0) {
+        return {status: 'FAIL', detail: `mount probe failed: ${failed.join('; ')}`};
+      }
+      if (!hasExplicitMounts && missingNonGuest.length > 0) {
+        return {
+          status: 'NOT RUN',
+          detail: `verified ${verified.length}/${mountDirs.length}; guest mounts absent on host: ${missingNonGuest.join(', ')}`,
+        };
+      }
+      if (verified.length === 0) {
+        return {status: 'NOT RUN', detail: 'no mount directories configured'};
+      }
+      return {status: 'PASS', detail: `verified write/read/unlink in ${verified.join(', ')}`};
+    });
+
+    await runCheck('system-ca', 'System CA Certificate Bundle', async () => {
+      const caRes = readSystemCaBundle(options);
+      return {status: caRes.status, detail: caRes.detail};
+    });
+
+    await runCheck('host-bridge', 'Android Loopback Host Bridge', async () => {
+      if (!getAdminConfig()) {
+        return {status: 'NOT RUN', detail: 'KUCODE_ADMIN_PORT/KUCODE_ADMIN_TOKEN not configured'};
+      }
+      const raw = await requestHostText('GET', '/host-status', '', 5000);
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {
+        return {status: 'FAIL', detail: 'GET /host-status returned invalid JSON'};
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        return {status: 'FAIL', detail: 'GET /host-status returned non-object payload'};
+      }
+      return {status: 'PASS', detail: `host state=${parsed.state || 'ok'}`};
+    });
+  }
+
+  if (!sdkOnly || networkFlag) {
+    await runCheck('network-ca', 'Live HTTPS & DNS System CA Verification', async () => {
+      if (!networkFlag) {
+        return {status: 'NOT RUN', detail: 'pass --network to run live HTTPS/DNS checks'};
+      }
+      const caRes = readSystemCaBundle(options);
+      if (caRes.status !== 'PASS' || !caRes.pem) {
+        return {status: 'FAIL', detail: `cannot verify HTTPS without valid system CA: ${caRes.detail}`};
+      }
+      const urls = Array.isArray(options.networkUrls) && options.networkUrls.length > 0
+        ? options.networkUrls
+        : ['https://deb.debian.org/', 'https://api.github.com/zen'];
+      const results = [];
+      for (const targetUrl of urls) {
+        results.push(await verifyHttpsWithSystemCa(targetUrl, caRes.pem, options.networkTimeoutMs || 8000));
+      }
+      return {status: 'PASS', detail: results.join(', ')};
+    });
+  }
+
+  const passCount = checks.filter(c => c.status === 'PASS').length;
+  const failCount = checks.filter(c => c.status === 'FAIL').length;
+  const notRunCount = checks.filter(c => c.status === 'NOT RUN').length;
+  const ok = failCount === 0;
+  const endMs = Math.max(startMs, Date.now());
+
+  if (getAdminConfig()) {
+    const childCtx = deriveChildTraceParent(process.env.TRACEPARENT);
+    await postEventWithSource(
+      'kucode.doctor',
+      ok ? 'INFO' : 'WARN',
+      `doctor ok=${ok} pass=${passCount} fail=${failCount} notRun=${notRunCount}`,
+      childCtx ? childCtx.traceparent : null,
+    );
+    const spanPayload = {
+      name: 'kucode.doctor',
+      kind: 'INTERNAL',
+      startMs,
+      endMs,
+      status: ok ? 'OK' : 'ERROR',
+      attributes: {
+        'kucode.doctor.pass_count': passCount,
+        'kucode.doctor.fail_count': failCount,
+        'kucode.doctor.not_run_count': notRunCount,
+      },
+    };
+    if (childCtx) {
+      spanPayload.traceId = childCtx.traceId;
+      spanPayload.spanId = childCtx.spanId;
+      spanPayload.parentSpanId = childCtx.parentSpanId;
+    }
+    await postSpan(spanPayload, childCtx ? childCtx.parentTraceparent : null);
+  }
+
+  return {
+    version: 1,
+    ok,
+    architecture: process.arch,
+    timestampUtc: new Date(startMs).toISOString(),
+    sdk,
+    summary: {
+      pass: passCount,
+      fail: failCount,
+      notRun: notRunCount,
+    },
+    checks,
+  };
+}
+
+function renderDoctorMarkdown(report) {
+  const lines = [
+    '# KuCode Environment & Runtime Doctor',
+    '',
+    `- Status: **${report.ok ? 'OK' : 'FAIL'}** (PASS=${report.summary.pass}, FAIL=${report.summary.fail}, NOT RUN=${report.summary.notRun})`,
+    `- Architecture: \`${report.architecture}\``,
+    `- Timestamp (UTC): \`${report.timestampUtc}\``,
+    '',
+    '## Checks',
+  ];
+  for (const chk of report.checks || []) {
+    lines.push(`- [${chk.status}] **${chk.id}** (${chk.name}, ${chk.durationMs}ms) — ${redactAdminToken(chk.detail)}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+async function runLogs(args = [], options = {}) {
+  let format = 'ai';
+  let jsonFlag = false;
+  let granularity = 'summary-and-errors';
+  const positional = [];
+  for (const arg of args) {
+    if (arg === '--raw' || arg === '--timeline') format = 'raw';
+    else if (arg === '--json') {
+      format = 'json';
+      jsonFlag = true;
+    } else if (arg === '--otlp') format = 'otlp';
+    else if (arg === '--ai') format = 'ai';
+    else if (arg === '--summary') granularity = 'summary-and-errors';
+    else if (arg === '--full') granularity = 'full';
+    else if (arg === '-h' || arg === '--help') {
+      return [
+        'Usage:',
+        '  kucode logs [show] [latest|current|prev|prev-abnormal|<sessionId>] [--ai|--raw|--json|--otlp] [--summary|--full]',
+        '  kucode logs list [--json]',
+        '  kucode logs export [latest|current|prev|prev-abnormal|<sessionId>] [outputPath] [--ai|--raw|--json|--otlp] [--summary|--full]',
+        '  kucode logs otlp-flush [latest|current|prev|<sessionId>]',
+        '',
+      ].join('\n');
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  const sub = positional[0] || 'show';
+  if (sub === 'list') {
+    const jsonText = await requestHostText('GET', '/sessions', '', 15000);
+    if (jsonFlag) {
+      return jsonText.endsWith('\n') ? jsonText : jsonText + '\n';
+    }
+    const parsed = JSON.parse(jsonText);
+    const sessions = parsed.sessions || [];
+    if (sessions.length === 0) {
+      return '(no recorded sessions)\n';
+    }
+    const lines = sessions.map(s => {
+      const tag = s.isCurrentSession ? '[CURRENT]' : '[' + s.status + ']';
+      return (
+        s.sessionId + '  ' + tag + '  ' + s.exitCategory +
+        '  dur=' + s.durationHuman + '  err=' + s.errorCount + '  warn=' + s.warnCount +
+        '  started=' + s.startedAtUtc + (s.exitSummary ? '  (' + s.exitSummary + ')' : '')
+      );
+    });
+    return lines.join('\n') + '\n';
+  }
+
+  if (sub === 'otlp-flush') {
+    const targetSelector = positional[1];
+    const body = targetSelector ? JSON.stringify({selector: targetSelector}) : '{}';
+    const resp = await requestHostText('POST', '/otlp/flush', body, 30000);
+    return resp.endsWith('\n') ? resp : resp + '\n';
+  }
+
+  const isExplicitCmd = sub === 'show' || sub === 'export';
+  const rawSelector = (isExplicitCmd ? positional[1] : positional[0]) || 'latest';
+  const encodedSelector = encodeURIComponent(rawSelector);
+  const query = format === 'otlp'
+    ? '?format=otlp&granularity=' + encodeURIComponent(granularity)
+    : '?format=' + encodeURIComponent(format);
+
+  let content;
+  try {
+    content = await requestHostText('GET', '/sessions/' + encodedSelector + query, '', 15000);
+  } catch (err) {
+    const fallbackPath = options.offlineFallbackPath || '/var/log/kucode/latest-ai-report.md';
+    if (!err.httpStatus && format === 'ai' && rawSelector === 'latest' && isRegularFile(fallbackPath)) {
+      content = fs.readFileSync(fallbackPath, 'utf8');
+    } else {
+      throw err;
+    }
+  }
+
+  if (sub === 'export') {
+    const safeSelector = String(rawSelector).replace(/[^A-Za-z0-9_.-]/g, '_').replace(/^\.+/, '_') || 'latest';
+    const suffix = format === 'otlp'
+      ? '-otlp.json'
+      : format === 'json'
+        ? '.json'
+        : format === 'raw'
+          ? '.log'
+          : '.md';
+    const baseCwd = options.cwd || process.cwd();
+    const dest = positional[2]
+      ? path.resolve(baseCwd, positional[2])
+      : path.resolve(baseCwd, `kucode-session-${safeSelector}${suffix}`);
+    fs.writeFileSync(dest, content, 'utf8');
+    return dest + '\n';
+  }
+
+  return content.endsWith('\n') ? content : content + '\n';
 }
 
 async function build(args) {
@@ -268,14 +971,20 @@ async function build(args) {
 async function main(args) {
   const [group, command, value, extra] = args;
   if (group === 'sdk' && command === 'doctor') {
-    const names = ['java', 'javac', 'kotlinc', 'gradle', 'android', 'sdkmanager', 'mise', 'node', 'npm', 'tsc', 'python3', 'uv', 'go', 'ruby', 'bundle', 'cargo', 'gcc', 'g++', 'clang', 'cmake', 'git'];
-    const tools = Object.fromEntries(names.map(name => [name, findTool(name)]));
-    const buildTools = androidBuildTools();
-    const platforms = androidPlatforms();
-    const result = {version: 1, architecture: process.arch, buildTools, platforms, home: process.env.HOME, androidHome: process.env.ANDROID_HOME, javaHome: resolveJavaHome(tools, process.env), tools};
-    return {result, exit: process.arch === 'arm64' && [...Object.values(tools), ...Object.values(buildTools).flatMap(Object.values)].every(x => !x || x.abi !== 'non-aarch64-elf') ? 0 : 1};
+    const {result, exit} = collectSdkDoctor();
+    return {result, exit};
   }
-  if (group !== 'android') throw new Error('Usage: kucode sdk doctor | kucode android capabilities|install <apk> [package]|launch <package>|operation-status <id>|cancel <id>');
+  if (group === 'doctor') {
+    const report = await doctor(args.slice(1));
+    return {result: report, exit: report.ok ? 0 : 1};
+  }
+  if (group === 'logs') {
+    const output = await runLogs(args.slice(1));
+    return {result: output, exit: 0};
+  }
+  if (group !== 'android') {
+    throw new Error('Usage: kucode doctor [flags] | kucode logs <list|show|export|otlp-flush> | kucode sdk doctor | kucode android capabilities|install <apk> [package]|launch <package>|operation-status <id>|cancel <id>');
+  }
   const base = '/api/v1/android/';
   let result;
   switch (command) {
@@ -303,13 +1012,61 @@ async function main(args) {
   const pending = ['staging', 'submitting', 'submitted', 'awaiting_user'].includes(result.state);
   return {result, exit: failed ? 1 : command === 'operation-status' && pending ? 10 : 0};
 }
+
 if (require.main === module) {
-  if (process.argv[2] === 'build') {
-    build(process.argv.slice(3)).then(code => { process.exitCode = code; }).catch(error => { console.error(error.message); process.exitCode = 1; });
-  } else main(process.argv.slice(2)).then(({result, exit}) => {
-    console.log(JSON.stringify(result)); process.exitCode = exit;
-  }).catch(error => {
-    console.log(JSON.stringify({version: 1, state: 'failed', message: error.message})); process.exitCode = 1;
-  });
+  const subcommand = process.argv[2];
+  if (subcommand === 'build') {
+    build(process.argv.slice(3))
+      .then(code => { process.exitCode = code; })
+      .catch(error => { console.error(error.message); process.exitCode = 1; });
+  } else if (subcommand === 'doctor') {
+    const docArgs = process.argv.slice(3);
+    const asMarkdown = docArgs.includes('--markdown');
+    doctor(docArgs)
+      .then(report => {
+        if (asMarkdown) {
+          process.stdout.write(renderDoctorMarkdown(report));
+        } else {
+          console.log(JSON.stringify(report));
+        }
+        process.exitCode = report.ok ? 0 : 1;
+      })
+      .catch(error => {
+        console.error('kucode doctor: ' + redactAdminToken(error.message));
+        process.exitCode = 1;
+      });
+  } else if (subcommand === 'logs') {
+    runLogs(process.argv.slice(3))
+      .then(output => {
+        if (typeof output === 'string' && output.length > 0) {
+          process.stdout.write(output.endsWith('\n') ? output : output + '\n');
+        }
+      })
+      .catch(error => {
+        console.error('kucode logs: ' + redactAdminToken(error.message));
+        process.exitCode = 1;
+      });
+  } else {
+    main(process.argv.slice(2)).then(({result, exit}) => {
+      console.log(JSON.stringify(result));
+      process.exitCode = exit;
+    }).catch(error => {
+      console.log(JSON.stringify({version: 1, state: 'failed', message: redactAdminToken(error.message)}));
+      process.exitCode = 1;
+    });
+  }
 }
-module.exports = {findTool, resolveJavaHome, main, build, parseTraceParent, deriveChildTraceParent};
+
+module.exports = {
+  findTool,
+  resolveJavaHome,
+  main,
+  build,
+  parseTraceParent,
+  deriveChildTraceParent,
+  checkWatcher,
+  checkPty,
+  doctor,
+  renderDoctorMarkdown,
+  runLogs,
+};

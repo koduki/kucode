@@ -310,9 +310,14 @@ internal class RuntimeInstaller(
         // Sync Android trusted CA certificates (Conscrypt APEX system roots + user CAs) into Debian
         CaTrustSync.syncIntoRootfs(paths, loadHostCaCertificates(), onLog)
 
-        // Install CLI host helpers (`kucode-copy`, `kucode-paste`, `kucode-open`, `xdg-open`, `kucode-logs`, `kucode-install-copilot`)
+        // Install CLI host helpers (`kucode-copy`, `kucode-paste`, `kucode-open`, `xdg-open`) and bundled installers,
+        // and clean up retired standalone `/usr/local/bin/kucode-logs` without following symlinks.
         val localBinDir = File(paths.rootfsDir, "usr/local/bin")
         ensureDirectoryWithMode(localBinDir, 0b111_101_101)
+        val staleLogsHelper = File(localBinDir, "kucode-logs").toPath()
+        if (!Files.isDirectory(staleLogsHelper, LinkOption.NOFOLLOW_LINKS)) {
+            runCatching { Files.deleteIfExists(staleLogsHelper) }
+        }
         for ((name, script) in PosixRuntimeConfig.buildHostCliHelperScripts()) {
             val target = File(localBinDir, name)
             if (Files.isSymbolicLink(target.toPath()) ||

@@ -1,6 +1,5 @@
 package dev.koduki.kucode
 
-import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -24,8 +23,8 @@ import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Minimal loopback-only (127.0.0.1) token-authenticated HTTP server hosted inside
- * the Android app so the embedded extension (`kucode-tools`) can trigger
- * on-device diagnostics, clipboard copy/paste, storage permissions, or boot/CLI screen toggle.
+ * the Android app so the embedded extensions and guest CLI (`kucode`) can interact with
+ * Flight Recorder / OTLP observability, clipboard copy/paste, storage permissions, and host controls.
  *
  * Security hardening for pre-authentication input:
  * - Bounded worker thread pool & queue so hostile local apps cannot exhaust threads/memory
@@ -34,8 +33,6 @@ import kotlin.coroutines.cancellation.CancellationException
  * - Constant-time token comparison via [MessageDigest.isEqual]
  */
 class LocalDiagnosticsServer(
-    private val onRunDiagnostics: suspend () -> String,
-    private val onGetLogs: () -> String,
     private val onCopyToClipboard: (String) -> Boolean,
     private val onReadFromClipboard: () -> String? = { null },
     private val onOpenExternalUrl: (String) -> Boolean = { false },
@@ -316,18 +313,6 @@ class LocalDiagnosticsServer(
                         val (code, json) = onAndroidRequest.invoke(method, path, body)
                         respond(code, json, contentType = "application/json; charset=utf-8")
                         audit(code)
-                    }
-
-                    method == "GET" && path == "/diagnostics" -> {
-                        val report = runBlocking { onRunDiagnostics() }
-                        val byteLen = respond(200, report)
-                        audit(200, "bytes=$byteLen")
-                    }
-
-                    method == "GET" && path == "/logs" -> {
-                        val logs = onGetLogs()
-                        val byteLen = respond(200, logs)
-                        audit(200, "bytes=$byteLen")
                     }
 
                     method == "GET" && path == "/sessions" -> {

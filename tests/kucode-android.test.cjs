@@ -7,7 +7,17 @@ const os = require('node:os');
 const http = require('node:http');
 const Module = require('node:module');
 const root = '../android/app/src/main/assets/';
-const {main, findTool, resolveJavaHome, build} = require(root + 'kucode-cli.cjs');
+const {
+  main,
+  findTool,
+  resolveJavaHome,
+  build,
+  checkWatcher,
+  checkPty,
+  doctor,
+  renderDoctorMarkdown,
+  runLogs,
+} = require(root + 'kucode-cli.cjs');
 
 async function withMockHostServer(handler, fn) {
   const server = http.createServer(handler);
@@ -413,3 +423,293 @@ test('Android extension installApk handles manual_install_required Files-app del
   assert.equal(infoMessages.length, 1);
   assert.match(infoMessages[0], /KuCode\/app-debug\.apk/);
 });
+
+test('checkWatcher rejects unrelated watcher events, preserves user files, and supports concurrent probe runs', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-watcher-unit-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+
+  fs.writeFileSync(path.join(dir, 'keep'), 'user data');
+  let closed = false;
+  const unrelatedWatcher = {
+    async subscribe(rootDir, onEvent) {
+      onEvent(null, [{type: 'create', path: path.join(rootDir, 'other')}]);
+      return {async unsubscribe() { closed = true; }};
+    },
+  };
+  await assert.rejects(() => checkWatcher(unrelatedWatcher, dir, 40), /timed out: no create event/i);
+  assert.equal(closed, true);
+  assert.deepEqual(fs.readdirSync(dir), ['keep']);
+  assert.equal(fs.readFileSync(path.join(dir, 'keep'), 'utf8'), 'user data');
+
+  // Two simultaneous runs in the same workspace clean up only their own markers
+  const concurrentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-watcher-concurrent-'));
+  t.after(() => fs.rmSync(concurrentDir, {recursive: true, force: true}));
+  const liveMockWatcher = {
+    async subscribe(rootDir, onEvent) {
+      const seen = new Set();
+      const iv = setInterval(() => {
+        for (const name of fs.readdirSync(rootDir)) {
+          if (name.startsWith('.kucode-watch-') && !seen.has(name)) {
+            seen.add(name);
+            onEvent(null, [{type: 'create', path: path.join(rootDir, name)}]);
+          }
+        }
+      }, 5);
+      return {
+        async unsubscribe() {
+          clearInterval(iv);
+        },
+      };
+    },
+  };
+  await Promise.all([checkWatcher(liveMockWatcher, concurrentDir, 1500), checkWatcher(liveMockWatcher, concurrentDir, 1500)]);
+  assert.deepEqual(fs.readdirSync(concurrentDir), []);
+});
+
+test('checkPty rejects raw input echo without resized stty size and kills PTY on completion and timeout', async () => {
+  let echoData;
+  let echoKilled = false;
+  const echoOnlyTerminal = {
+    onData(handler) { echoData = handler; return {dispose() {}}; },
+    resize() {},
+    write(input) { if (echoData) echoData(input); },
+    kill() { echoKilled = true; },
+  };
+  await assert.rejects(() => checkPty({spawn: () => echoOnlyTerminal}, 50), /acknowledgement missing|timed out/i);
+  assert.equal(echoKilled, true);
+
+  let happyKilled = 0;
+  let resizedTo = null;
+  const validPty = {
+    spawn() {
+      let cb = null;
+      let cols = 80;
+      let rows = 24;
+      return {
+        onData(fn) { cb = fn; return {dispose() {}}; },
+        resize(c, r) { cols = c; rows = r; resizedTo = {cols: c, rows: r}; },
+        write(input) {
+          const m = String(input).match(/echo '([^']+)'/);
+          setTimeout(() => {
+            if (cb) {
+              cb(`${rows} ${cols}\r\n`);
+              if (m) cb(`${m[1]}\r\n`);
+            }
+          }, 5);
+        },
+        kill() { happyKilled++; },
+      };
+    },
+  };
+  await checkPty(validPty, 1500);
+  assert.deepEqual(resizedTo, {cols: 100, rows: 30});
+  assert.equal(happyKilled, 1);
+});
+
+const nativeModulesDir = process.env.KUCODE_NATIVE_MODULES;
+if (nativeModulesDir) {
+  test('OpenVSCode native node-pty and @parcel/watcher round trip', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-native-probes-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    await checkPty(require(path.join(nativeModulesDir, 'node-pty')));
+    const watcher = require(path.join(nativeModulesDir, '@parcel/watcher'));
+    await Promise.all([checkWatcher(watcher, dir), checkWatcher(watcher, dir)]);
+    assert.deepEqual(fs.readdirSync(dir), []);
+  });
+}
+
+test('kucode doctor runs runtime checks, cleans bind-mount sentinels, emits telemetry span/event, and renders markdown without token leaks', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-doctor-unit-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  const fakeBin = path.join(tmp, 'openvscode-server');
+  fs.writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  fs.chmodSync(fakeBin, 0o755);
+  const mountDir = path.join(tmp, 'mount');
+  fs.mkdirSync(mountDir, {recursive: true});
+  const caPath = path.join(tmp, 'ca.crt');
+  fs.writeFileSync(caPath, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n', 'utf8');
+
+  const stubPty = {
+    spawn() {
+      let cb = null;
+      return {
+        onData(fn) { cb = fn; return {dispose() {}}; },
+        resize() {},
+        write(str) {
+          const m = String(str).match(/echo '([^']+)'/);
+          setTimeout(() => { if (cb) cb(`30 100\r\n${m ? m[1] : ''}\r\n`); }, 5);
+        },
+        kill() {},
+      };
+    },
+  };
+  const stubWatcher = {
+    async subscribe(rootDir, onEvent) {
+      const iv = setInterval(() => {
+        const f = fs.readdirSync(rootDir).find(n => n.startsWith('.kucode-watch-'));
+        if (f) {
+          clearInterval(iv);
+          onEvent(null, [{type: 'create', path: path.join(rootDir, f)}]);
+        }
+      }, 5);
+      return {async unsubscribe() { clearInterval(iv); }};
+    },
+  };
+
+  const events = [];
+  const spans = [];
+  await withMockHostServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (req.url === '/host-status') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({state: 'READY'}));
+      } else if (req.url === '/event') {
+        events.push(JSON.parse(raw));
+        res.end('ok');
+      } else if (req.url === '/span') {
+        spans.push(JSON.parse(raw));
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ok: true}));
+      } else {
+        res.statusCode = 404;
+        res.end('not found');
+      }
+    });
+  }, async () => {
+    const report = await doctor(['--runtime-only'], {
+      openvscodeBin: fakeBin,
+      ptyModule: stubPty,
+      watcherModule: stubWatcher,
+      workspaceDir: tmp,
+      mountDirs: [mountDir],
+      caCertPath: caPath,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.summary.fail, 0);
+    assert.deepEqual(fs.readdirSync(mountDir), []);
+    const md = renderDoctorMarkdown(report);
+    assert.ok(md.startsWith('# KuCode Environment & Runtime Doctor'));
+    assert.equal(md.includes('test-token'), false);
+  });
+
+  assert.ok(events.some(e => e.source === 'kucode.doctor' && e.level === 'INFO'));
+  assert.ok(spans.some(s => s.name === 'kucode.doctor' && s.status === 'OK'));
+});
+
+test('runLogs supports list, show, export default filenames, otlp-flush, and offline fallback', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-logs-unit-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  await withMockHostServer((req, res) => {
+    assert.equal(req.headers['x-kucode-token'], 'test-token');
+    if (req.method === 'GET' && req.url === '/sessions') {
+      res.end(JSON.stringify({
+        sessions: [{
+          sessionId: '20261207-050000-cafe',
+          status: 'RUNNING',
+          exitCategory: 'RUNNING',
+          durationHuman: '10s',
+          errorCount: 0,
+          warnCount: 0,
+          startedAtUtc: '2026-12-07T05:00:00Z',
+          isCurrentSession: true,
+        }],
+      }));
+    } else if (req.method === 'GET' && req.url === '/sessions/latest?format=ai') {
+      res.end('# AI Summary\n');
+    } else if (req.method === 'GET' && req.url === '/sessions/current?format=otlp&granularity=summary-and-errors') {
+      res.end(JSON.stringify({resourceSpans: []}));
+    } else if (req.method === 'POST' && req.url === '/otlp/flush') {
+      res.end(JSON.stringify({ok: true, enabled: true, flushed: 1, remaining: 0}));
+    } else {
+      res.statusCode = 404;
+      res.end('not found');
+    }
+  }, async () => {
+    const listText = await runLogs(['list']);
+    assert.match(listText, /20261207-050000-cafe/);
+    assert.match(listText, /\[CURRENT\]/);
+
+    const showText = await runLogs(['show', 'latest', '--ai']);
+    assert.match(showText, /# AI Summary/);
+
+    const exportedPath = (await runLogs(['export', 'current', '--otlp'], {cwd: tmp})).trim();
+    assert.equal(exportedPath, path.join(tmp, 'kucode-session-current-otlp.json'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(exportedPath, 'utf8')), {resourceSpans: []});
+
+    const flushOut = JSON.parse(await runLogs(['otlp-flush', 'current']));
+    assert.equal(flushOut.ok, true);
+  });
+
+  // Offline fallback when host bridge env vars are absent
+  const fallbackFile = path.join(tmp, 'latest-ai-report.md');
+  fs.writeFileSync(fallbackFile, '# Offline AI Report\n', 'utf8');
+  const prevPort = process.env.KUCODE_ADMIN_PORT;
+  const prevTok = process.env.KUCODE_ADMIN_TOKEN;
+  delete process.env.KUCODE_ADMIN_PORT;
+  delete process.env.KUCODE_ADMIN_TOKEN;
+  try {
+    const offline = await runLogs(['show', 'latest', '--ai'], {offlineFallbackPath: fallbackFile});
+    assert.match(offline, /# Offline AI Report/);
+  } finally {
+    if (prevPort !== undefined) process.env.KUCODE_ADMIN_PORT = prevPort;
+    if (prevTok !== undefined) process.env.KUCODE_ADMIN_TOKEN = prevTok;
+  }
+});
+
+test('kucodeAndroid.diagnostics invokes /usr/local/bin/kucode logs list', async () => {
+  const registered = new Map();
+  const execCalls = [];
+  const channelLines = [];
+  const mockExecFile = (bin, args, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    execCalls.push({bin, args});
+    if (callback) callback(null, '20261207-050000-cafe  [CURRENT]\n', '');
+  };
+  const mockVscode = {
+    ProgressLocation: {Notification: 15},
+    Task: class Task {},
+    ProcessExecution: class ProcessExecution {},
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [],
+      onDidChangeWorkspaceFolders() { return {dispose() {}}; },
+      onDidGrantWorkspaceTrust() { return {dispose() {}}; },
+      createFileSystemWatcher() { return {onDidCreate() { return {dispose() {}}; }, onDidDelete() { return {dispose() {}}; }, dispose() {}}; },
+    },
+    tasks: {registerTaskProvider() { return {dispose() {}}; }},
+    commands: {
+      executeCommand() {},
+      registerCommand(id, fn) { registered.set(id, fn); return {dispose() {}}; },
+    },
+    window: {
+      createOutputChannel() { return {appendLine(l) { channelLines.push(l); }, show() {}, dispose() {}}; },
+      showErrorMessage() {},
+      showInformationMessage() {},
+      withProgress(_opts, fn) { return fn({report() {}}, {isCancellationRequested: false}); },
+    },
+  };
+
+  const extPath = require.resolve(root + 'kucode-android/extension.js');
+  delete require.cache[extPath];
+  const realCp = require('node:child_process');
+  const oldLoad = Module._load;
+  Module._load = function(name, ...args) {
+    if (name === 'vscode') return mockVscode;
+    if (name === 'child_process' || name === 'node:child_process') return {...realCp, execFile: mockExecFile};
+    return oldLoad.call(this, name, ...args);
+  };
+  let ext;
+  try { ext = require(extPath); }
+  finally { Module._load = oldLoad; }
+
+  ext.activate({subscriptions: []});
+  await registered.get('kucodeAndroid.diagnostics')();
+  assert.deepEqual(execCalls, [{bin: '/usr/local/bin/kucode', args: ['logs', 'list']}]);
+  assert.ok(channelLines.some(l => l.includes('20261207-050000-cafe')));
+});
+

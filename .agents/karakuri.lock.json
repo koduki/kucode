@@ -23,10 +23,10 @@
       "overlaySha256": "5920402a0d07de8c6302469eb33191d9c8f8bd5c550ec5164082f891c90f9c68"
     },
     ".agents/agents/ship-recon.md": {
-      "sha256": "2b4beabe8a6bfb570f4c97da7d0554527ef9e2857a03924da975c2f79fd37a2d",
+      "sha256": "2facd99c6741eddb478c228fd495d4411f55ce0e2641b2ec53b9240feaefaf1b",
       "mode": "0644",
       "overlay": ".agents/agent-overlays/ship-recon.md",
-      "overlaySha256": "933e06e224912e1dffafd9644604d039b2de5529e23eef38afe96dc144da0ec7"
+      "overlaySha256": "a5862075d4bae8e76833a2dbd75b1dfb1ab9e945d41d589c3730680c1247969f"
     },
     ".agents/agents/ship-reviewer.md": {
       "sha256": "18cee03e48f4d33ed7b2868f51bf2756d965a8814cbbc598b23491596561c6ba",

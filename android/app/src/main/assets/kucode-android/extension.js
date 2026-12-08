@@ -205,18 +205,19 @@ function activate(context) {
     output.appendLine(JSON.stringify(await cli(['android', 'capabilities']), null, 2));
     output.show();
   });
-  register('diagnostics', async () => {
-    output.appendLine('=== KuCode Android Diagnostics ===');
-    output.appendLine(JSON.stringify(await cli(['sdk', 'doctor']), null, 2));
-    output.appendLine(JSON.stringify(await cli(['android', 'capabilities']), null, 2));
+  context.subscriptions.push(vscode.commands.registerCommand('kucodeAndroid.diagnostics', async () => {
     try {
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before running development tasks.');
+      output.appendLine('=== KuCode Android Diagnostics ===');
       output.appendLine('=== Recent Host Session Summary ===');
-      output.appendLine(await execText('/usr/local/bin/kucode-logs', ['list']));
-    } catch (err) {
-      output.appendLine('(kucode-logs unavailable: ' + err.message + ')');
+      output.appendLine(await execText('/usr/local/bin/kucode', ['logs', 'list']));
+      output.show();
+    } catch (error) {
+      output.appendLine('(kucode logs unavailable: ' + error.message + ')');
+      output.show();
+      vscode.window.showErrorMessage('KuCode Android: ' + error.message);
     }
-    output.show();
-  });
+  }));
   register('installSdk', async folder => {
     const sdk = process.env.ANDROID_HOME;
     if (!sdk) throw new Error('ANDROID_HOME is not configured. Run SDK Doctor.');

@@ -457,14 +457,18 @@ class RuntimeInstallerTest {
                     Files.getPosixFilePermissions(paths.shmDir.toPath()),
             )
 
-            // Confirm CLI host helpers (including kucode-install-agy and kucode-install-copilot) are installed in /usr/local/bin with 0755 permissions
-            for (helper in listOf("kucode-copy", "kucode-paste", "kucode-open", "xdg-open", "kucode-logs", "kucode-install-agy", "kucode-install-copilot")) {
+            // Confirm CLI host helpers (excluding retired kucode-logs) are installed in /usr/local/bin with 0755 permissions
+            for (helper in listOf("kucode-copy", "kucode-paste", "kucode-open", "xdg-open", "kucode-install-agy", "kucode-install-copilot")) {
                 val scriptFile = File(paths.rootfsDir, "usr/local/bin/$helper")
                 assertTrue("$helper should be installed", scriptFile.isFile)
                 val perms = Files.getPosixFilePermissions(scriptFile.toPath())
                 assertTrue(java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE in perms)
                 assertTrue(java.nio.file.attribute.PosixFilePermission.OTHERS_EXECUTE in perms)
             }
+            assertFalse(
+                "Retired kucode-logs helper must not be installed",
+                Files.exists(File(paths.rootfsDir, "usr/local/bin/kucode-logs").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS),
+            )
             // Confirm bundled Node 22 symlink and login shell profile scripts
             val nodeLink = File(paths.rootfsDir, "usr/local/bin/node").toPath()
             assertTrue(Files.isSymbolicLink(nodeLink))
@@ -480,6 +484,51 @@ class RuntimeInstallerTest {
             val secretPerms = Files.getPosixFilePermissions(secret.toPath())
             assertFalse(java.nio.file.attribute.PosixFilePermission.GROUP_READ in secretPerms)
             assertFalse(java.nio.file.attribute.PosixFilePermission.OTHERS_READ in secretPerms)
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun prepareRuntimeDirectories_removesStaleKucodeLogsRegularAndSymlinkWithoutFollowingTargets() {
+        val base = Files.createTempDirectory("xr-stale-logs-test").toFile()
+        try {
+            val installer = RuntimeInstaller(
+                openAsset = { throw AssertionError("unexpected asset open") },
+                querySystemDnsServers = { listOf("1.1.1.1") },
+                loadHostCaCertificates = { emptyList() },
+                installExtension = { dir -> File(dir, "extensions/kucode-tools").apply { mkdirs() } },
+                installHostCli = {},
+            )
+
+            // 1. Regular stale kucode-logs file removed; /root and /workspace preserved
+            val paths1 = testPaths(File(base, "regular"))
+            val staleFile = File(paths1.rootfsDir, "usr/local/bin/kucode-logs").apply {
+                parentFile!!.mkdirs()
+                writeText("#!/bin/sh\n")
+            }
+            val keepHome = File(paths1.homeDir, "keep.txt").apply { parentFile!!.mkdirs(); writeText("home-ok") }
+            val keepWs = File(paths1.workspaceDir, "keep.txt").apply { parentFile!!.mkdirs(); writeText("ws-ok") }
+            installer.prepareRuntimeDirectories(paths1, availableProcessors = 2)
+            assertFalse(Files.exists(staleFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertEquals("home-ok", keepHome.readText())
+            assertEquals("ws-ok", keepWs.readText())
+
+            // 2. Symlink kucode-logs -> external file removes symlink only, preserving target
+            val paths2 = testPaths(File(base, "symlink"))
+            val precious = File(paths2.homeDir, "precious.txt").apply { parentFile!!.mkdirs(); writeText("survives") }
+            val symlink = File(paths2.rootfsDir, "usr/local/bin/kucode-logs").apply { parentFile!!.mkdirs() }
+            Files.createSymbolicLink(symlink.toPath(), precious.toPath())
+            installer.prepareRuntimeDirectories(paths2, availableProcessors = 2)
+            assertFalse(Files.exists(symlink.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertEquals("survives", precious.readText())
+
+            // 3. Dangling symlink kucode-logs removed cleanly
+            val paths3 = testPaths(File(base, "dangling"))
+            val dangling = File(paths3.rootfsDir, "usr/local/bin/kucode-logs").apply { parentFile!!.mkdirs() }
+            Files.createSymbolicLink(dangling.toPath(), File(base, "missing-target").toPath())
+            installer.prepareRuntimeDirectories(paths3, availableProcessors = 2)
+            assertFalse(Files.exists(dangling.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
         } finally {
             deleteTreeNoFollow(base)
         }

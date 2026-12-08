@@ -23,12 +23,14 @@ class LocalDiagnosticsServerTest {
         val copied = AtomicReference("")
         val openedBoot = AtomicBoolean(false)
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "# Report\nPASS" },
-            onGetLogs = { "log-line-1" },
             onCopyToClipboard = { txt -> copied.set(txt); true },
+            onListSessions = { """{"schemaVersion":"kucode-session-v1","sessions":[]}""" },
             onOpenBootPage = { openedBoot.set(true) },
             onRequestStoragePermission = {},
             onRestartServer = {},
+            onGetHostStatus = {
+                """{"state":"READY","batteryOptIgnored":true,"notificationsEnabled":true,"hasAllFilesAccess":true}"""
+            },
         )
         assertTrue(server.isTokenAuthorized(server.authToken))
         assertFalse(server.isTokenAuthorized(null))
@@ -38,18 +40,39 @@ class LocalDiagnosticsServerTest {
 
         val port = server.start()
         try {
-            // Unauthorized request must be rejected with 403
-            val unauth = (URL("http://127.0.0.1:$port/diagnostics").openConnection() as HttpURLConnection)
+            // Unauthorized requests must be rejected with 403
+            val unauth = (URL("http://127.0.0.1:$port/host-status").openConnection() as HttpURLConnection)
             assertEquals(403, unauth.responseCode)
             unauth.disconnect()
 
-            // Authorized GET /diagnostics
-            val diag = (URL("http://127.0.0.1:$port/diagnostics").openConnection() as HttpURLConnection).apply {
+            val unauthDiag = (URL("http://127.0.0.1:$port/diagnostics").openConnection() as HttpURLConnection)
+            assertEquals(403, unauthDiag.responseCode)
+            unauthDiag.disconnect()
+
+            val unauthLogs = (URL("http://127.0.0.1:$port/logs").openConnection() as HttpURLConnection)
+            assertEquals(403, unauthLogs.responseCode)
+            unauthLogs.disconnect()
+
+            // Retired GET /diagnostics and GET /logs must return 404 when authenticated
+            val retiredDiag = (URL("http://127.0.0.1:$port/diagnostics").openConnection() as HttpURLConnection).apply {
                 setRequestProperty("X-KuCode-Token", server.authToken)
             }
-            assertEquals(200, diag.responseCode)
-            assertEquals("# Report\nPASS", diag.inputStream.bufferedReader().readText())
-            diag.disconnect()
+            assertEquals(404, retiredDiag.responseCode)
+            retiredDiag.disconnect()
+
+            val retiredLogs = (URL("http://127.0.0.1:$port/logs").openConnection() as HttpURLConnection).apply {
+                setRequestProperty("X-KuCode-Token", server.authToken)
+            }
+            assertEquals(404, retiredLogs.responseCode)
+            retiredLogs.disconnect()
+
+            // Authorized GET /host-status
+            val hostStatus = (URL("http://127.0.0.1:$port/host-status").openConnection() as HttpURLConnection).apply {
+                setRequestProperty("X-KuCode-Token", server.authToken)
+            }
+            assertEquals(200, hostStatus.responseCode)
+            assertTrue(hostStatus.inputStream.bufferedReader().readText().contains("\"state\":\"READY\""))
+            hostStatus.disconnect()
 
             // Authorized POST /copy
             val copyConn = (URL("http://127.0.0.1:$port/copy").openConnection() as HttpURLConnection).apply {
@@ -77,12 +100,18 @@ class LocalDiagnosticsServerTest {
         // Server must restart cleanly after stop()
         val restartedPort = server.start()
         try {
-            val logs = (URL("http://127.0.0.1:$restartedPort/logs").openConnection() as HttpURLConnection).apply {
+            val sessionsConn = (URL("http://127.0.0.1:$restartedPort/sessions").openConnection() as HttpURLConnection).apply {
                 setRequestProperty("X-KuCode-Token", server.authToken)
             }
-            assertEquals(200, logs.responseCode)
-            assertEquals("log-line-1", logs.inputStream.bufferedReader().readText())
-            logs.disconnect()
+            assertEquals(200, sessionsConn.responseCode)
+            assertTrue(sessionsConn.inputStream.bufferedReader().readText().contains("kucode-session-v1"))
+            sessionsConn.disconnect()
+
+            val logsAfterRestart = (URL("http://127.0.0.1:$restartedPort/logs").openConnection() as HttpURLConnection).apply {
+                setRequestProperty("X-KuCode-Token", server.authToken)
+            }
+            assertEquals(404, logsAfterRestart.responseCode)
+            logsAfterRestart.disconnect()
         } finally {
             server.stop()
         }
@@ -91,8 +120,6 @@ class LocalDiagnosticsServerTest {
     @Test
     fun rejectsOversizedRequestLineTooManyHeadersAndOversizedBody() {
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { true },
             onOpenBootPage = {},
             onRequestStoragePermission = {},
@@ -107,12 +134,12 @@ class LocalDiagnosticsServerTest {
 
             // 2. Oversized header line -> 431
             val longHeaderVal = "v".repeat(LocalDiagnosticsServer.MAX_LINE_BYTES + 128)
-            val statusLongHeader = sendRawHttpStatus(port, "GET /logs HTTP/1.1\r\nX-Big: $longHeaderVal\r\n\r\n")
+            val statusLongHeader = sendRawHttpStatus(port, "GET /host-status HTTP/1.1\r\nX-Big: $longHeaderVal\r\n\r\n")
             assertEquals(431, statusLongHeader)
 
             // 3. Too many headers -> 431
             val manyHeaders = buildString {
-                append("GET /logs HTTP/1.1\r\n")
+                append("GET /host-status HTTP/1.1\r\n")
                 for (i in 0..(LocalDiagnosticsServer.MAX_HEADERS + 5)) {
                     append("X-H-$i: 1\r\n")
                 }
@@ -138,19 +165,19 @@ class LocalDiagnosticsServerTest {
         val holdWorker = CountDownLatch(1)
         val workerEntered = CountDownLatch(1)
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = {
-                workerEntered.countDown()
-                holdWorker.await(5, TimeUnit.SECONDS)
-                "done"
-            },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { true },
+            onListSessions = { """{"sessions":[]}""" },
             onOpenBootPage = {},
             onRequestStoragePermission = {},
             onRestartServer = {},
             maxWorkers = 1,
             maxQueuedConnections = 1,
             preAuthTimeoutMs = 1_500,
+            onGetHostStatus = {
+                workerEntered.countDown()
+                holdWorker.await(5, TimeUnit.SECONDS)
+                """{"state":"READY"}"""
+            },
         )
         val port = server.start()
         val sockets = mutableListOf<Socket>()
@@ -158,21 +185,21 @@ class LocalDiagnosticsServerTest {
             // Connection 1 occupies the single worker thread
             val s1 = Socket("127.0.0.1", port)
             sockets.add(s1)
-            s1.getOutputStream().write("GET /diagnostics HTTP/1.1\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n".toByteArray())
+            s1.getOutputStream().write("GET /host-status HTTP/1.1\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n".toByteArray())
             s1.getOutputStream().flush()
-            assertTrue("Worker should enter /diagnostics", workerEntered.await(3, TimeUnit.SECONDS))
+            assertTrue("Worker should enter /host-status", workerEntered.await(3, TimeUnit.SECONDS))
 
             // Connection 2 fills the single queue slot
             val s2 = Socket("127.0.0.1", port)
             sockets.add(s2)
-            s2.getOutputStream().write("GET /logs HTTP/1.1\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n".toByteArray())
+            s2.getOutputStream().write("GET /sessions HTTP/1.1\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n".toByteArray())
             s2.getOutputStream().flush()
 
             // Give accept loop a moment to enqueue s2
             Thread.sleep(100)
 
             // Connection 3 exceeds maxWorkers(1) + maxQueued(1) and must be rejected with 503
-            val status3 = sendRawHttpStatus(port, "GET /logs HTTP/1.1\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n")
+            val status3 = sendRawHttpStatus(port, "GET /sessions HTTP/1.1\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n")
             assertEquals(503, status3)
 
             // Release worker and confirm queued request completes and server stays healthy
@@ -192,8 +219,6 @@ class LocalDiagnosticsServerTest {
     fun servesAuthenticatedClipboardReadAndHandlesUnavailableAndOversizedPayloads() {
         val clipboard = AtomicReference<String?>("こんにちは\nKuCode クリップボード")
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { txt -> clipboard.set(txt); true },
             onReadFromClipboard = { clipboard.get() },
             onOpenBootPage = {},
@@ -248,8 +273,6 @@ class LocalDiagnosticsServerTest {
     fun clipboardHelperScriptsRoundTripWithLocalDiagnosticsServer() {
         val clipboard = AtomicReference<String?>("")
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { txt -> clipboard.set(txt); true },
             onReadFromClipboard = { clipboard.get() },
             onOpenBootPage = {},
@@ -341,8 +364,6 @@ class LocalDiagnosticsServerTest {
         )
 
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { true },
             onOpenExternalUrl = { url -> openedUrls.add(url); true },
             currentEditorPortProvider = { 18765 },
@@ -361,7 +382,44 @@ class LocalDiagnosticsServerTest {
         try {
             val scripts = PosixRuntimeConfig.buildHostCliHelperScripts()
             val openScript = java.io.File(tmpDir, "kucode-open").apply { writeText(scripts.getValue("kucode-open")) }
-            val logsScript = java.io.File(tmpDir, "kucode-logs").apply { writeText(scripts.getValue("kucode-logs")) }
+            val kucodeCli = listOf(
+                java.io.File("src/main/assets/kucode-cli.cjs"),
+                java.io.File("app/src/main/assets/kucode-cli.cjs"),
+                java.io.File("android/app/src/main/assets/kucode-cli.cjs"),
+            ).firstOrNull { it.isFile }
+                ?: throw AssertionError("Could not locate kucode-cli.cjs from user.dir=${System.getProperty("user.dir")}")
+
+            fun runKucodeLogs(vararg args: String): Pair<Int, String> {
+                val proc = ProcessBuilder("node", kucodeCli.absolutePath, "logs", *args).apply {
+                    directory(tmpDir)
+                    environment()["KUCODE_ADMIN_PORT"] = port.toString()
+                    environment()["KUCODE_ADMIN_TOKEN"] = server.authToken
+                }.start()
+                var wasInterrupted = Thread.interrupted()
+                return try {
+                    runCatching { proc.outputStream.close() }
+                    val out = proc.inputStream.use { it.bufferedReader(Charsets.UTF_8).readText() }
+                    val err = proc.errorStream.use { it.bufferedReader(Charsets.UTF_8).readText() }
+                    val finished = try {
+                        proc.waitFor(10, TimeUnit.SECONDS)
+                    } catch (_: InterruptedException) {
+                        wasInterrupted = true
+                        false
+                    }
+                    if (!finished) {
+                        runCatching { proc.destroyForcibly() }
+                        return 124 to "$out\n$err\nTimed out"
+                    }
+                    val rc = proc.exitValue()
+                    rc to (if (rc == 0) out else "$out\n$err")
+                } finally {
+                    runCatching { proc.outputStream.close() }
+                    runCatching { proc.inputStream.close() }
+                    runCatching { proc.errorStream.close() }
+                    if (proc.isAlive) runCatching { proc.destroyForcibly() }
+                    if (wasInterrupted) Thread.currentThread().interrupt()
+                }
+            }
 
             // 1. kucode-open opens https://github.com/login/device cleanly
             val ghOpen = ProcessBuilder("node", openScript.absolutePath, "https://github.com/login/device").apply {
@@ -398,34 +456,23 @@ class LocalDiagnosticsServerTest {
             assertEquals(200, evConn.responseCode)
             evConn.disconnect()
 
-            // 4. kucode-logs list shows both current and previous abnormal sessions
-            val listProc = ProcessBuilder("node", logsScript.absolutePath, "list").apply {
-                environment()["KUCODE_ADMIN_PORT"] = port.toString()
-                environment()["KUCODE_ADMIN_TOKEN"] = server.authToken
-            }.start()
-            val listOut = listProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            assertEquals(0, listProc.waitFor())
+            // 4. kucode logs list shows both current and previous abnormal sessions
+            val (listRc, listOut) = runKucodeLogs("list")
+            assertEquals("kucode logs list failed: $listOut", 0, listRc)
             assertTrue(listOut.contains(session1.sessionId))
             assertTrue(listOut.contains(session2.sessionId))
             assertTrue(listOut.contains("CRASH_JVM"))
 
-            // 5. kucode-logs show prev-abnormal outputs the AI bundle for session1
-            val showPrevProc = ProcessBuilder("node", logsScript.absolutePath, "show", "prev-abnormal").apply {
-                environment()["KUCODE_ADMIN_PORT"] = port.toString()
-                environment()["KUCODE_ADMIN_TOKEN"] = server.authToken
-            }.start()
-            val prevOut = showPrevProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            assertEquals(0, showPrevProc.waitFor())
+            // 5. kucode logs show prev-abnormal outputs the AI bundle for session1
+            val (prevRc, prevOut) = runKucodeLogs("show", "prev-abnormal")
+            assertEquals("kucode logs show prev-abnormal failed: $prevOut", 0, prevRc)
             assertTrue(prevOut.contains(session1.sessionId))
             assertTrue(prevOut.contains("previous session error"))
 
-            // 6. kucode-logs export writes current session AI bundle to file
+            // 6. kucode logs export writes current session AI bundle to file
             val exportTarget = java.io.File(tmpDir, "exported-ai.md")
-            val exportProc = ProcessBuilder("node", logsScript.absolutePath, "export", "latest", exportTarget.absolutePath).apply {
-                environment()["KUCODE_ADMIN_PORT"] = port.toString()
-                environment()["KUCODE_ADMIN_TOKEN"] = server.authToken
-            }.start()
-            assertEquals(0, exportProc.waitFor())
+            val (exportRc, exportOut) = runKucodeLogs("export", "latest", exportTarget.absolutePath)
+            assertEquals("kucode logs export failed: $exportOut", 0, exportRc)
             assertTrue(exportTarget.isFile)
             assertTrue(exportTarget.readText().contains("Terminal closed: code=130"))
         } finally {
@@ -440,8 +487,6 @@ class LocalDiagnosticsServerTest {
         val audit403Count = java.util.concurrent.atomic.AtomicInteger(0)
         val seenSelectors = java.util.concurrent.CopyOnWriteArrayList<String>()
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { true },
             onGetSessionBundle = { selector, _ ->
                 seenSelectors.add(selector)
@@ -462,21 +507,21 @@ class LocalDiagnosticsServerTest {
                 403,
                 sendRawHttpStatus(
                     port,
-                    "GET /logs HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://evil.example\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
+                    "GET /host-status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://evil.example\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
                 ),
             )
             assertEquals(
                 403,
                 sendRawHttpStatus(
                     port,
-                    "GET /logs HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nSec-Fetch-Site: cross-site\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
+                    "GET /host-status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nSec-Fetch-Site: cross-site\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
                 ),
             )
             assertEquals(
                 403,
                 sendRawHttpStatus(
                     port,
-                    "GET /logs HTTP/1.1\r\nHost: attacker.example:$port\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
+                    "GET /host-status HTTP/1.1\r\nHost: attacker.example:$port\r\nX-KuCode-Token: ${server.authToken}\r\n\r\n",
                 ),
             )
 
@@ -512,7 +557,7 @@ class LocalDiagnosticsServerTest {
             Socket("127.0.0.1", port).use { s ->
                 s.soTimeout = 3_000
                 val out = s.getOutputStream()
-                out.write("GET /logs HTTP/1.1\r\n".toByteArray(Charsets.US_ASCII))
+                out.write("GET /host-status HTTP/1.1\r\n".toByteArray(Charsets.US_ASCII))
                 out.flush()
                 for (i in 0 until 8) {
                     Thread.sleep(90)
@@ -535,7 +580,7 @@ class LocalDiagnosticsServerTest {
 
             // 6. Burst of 403s is rate-limited in audit callback
             repeat(15) {
-                assertEquals(403, sendRawHttpStatus(port, "GET /logs HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))
+                assertEquals(403, sendRawHttpStatus(port, "GET /host-status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))
             }
             assertTrue("Audit 403 count should be throttled (<= 5), got ${audit403Count.get()}", audit403Count.get() <= 5)
         } finally {
@@ -546,8 +591,6 @@ class LocalDiagnosticsServerTest {
     @Test
     fun androidBridgeRoutesRequireAuthRejectBrowserOriginAndReturnJson() {
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "" },
-            onGetLogs = { "" },
             onCopyToClipboard = { false },
             onOpenBootPage = {},
             onRequestStoragePermission = {},
@@ -591,8 +634,6 @@ class LocalDiagnosticsServerTest {
         val batteryCalls = java.util.concurrent.atomic.AtomicInteger(0)
         val audits = java.util.concurrent.CopyOnWriteArrayList<String>()
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { true },
             onAuditRequest = { method, path, status, _, _ -> audits.add("$method $path $status") },
             onOpenBootPage = {},

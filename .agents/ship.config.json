@@ -183,7 +183,7 @@
     "oracle": "node scripts/guards/run-oracle-tests.mjs",
     "syntax": [
       "bash -n scripts/*.sh .githooks/pre-commit",
-      "node --check android/app/src/main/assets/kucode-cli.cjs android/app/src/main/assets/runtime-probes.cjs android/app/src/main/assets/kucode-android/extension.js android/app/src/main/assets/kucode-tools/extension.js android/app/src/main/assets/kucode-tools/acp-client.js android/app/src/main/assets/kucode-tools/acp-webview.js scripts/guards/core-guards.mjs scripts/guards/repo-guards.mjs scripts/guards/run-all-guards.mjs scripts/guards/run-oracle-tests.mjs scripts/guards/ci-log-compressor.mjs"
+      "node --check scripts/otlp-triage.mjs scripts/aura-verify-report.mjs android/app/src/main/assets/kucode-cli.cjs android/app/src/main/assets/kucode-android/extension.js android/app/src/main/assets/kucode-tools/extension.js android/app/src/main/assets/kucode-tools/acp-client.js android/app/src/main/assets/kucode-tools/acp-webview.js scripts/guards/core-guards.mjs scripts/guards/repo-guards.mjs scripts/guards/run-all-guards.mjs scripts/guards/run-oracle-tests.mjs scripts/guards/ci-log-compressor.mjs"
     ],
     "tests": [
       "python3 -m unittest discover -s tests -p test_runtime_assets.py -v",
@@ -197,6 +197,6 @@
   "diagnostics": {
     "format": "kucode-flight-recorder",
     "uploadDir": "/home/antigravity/upload",
-    "analyzerScript": ".agents/skills/ship/scripts/analyze-flight-recorder.mjs"
+    "analyzerScript": "scripts/otlp-triage.mjs"
   }
 }

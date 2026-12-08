@@ -18,7 +18,7 @@ import java.util.Locale
  */
 object PosixRuntimeConfig {
 
-    const val RUNTIME_VERSION = "0.11.0-debian12-openvscode-1.109.5"
+    const val RUNTIME_VERSION = "0.12.0-debian12-openvscode-1.109.5"
     const val ASSET_ROOTFS = "runtime/debian-arm64-rootfs.tgz"
     const val ASSET_OPENVSCODE = "runtime/openvscode-server-linux-arm64.tgz"
 
@@ -1013,148 +1013,6 @@ object PosixRuntimeConfig {
         result["kucode-open"] = openScript
         result["xdg-open"] = openScript
 
-        result["kucode-logs"] = """
-            #!$nodeBin
-            'use strict';
-            const fs = require('node:fs');
-            const path = require('node:path');
-            const http = require('node:http');
-            const port = Number(process.env.KUCODE_ADMIN_PORT || 0);
-            const token = process.env.KUCODE_ADMIN_TOKEN || '';
-            const rawArgs = process.argv.slice(2);
-            let format = 'ai';
-            let granularity = 'summary-and-errors';
-            const positional = [];
-            for (const a of rawArgs) {
-              if (a === '--raw' || a === '--timeline') format = 'raw';
-              else if (a === '--json') format = 'json';
-              else if (a === '--otlp') format = 'otlp';
-              else if (a === '--ai') format = 'ai';
-              else if (a === '--summary') granularity = 'summary-and-errors';
-              else if (a === '--full') granularity = 'full';
-              else if (a === '-h' || a === '--help') {
-                console.log('Usage:');
-                console.log('  kucode-logs [show] [latest|prev|prev-abnormal|<sessionId>] [--ai|--raw|--json|--otlp] [--summary|--full]');
-                console.log('  kucode-logs list [--json]');
-                console.log('  kucode-logs export [latest|prev|prev-abnormal|<sessionId>] [outputPath] [--ai|--raw|--json|--otlp] [--summary|--full]');
-                console.log('  kucode-logs otlp-flush [latest|current|prev|<sessionId>]');
-                process.exit(0);
-              } else {
-                positional.push(a);
-              }
-            }
-            const sub = positional[0] || 'show';
-            function fetchHost(urlPath) {
-              return new Promise((resolve, reject) => {
-                if (!port || !token) {
-                  reject(new Error('admin API unavailable'));
-                  return;
-                }
-                const req = http.request(
-                  { hostname: '127.0.0.1', port, path: urlPath, method: 'GET', headers: { 'X-KuCode-Token': token }, timeout: 15000 },
-                  (res) => {
-                    const chunks = [];
-                    res.on('data', (c) => chunks.push(c));
-                    res.on('end', () => {
-                      const body = Buffer.concat(chunks).toString('utf8');
-                      if (res.statusCode >= 200 && res.statusCode < 300) resolve(body);
-                      else reject(new Error('HTTP ' + res.statusCode + ': ' + body));
-                    });
-                  },
-                );
-                req.on('timeout', () => req.destroy(new Error('timeout')));
-                req.on('error', reject);
-                req.end();
-              });
-            }
-            function postHost(urlPath, jsonBody) {
-              return new Promise((resolve, reject) => {
-                if (!port || !token) {
-                  reject(new Error('admin API unavailable'));
-                  return;
-                }
-                const payload = jsonBody ? Buffer.from(jsonBody, 'utf8') : Buffer.alloc(0);
-                const headers = { 'X-KuCode-Token': token, 'Content-Length': String(payload.length) };
-                if (payload.length > 0) {
-                  headers['Content-Type'] = 'application/json; charset=utf-8';
-                }
-                const req = http.request(
-                  { hostname: '127.0.0.1', port, path: urlPath, method: 'POST', headers, timeout: 30000 },
-                  (res) => {
-                    const chunks = [];
-                    res.on('data', (c) => chunks.push(c));
-                    res.on('end', () => {
-                      const body = Buffer.concat(chunks).toString('utf8');
-                      if (res.statusCode >= 200 && res.statusCode < 300) resolve(body);
-                      else reject(new Error('HTTP ' + res.statusCode + ': ' + body));
-                    });
-                  },
-                );
-                req.on('timeout', () => req.destroy(new Error('timeout')));
-                req.on('error', reject);
-                req.end(payload);
-              });
-            }
-            (async () => {
-              if (sub === 'list') {
-                const jsonText = await fetchHost('/sessions');
-                if (format === 'json') {
-                  process.stdout.write(jsonText + '\n');
-                  return;
-                }
-                const parsed = JSON.parse(jsonText);
-                const sessions = parsed.sessions || [];
-                if (sessions.length === 0) {
-                  console.log('(no recorded sessions)');
-                  return;
-                }
-                for (const s of sessions) {
-                  const tag = s.isCurrentSession ? '[CURRENT]' : '[' + s.status + ']';
-                  console.log(
-                    s.sessionId + '  ' + tag + '  ' + s.exitCategory +
-                    '  dur=' + s.durationHuman + '  err=' + s.errorCount + '  warn=' + s.warnCount +
-                    '  started=' + s.startedAtUtc + (s.exitSummary ? '  (' + s.exitSummary + ')' : ''),
-                  );
-                }
-                return;
-              }
-              if (sub === 'otlp-flush') {
-                const targetSelector = positional[1];
-                const body = targetSelector ? JSON.stringify({ selector: targetSelector }) : '';
-                const resp = await postHost('/otlp/flush', body);
-                process.stdout.write(resp.endsWith('\n') ? resp : resp + '\n');
-                return;
-              }
-              const isExplicitCmd = (sub === 'show' || sub === 'export');
-              const selector = encodeURIComponent((isExplicitCmd ? positional[1] : positional[0]) || 'latest');
-              const query = format === 'otlp'
-                ? '?format=otlp&granularity=' + encodeURIComponent(granularity)
-                : '?format=' + encodeURIComponent(format);
-              let content;
-              try {
-                content = await fetchHost('/sessions/' + selector + query);
-              } catch (err) {
-                const fallback = '$GUEST_DIAGNOSTICS_DIR/latest-ai-report.md';
-                if (format === 'ai' && selector === 'latest' && fs.existsSync(fallback)) {
-                  content = fs.readFileSync(fallback, 'utf8');
-                } else {
-                  throw err;
-                }
-              }
-              if (sub === 'export') {
-                const suffix = format === 'otlp' ? '-otlp.json' : format === 'json' ? '.json' : format === 'raw' ? '.log' : '-ai.md';
-                const dest = positional[2] || path.resolve(process.cwd(), 'kucode-session-' + decodeURIComponent(selector) + suffix);
-                fs.writeFileSync(dest, content, 'utf8');
-                console.log(dest);
-              } else {
-                process.stdout.write(content.endsWith('\n') ? content : content + '\n');
-              }
-            })().catch((err) => {
-              console.error('kucode-logs: ' + err.message);
-              process.exit(1);
-            });
-        """.trimIndent() + "\n"
-
         return result
     }
 
@@ -1237,11 +1095,11 @@ object PosixRuntimeConfig {
 - **コピー / 切り取り / 貼り付け（エディタ）**: `Ctrl+C` / `Ctrl+X` / `Ctrl+V`、または右クリックメニュー
 - **コピー / 貼り付け（ターミナル）**: 選択後に**右クリックで自動コピー**（または `Ctrl+Shift+C`）、貼り付けは `Ctrl+Shift+V` / `Ctrl+V`（`Shift+右クリック` でメニュー）、CLI では `kucode-copy` / `kucode-paste`
 - **外部ブラウザ起動（`gh auth` / 開発サーバー）**: `gh auth login` や `kucode-open <URL>` / `xdg-open <URL>` でエディタを維持したまま隣の XR ブラウザウィンドウを開きます
-- **セッション診断履歴（AI インプット対応）**: 左端 **KuCode** の「セッション診断履歴 & AI レポート」、または CLI で `kucode-logs list` / `kucode-logs show prev`（`/var/log/kucode` にも常時保存）
+- **セッション診断履歴（AI インプット対応）**: 左端 **KuCode** の「セッション診断履歴 & AI レポート」、または CLI で `kucode logs list` / `kucode logs show prev`（`/var/log/kucode` にも常時保存）
 - **保存する**: `Ctrl+S`
 - **タブを閉じる**: `Ctrl+W`
 - **ターミナル開閉**: `Ctrl+J` または左端 **KuCode** メニューの「ターミナル開閉」
-- **実機チェック / 表示サイズ / OST・VST切替**: 左端 Activity Bar の **KuCode** アイコン（または `Ctrl+Alt+D`）
+- **実機チェック / 表示サイズ / OST・VST切替**: 左端 Activity Bar の **KuCode** アイコン（または `Ctrl+Alt+D`、CLI では `kucode doctor`）
 
 ## Android ↔ POSIX ファイル共有 & 永続領域
 - **POSIX → Android**: `/workspace/android/shared`（`/android/shared`）および Android 標準の「Files」アプリ経由でのファイル連携

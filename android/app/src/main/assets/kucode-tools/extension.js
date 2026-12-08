@@ -1,6 +1,7 @@
 'use strict';
 const vscode = require('vscode');
 const http = require('http');
+const childProcess = require('child_process');
 const acpWebviewModule = require('./acp-webview');
 const {
   AcpChatViewProvider,
@@ -9,7 +10,10 @@ const {
 } = acpWebviewModule;
 const { parseTraceParent } = require('./acp-client');
 
-const EXTENSION_VERSION = '0.11.0';
+const EXTENSION_VERSION = '0.12.0';
+const KUCODE_CLI_BIN = '/usr/local/bin/kucode';
+const DOCTOR_EXEC_TIMEOUT_MS = 30000;
+const DOCTOR_EXEC_MAX_BUFFER = 512 * 1024;
 const DOCKED_STATE_KEY = 'kucode.acpChatView.dockedInSecondarySideBar';
 const BATTERY_PROMPT_DISMISSED_KEY = 'kucode.batteryPromptDismissed';
 const BATTERY_PROMPT_LAST_VERSION_KEY = 'kucode.batteryPromptLastVersion';
@@ -316,24 +320,58 @@ async function openTextTabAndCopy(content, language, copiedMessage, options) {
   }
 }
 
-async function runDiagnosticsCommand() {
+function redactAdminToken(value) {
+  const str = String(value === undefined || value === null ? '' : value);
+  const token = process.env.KUCODE_ADMIN_TOKEN || '';
+  if (!token) return str;
+  return str.split(token).join('[REDACTED]');
+}
+
+function execKucodeDoctorMarkdown() {
+  return new Promise((resolve, reject) => {
+    childProcess.execFile(
+      KUCODE_CLI_BIN,
+      ['doctor', '--markdown'],
+      {
+        encoding: 'utf8',
+        timeout: DOCTOR_EXEC_TIMEOUT_MS,
+        maxBuffer: DOCTOR_EXEC_MAX_BUFFER,
+      },
+      (err, stdout, stderr) => {
+        const outStr = typeof stdout === 'string' ? stdout : String(stdout || '');
+        if (!err || outStr.trim().startsWith('# KuCode')) {
+          resolve(redactAdminToken(outStr));
+          return;
+        }
+        const errText = stderr && String(stderr).trim()
+          ? (err.message || 'execFile failed') + ': ' + String(stderr).trim()
+          : (err.message || String(err));
+        reject(new Error(redactAdminToken(errText)));
+      }
+    );
+  });
+}
+
+async function runDoctorCommand() {
   await vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Notification,
-      title: 'KuCode: 実機チェックを実行中（PRoot / PTY / マウント / 疎通）...',
+      title: 'KuCode: 環境 & 実機チェック (kucode doctor) を実行中...',
       cancellable: false,
     },
     async () => {
       try {
-        const report = await callHost('GET', '/diagnostics');
+        const report = await execKucodeDoctorMarkdown();
         await openTextTabAndCopy(
-          report,
+          report || '(レポート出力なし)',
           'markdown',
-          '実機診断レポートを開き、クリップボードへコピーしました（そのまま貼り付けできます）',
+          '環境 & 実機チェック (kucode doctor) レポートを開き、クリップボードへコピーしました',
           { preview: true }
         );
       } catch (err) {
-        vscode.window.showErrorMessage('実機チェックに失敗しました: ' + err.message);
+        vscode.window.showErrorMessage(
+          '環境 & 実機チェック (kucode doctor) に失敗しました: ' + redactAdminToken(err && err.message ? err.message : err)
+        );
       }
     }
   );
@@ -419,19 +457,6 @@ async function openSessionLogsCommand() {
     );
   } catch (err) {
     vscode.window.showErrorMessage('セッション診断履歴の取得に失敗しました: ' + err.message);
-  }
-}
-
-async function openLogsCommand() {
-  try {
-    const logs = await callHost('GET', '/logs');
-    await openTextTabAndCopy(
-      logs || '(ログなし)',
-      'plaintext',
-      '起動・エラーログを開き、クリップボードへコピーしました'
-    );
-  } catch (err) {
-    vscode.window.showErrorMessage('ログ取得に失敗しました: ' + err.message);
   }
 }
 
@@ -1138,9 +1163,9 @@ async function openMenuCommand() {
       action: terminalPasteCommand,
     },
     {
-      label: '$(checklist) 実機チェックを実行（レポートを開く & 自動コピー）',
-      description: '端末情報・PRoot・node-pty・マウント・疎通・エラーログを一括確認',
-      action: runDiagnosticsCommand,
+      label: '$(checklist) 環境 & 実機チェック (kucode doctor) を実行',
+      description: 'SDK ELF ABI・PRoot・node-pty・watcher・マウント・CA証明書・Host Bridge を一括確認',
+      action: runDoctorCommand,
     },
     {
       label: '$(history) セッション診断履歴 & AI レポートを開く（現在・過去・異常終了）',
@@ -1161,11 +1186,6 @@ async function openMenuCommand() {
       label: '$(color-mode) 光学テーマを切替（OST 純黒 / VST 暗灰）',
       description: 'シースルー透過黒と不透明ダークをワンクリック切替',
       action: selectOpticalThemeCommand,
-    },
-    {
-      label: '$(output) 起動・エラーログを開く（自動コピー）',
-      description: 'openvscode-server と PRoot の最新ログを表示',
-      action: openLogsCommand,
     },
     {
       label: '$(tools) 管理画面を開く（ミニCLI / 再起動）',
@@ -1249,10 +1269,10 @@ function createSidebarMenuProvider() {
       command: 'kucode.terminalPaste',
     },
     {
-      label: '実機チェックを実行',
+      label: '環境 & 実機チェック (kucode doctor)',
       description: 'レポート表示 & 自動コピー',
       icon: 'checklist',
-      command: 'kucode.runDiagnostics',
+      command: 'kucode.runDoctor',
     },
     {
       label: 'セッション診断履歴 (AI用)',
@@ -1277,12 +1297,6 @@ function createSidebarMenuProvider() {
       description: 'OST 純黒 / VST 暗灰',
       icon: 'color-mode',
       command: 'kucode.selectOpticalTheme',
-    },
-    {
-      label: '起動・エラーログを開く',
-      description: '自動コピー',
-      icon: 'output',
-      command: 'kucode.openLogs',
     },
     {
       label: '管理画面を開く',
@@ -1425,7 +1439,7 @@ function activate(context) {
       reportHostEvent,
       reportHostSpan,
       writeHostClipboard,
-      extensionVersion: '0.11.0',
+      extensionVersion: '0.12.0',
       extensionContext: context,
       snapshotProvider: snapshotProviderInstance,
     });
@@ -1437,7 +1451,7 @@ function activate(context) {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.11.0',
+    extensionVersion: '0.12.0',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
     onOpenMissionControl: (args) => openAgentMissionControlCommand(args),
@@ -1465,7 +1479,7 @@ function activate(context) {
     missionControlPanelInstance = new AcpMissionControlPanel({
       sessionManager: activeSessionManager,
       extensionContext: context,
-      extensionVersion: '0.11.0',
+      extensionVersion: '0.12.0',
       onFocusSidebarSession: async (localId) => {
         await openAcpChatCommand();
         if (acpProviderInstance && typeof acpProviderInstance.focusSession === 'function') {
@@ -1499,9 +1513,8 @@ function activate(context) {
     vscode.commands.registerCommand('kucode.editorPaste', editorPasteCommand),
     vscode.commands.registerCommand('kucode.terminalCopy', terminalCopyCommand),
     vscode.commands.registerCommand('kucode.terminalPaste', terminalPasteCommand),
-    vscode.commands.registerCommand('kucode.runDiagnostics', runDiagnosticsCommand),
+    vscode.commands.registerCommand('kucode.runDoctor', runDoctorCommand),
     vscode.commands.registerCommand('kucode.openSessionLogs', openSessionLogsCommand),
-    vscode.commands.registerCommand('kucode.openLogs', openLogsCommand),
     vscode.commands.registerCommand('kucode.toggleTerminal', toggleTerminalCommand),
     vscode.commands.registerCommand('kucode.selectDisplayScale', selectDisplayScaleCommand),
     vscode.commands.registerCommand('kucode.selectOpticalTheme', selectOpticalThemeCommand),
@@ -1661,6 +1674,7 @@ module.exports = {
   jumpToWaitingAcpSessionCommand,
   prevAcpSessionCommand,
   nextAcpSessionCommand,
+  runDoctorCommand,
   openBatterySettingsCommand,
   maybePromptBatteryOptimization,
 };
