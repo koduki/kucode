@@ -1074,4 +1074,186 @@ test('runLogs honors KUCODE_LOGS_FALLBACK_PATH precedence, confinement, and reda
   assert.equal(validateConfinedRegularFile(`${envFallback}\0nul`), null);
 });
 
+test('doctor network-ca honors confined KUCODE_NETWORK_URLS, options.networkUrls precedence, and rate-limited 403/429 TLS verification', async (t) => {
+  const https = require('node:https');
+  const util = require('node:util');
+  const {execFile} = require('node:child_process');
+  const execFileAsync = util.promisify(execFile);
 
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-doctor-netca-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  const certKey = path.join(tmp, 'srv.key');
+  const certPem = path.join(tmp, 'srv.crt');
+  await execFileAsync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-keyout', certKey, '-out', certPem,
+    '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1',
+  ]);
+
+  const fakeBin = path.join(tmp, 'openvscode-server');
+  fs.writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  fs.chmodSync(fakeBin, 0o755);
+  const wsDir = path.join(tmp, 'ws');
+  const mountDir = path.join(tmp, 'mnt');
+  fs.mkdirSync(wsDir, {recursive: true});
+  fs.mkdirSync(mountDir, {recursive: true});
+
+  const stubPty = {
+    spawn() {
+      let cb = null;
+      return {
+        onData(fn) { cb = fn; return {dispose() {}}; },
+        resize() {},
+        write(str) {
+          const m = String(str).match(/echo '([^']+)'/);
+          setTimeout(() => { if (cb) cb(`30 100\r\n${m ? m[1] : ''}\r\n`); }, 5);
+        },
+        kill() {},
+      };
+    },
+  };
+  const stubWatcher = {
+    async subscribe(rootDir, onEvent) {
+      const iv = setInterval(() => {
+        const f = fs.readdirSync(rootDir).find(n => n.startsWith('.kucode-watch-'));
+        if (f) {
+          clearInterval(iv);
+          onEvent(null, [{type: 'create', path: path.join(rootDir, f)}]);
+        }
+      }, 5);
+      return {async unsubscribe() { clearInterval(iv); }};
+    },
+  };
+
+  const server = https.createServer(
+    {key: fs.readFileSync(certKey), cert: fs.readFileSync(certPem)},
+    (req, res) => {
+      if (req.url === '/ok') {
+        res.writeHead(200, {'Content-Type': 'text/plain'});
+        res.end('ok');
+      } else if (req.url === '/rate-limited-403') {
+        res.writeHead(403, {'Content-Type': 'text/plain', 'X-RateLimit-Remaining': '0'});
+        res.end('rate limited');
+      } else if (req.url === '/rate-limited-429') {
+        res.writeHead(429, {'Content-Type': 'text/plain', 'X-RateLimit-Remaining': '0'});
+        res.end('too many requests');
+      } else if (req.url === '/remaining-403') {
+        res.writeHead(403, {'Content-Type': 'text/plain', 'X-RateLimit-Remaining': '5'});
+        res.end('forbidden');
+      } else {
+        res.writeHead(403, {'Content-Type': 'text/plain'});
+        res.end('forbidden');
+      }
+    },
+  );
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+
+  const baseOpts = {
+    openvscodeBin: fakeBin,
+    ptyModule: stubPty,
+    watcherModule: stubWatcher,
+    workspaceDir: wsDir,
+    mountDirs: [mountDir],
+    caCertPath: certPem,
+  };
+
+  // 1. Valid KUCODE_NETWORK_URLS override passes network-ca when options.networkUrls is omitted
+  const validEnvReport = await withTempEnv({
+    KUCODE_NETWORK_URLS: ` https://127.0.0.1:${port}/ok , https://127.0.0.1:${port}/rate-limited-403 `,
+  }, () => doctor(['--runtime-only', '--network'], baseOpts));
+  assert.equal(validEnvReport.ok, true);
+  const validNetChk = validEnvReport.checks.find(c => c.id === 'network-ca');
+  assert.equal(validNetChk?.status, 'PASS');
+  assert.match(validNetChk?.detail || '', /HTTP 200/);
+  assert.match(validNetChk?.detail || '', /HTTP 403 \(TLS verified, rate-limited\)/);
+
+  // Exactly 8 valid URLs in KUCODE_NETWORK_URLS passes
+  const eightUrls = Array.from({length: 8}, () => `https://127.0.0.1:${port}/ok`).join(',');
+  const eightReport = await withTempEnv({
+    KUCODE_NETWORK_URLS: eightUrls,
+  }, () => doctor(['--runtime-only', '--network'], baseOpts));
+  assert.equal(eightReport.checks.find(c => c.id === 'network-ca')?.status, 'PASS');
+
+  // 2. options.networkUrls takes precedence over invalid KUCODE_NETWORK_URLS
+  const precReport = await withTempEnv({
+    KUCODE_NETWORK_URLS: 'http://127.0.0.1:1/bad?token=secret_leak_tok',
+  }, () => doctor(['--runtime-only', '--network'], {
+    ...baseOpts,
+    networkUrls: [`https://127.0.0.1:${port}/ok`],
+  }));
+  assert.equal(precReport.ok, true);
+  const precChk = precReport.checks.find(c => c.id === 'network-ca');
+  assert.equal(precChk?.status, 'PASS');
+  assert.equal((precChk?.detail || '').includes('secret_leak_tok'), false);
+
+  // 3. Invalid KUCODE_NETWORK_URLS returns FAIL without leaking secrets/passwords in detail
+  const nineUrls = Array.from({length: 9}, () => `https://127.0.0.1:${port}/ok`).join(',');
+  for (const badEnvUrls of [
+    'http://127.0.0.1:1/',
+    'https://127.0.0.1:1/path?token=secret_leak_tok',
+    'https://user:pass@127.0.0.1:1/',
+    'https://127.0.0.1:1/path#secret_leak_tok',
+    'not-a-url?token=secret_leak_tok',
+    ' , , ',
+    nineUrls,
+  ]) {
+    const badReport = await withTempEnv({
+      KUCODE_NETWORK_URLS: badEnvUrls,
+    }, () => doctor(['--runtime-only', '--network'], baseOpts));
+    assert.equal(badReport.ok, false);
+    const badChk = badReport.checks.find(c => c.id === 'network-ca');
+    assert.equal(badChk?.status, 'FAIL', `Expected FAIL for KUCODE_NETWORK_URLS=${JSON.stringify(badEnvUrls)}`);
+    assert.equal((badChk?.detail || '').includes('secret_leak_tok'), false);
+    assert.equal((badChk?.detail || '').includes('pass'), false);
+    assert.equal((badChk?.detail || '').includes('user:'), false);
+  }
+
+  // NUL byte rejection via options.env without leaking query secret
+  const nulReport = await doctor(['--runtime-only', '--network'], {
+    ...baseOpts,
+    env: {
+      ...process.env,
+      KUCODE_NETWORK_URLS: `https://127.0.0.1:${port}/ok?token=secret_leak_tok\0nul`,
+    },
+  });
+  assert.equal(nulReport.ok, false);
+  const nulChk = nulReport.checks.find(c => c.id === 'network-ca');
+  assert.equal(nulChk?.status, 'FAIL');
+  assert.match(nulChk?.detail || '', /NUL/i);
+  assert.equal((nulChk?.detail || '').includes('secret_leak_tok'), false);
+
+  // 4. HTTPS 403/429 with X-RateLimit-Remaining: 0 passes; plain 403 or non-zero remaining fails
+  const rate403Report = await doctor(['--runtime-only', '--network'], {
+    ...baseOpts,
+    networkUrls: [`https://127.0.0.1:${port}/rate-limited-403`],
+  });
+  assert.equal(rate403Report.ok, true);
+  const rate403Chk = rate403Report.checks.find(c => c.id === 'network-ca');
+  assert.equal(rate403Chk?.status, 'PASS');
+  assert.match(rate403Chk?.detail || '', /HTTP 403 \(TLS verified, rate-limited\)/);
+
+  const rate429Report = await doctor(['--runtime-only', '--network'], {
+    ...baseOpts,
+    networkUrls: [`https://127.0.0.1:${port}/rate-limited-429`],
+  });
+  assert.equal(rate429Report.ok, true);
+  const rate429Chk = rate429Report.checks.find(c => c.id === 'network-ca');
+  assert.equal(rate429Chk?.status, 'PASS');
+  assert.match(rate429Chk?.detail || '', /HTTP 429 \(TLS verified, rate-limited\)/);
+
+  for (const failPath of ['/plain-403', '/remaining-403']) {
+    const plain403Report = await doctor(['--runtime-only', '--network'], {
+      ...baseOpts,
+      networkUrls: [`https://127.0.0.1:${port}${failPath}`],
+    });
+    assert.equal(plain403Report.ok, false);
+    const plain403Chk = plain403Report.checks.find(c => c.id === 'network-ca');
+    assert.equal(plain403Chk?.status, 'FAIL');
+    assert.match(plain403Chk?.detail || '', /returned HTTP 403/);
+    assert.equal((plain403Chk?.detail || '').includes('TLS verified'), false);
+  }
+});

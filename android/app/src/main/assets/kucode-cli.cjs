@@ -600,6 +600,48 @@ function readSystemCaBundle(options = {}) {
   }
 }
 
+function validateConfinedNetworkUrls(rawEnvUrls) {
+  if (typeof rawEnvUrls !== 'string' || rawEnvUrls.includes('\0')) {
+    return {ok: false, detail: 'invalid KUCODE_NETWORK_URLS: NUL byte rejected'};
+  }
+  const segments = rawEnvUrls.split(',').map(s => s.trim()).filter(Boolean);
+  if (segments.length < 1 || segments.length > 8) {
+    return {
+      ok: false,
+      detail: `invalid KUCODE_NETWORK_URLS: must contain 1..8 HTTPS URLs (got ${segments.length})`,
+    };
+  }
+  const urls = [];
+  for (const seg of segments) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(seg);
+    } catch (_) {
+      return {ok: false, detail: 'invalid KUCODE_NETWORK_URLS entry: malformed URL'};
+    }
+    const safeTarget = parsedUrl.origin && parsedUrl.origin !== 'null'
+      ? `${parsedUrl.origin}${parsedUrl.pathname}`
+      : `protocol ${parsedUrl.protocol || 'unknown'}`;
+    if (parsedUrl.protocol !== 'https:') {
+      return {
+        ok: false,
+        detail: `invalid KUCODE_NETWORK_URLS entry (${safeTarget}): only https: URLs are allowed`,
+      };
+    }
+    if (!parsedUrl.hostname) {
+      return {ok: false, detail: 'invalid KUCODE_NETWORK_URLS entry: missing hostname'};
+    }
+    if (parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash) {
+      return {
+        ok: false,
+        detail: `invalid KUCODE_NETWORK_URLS entry (${safeTarget}): userinfo, query, and hash are not allowed`,
+      };
+    }
+    urls.push(`${parsedUrl.origin}${parsedUrl.pathname}`);
+  }
+  return {ok: true, urls};
+}
+
 function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(targetUrl);
@@ -624,9 +666,13 @@ function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
         },
       }, res => {
         res.resume();
+        res.on('error', err => reject(new Error(`${parsed.origin}: ${err.message}`)));
         res.on('end', () => {
+          const rateLimitRemaining = String((res.headers && res.headers['x-ratelimit-remaining']) || '').trim();
           if (res.statusCode >= 200 && res.statusCode < 400) {
             resolve(`${parsed.origin} -> HTTP ${res.statusCode}`);
+          } else if ((res.statusCode === 403 || res.statusCode === 429) && rateLimitRemaining === '0') {
+            resolve(`${parsed.origin} -> HTTP ${res.statusCode} (TLS verified, rate-limited)`);
           } else {
             reject(new Error(`${parsed.origin} returned HTTP ${res.statusCode}`));
           }
@@ -881,13 +927,22 @@ async function doctor(args = [], options = {}) {
       if (!networkFlag) {
         return {status: 'NOT RUN', detail: 'pass --network to run live HTTPS/DNS checks'};
       }
+      let urls;
+      if (Array.isArray(options.networkUrls) && options.networkUrls.length > 0) {
+        urls = options.networkUrls;
+      } else if (typeof envVars.KUCODE_NETWORK_URLS === 'string' && envVars.KUCODE_NETWORK_URLS.trim().length > 0) {
+        const parsedEnvUrls = validateConfinedNetworkUrls(envVars.KUCODE_NETWORK_URLS);
+        if (!parsedEnvUrls.ok) {
+          return {status: 'FAIL', detail: parsedEnvUrls.detail};
+        }
+        urls = parsedEnvUrls.urls;
+      } else {
+        urls = ['https://deb.debian.org/', 'https://api.github.com/zen'];
+      }
       const caRes = readSystemCaBundle(options);
       if (caRes.status !== 'PASS' || !caRes.pem) {
         return {status: 'FAIL', detail: `cannot verify HTTPS without valid system CA: ${caRes.detail}`};
       }
-      const urls = Array.isArray(options.networkUrls) && options.networkUrls.length > 0
-        ? options.networkUrls
-        : ['https://deb.debian.org/', 'https://api.github.com/zen'];
       const results = [];
       for (const targetUrl of urls) {
         results.push(await verifyHttpsWithSystemCa(targetUrl, caRes.pem, options.networkTimeoutMs || 8000));

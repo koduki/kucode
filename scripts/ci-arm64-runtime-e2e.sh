@@ -270,15 +270,50 @@ printf 'kucode-ci-arm64-token\n' > /var/lib/kucode-vscode/.editor-token
 OVS_PID=$!
 
 if ! /opt/openvscode-server/node -e '
-  const url = "http://127.0.0.1:19877/?tkn=kucode-ci-arm64-token";
+  const fs = require("node:fs");
+  const http = require("node:http");
+  const path = require("node:path");
+  function httpGetStatus(reqPath, cookie) {
+    return new Promise((resolve) => {
+      const headers = cookie ? { Cookie: cookie } : {};
+      const req = http.get(
+        { host: "127.0.0.1", port: 19877, path: reqPath, headers, timeout: 1500 },
+        (res) => { res.resume(); resolve(res.statusCode || 0); }
+      );
+      req.on("timeout", () => { req.destroy(); resolve(0); });
+      req.on("error", () => resolve(0));
+    });
+  }
+  function hasRemoteAgentLog(dir) {
+    if (!fs.existsSync(dir)) return false;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory() && hasRemoteAgentLog(full)) return true;
+      if (ent.isFile() && ent.name === "remoteagent.log") return true;
+    }
+    return false;
+  }
   (async () => {
+    let lastState = {};
+    let httpAndLogPolls = 0;
     for (let i = 0; i < 60; i += 1) {
-      try {
-        const res = await fetch(url);
-        if (res.ok) process.exit(0);
-      } catch {}
+      const unauth = await httpGetStatus("/", "");
+      const tkn = await httpGetStatus("/?tkn=kucode-ci-arm64-token", "");
+      const authed = await httpGetStatus("/", "vscode-tkn=kucode-ci-arm64-token");
+      const hasLog = hasRemoteAgentLog("/var/lib/kucode-vscode/user/logs");
+      const stdout = fs.existsSync("/tmp/openvscode-stdout.log")
+        ? fs.readFileSync("/tmp/openvscode-stdout.log", "utf8")
+        : "";
+      const extInit = stdout.includes("Completed initializing default profile extensions");
+      const httpOk = unauth === 403 && (tkn === 200 || tkn === 302) && authed === 200;
+      lastState = { unauth, tkn, authed, hasLog, extInit };
+      if (httpOk && hasLog) {
+        httpAndLogPolls += 1;
+        if (extInit || httpAndLogPolls >= 4) process.exit(0);
+      }
       await new Promise((r) => setTimeout(r, 500));
     }
+    console.error("Readiness timeout lastState:", JSON.stringify(lastState));
     process.exit(1);
   })();
 '; then
@@ -314,6 +349,7 @@ fi
   const errRe = /(Activating extension .* failed|Manifest.*(?:invalid|error)|Extension.*activation.*failed|Cannot read.*package\.json|kucode-(?:tools|android).*(?:SyntaxError|Cannot find module|Error:|failed))/i;
   const bad = [];
   for (const f of logs) {
+    if (!fs.existsSync(f)) continue;
     const text = fs.readFileSync(f, "utf8");
     for (const line of text.split(/\r?\n/)) {
       if (errRe.test(line)) bad.push(`${f}: ${line}`);
@@ -423,6 +459,7 @@ chmod 0755 "$ROOTFS/usr/local/lib/kucode-guest-e2e.sh"
 echo "[ci-arm64-e2e] 4/4 Running isolated ARM64 guest verification inside sudo bwrap..."
 sudo bwrap \
   --die-with-parent \
+  --clearenv \
   --bind "$ROOTFS" / \
   --ro-bind "$OPENVSCODE" /opt/openvscode-server \
   --bind "$HOME_DIR" /root \
@@ -447,6 +484,7 @@ sudo bwrap \
   --setenv SSL_CERT_FILE /etc/ssl/certs/ca-certificates.crt \
   --setenv SSL_CERT_DIR /etc/ssl/certs \
   --setenv CURL_CA_BUNDLE /etc/ssl/certs/ca-certificates.crt \
+  --setenv KUCODE_NETWORK_URLS "https://deb.debian.org/,https://github.com/robots.txt" \
   --setenv KUCODE_ADMIN_PORT "$BRIDGE_PORT" \
   --setenv KUCODE_ADMIN_TOKEN "$BRIDGE_TOKEN" \
   /bin/bash /usr/local/lib/kucode-guest-e2e.sh
