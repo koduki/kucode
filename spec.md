@@ -57,7 +57,7 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
 │  ┌──────────────────────────▼───────────────────────────────┐  │
 │  │ Android ネイティブ連携（Android 標準 SDK クリーン実装）   │  │
 │  │  ・KuCodeDocumentsProvider (Android Files → /workspace)  │  │
-│  │  ・LocalDiagnosticsServer + DiagnosticsRunner (トークン認証)│ │
+│  │  ・LocalDiagnosticsServer + Flight Recorder (OTLP/トークン認証)│ │
 │  │  ・ServerKeepAliveService (specialUse / START_NOT_STICKY)│  │
 │  └──────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────┘
@@ -73,7 +73,7 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
 
 ## 3. ディレクトリ構成
 
-設計判断の背景・代替案・トレードオフは [`docs/adr/`](docs/adr/README.md)（ADR-0001〜0011）を参照。
+設計判断の背景・代替案・トレードオフは [`docs/adr/`](docs/adr/README.md)（ADR-0001〜0014）を参照。
 
 ```text
 .
@@ -82,12 +82,14 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
 ├── LICENSE
 ├── THIRD_PARTY_NOTICES.md
 ├── LICENSES/                             # 同梱 OSS ライセンス全文（ビルド時に APK へ自動同期）
-├── docs/adr/                             # Architecture Decision Records (ADR-0001〜0011)
+├── docs/adr/                             # Architecture Decision Records (ADR-0001〜0014)
 ├── .github/workflows/ci.yml              # NDK proot + Debian rootfs + openvscode-server 同梱 APK ビルド & 検証
 ├── scripts/
 │   ├── build-proot-android.sh            # Android NDK で 16KB 対応 libproot.so / libproot-loader.so をビルド
-│   └── fetch-runtime-assets.sh           # Debian minimal rootfs (digest ピン留め) + openvscode-server + debian-manifest.txt
-├── tests/                                # Node.js テスト（runtime-probes / kucode-tools 拡張 / ACP v1 プロトコル）
+│   ├── fetch-runtime-assets.sh           # Debian minimal rootfs (digest ピン留め) + openvscode-server + debian-manifest.txt
+│   ├── aura-real-device-verify.sh        # XREAL AURA 実機セルフホスト統合検証ハーネス
+│   └── otlp-triage.mjs                   # Flight Recorder / OTLP 読み取り専用トリアージ CLI
+├── tests/                                # Node.js / Python テスト & Clean-Room Oracle スイート
 └── android/
     ├── gradlew / gradle/wrapper/         # Gradle 8.11.1 Wrapper
     ├── settings.gradle.kts               # rootProject.name = "KuCode"
@@ -100,7 +102,8 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
             │   ├── AndroidManifest.xml
             │   ├── assets/
             │   │   ├── boot.html
-            │   │   ├── runtime-probes.cjs
+            │   │   ├── kucode-cli.cjs    # /usr/local/bin/kucode (android / sdk / doctor / logs / build)
+            │   │   ├── kucode-android/   # Android 開発連携拡張
             │   │   ├── kucode-tools/     # 内蔵拡張 (extension.js / acp-client.js / acp-webview.js / package.json / icon.svg)
             │   │   └── runtime/          # CI/スクリプトで .tgz & debian-manifest.txt を配置
             │   ├── jniLibs/arm64-v8a/    # CI/スクリプトで libproot*.so を配置
@@ -120,9 +123,10 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
             │       ├── KuCodeDocumentsProvider.kt
             │       ├── VsCodeExtensionAsset.kt
             │       ├── LocalDiagnosticsServer.kt
-            │       ├── DiagnosticsRunner.kt
             │       ├── SessionTelemetryManager.kt
             │       ├── SessionLogStore.kt
+            │       ├── OtlpJsonSerializer.kt
+            │       ├── OtlpOutboxExporter.kt
             │       ├── LogRedactor.kt
             │       ├── HardwareShortcutRouter.kt
             │       ├── BootHostBridge.kt
@@ -146,7 +150,7 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
 
 ## 5. 次期仕様：AURAセルフホスト（Accepted / 実機受け入れ未完了）
 
-本節は2026-11-25確定の次期規範仕様。第1〜4節はv0.9.1時点の実装ベースラインであり、矛盾する場合は次期開発に本節を優先する。詳細な理由・非ゴールは [ADR-0012](docs/adr/0012-aura-self-host-standard-linux.md)、進捗は [Epic #17](https://github.com/koduki/kucode/issues/17) を参照。
+本節は2026-11-25確定の次期規範仕様。第1〜4節はv0.9.1時点の実装ベースラインであり、矛盾する場合は次期開発に本節を優先する。詳細な理由・非ゴールは [ADR-0012](docs/adr/0012-aura-self-host-standard-linux.md)〜[ADR-0014](docs/adr/0014-unified-observability-cli-and-verify-harness.md)、進捗は [Epic #17](https://github.com/koduki/kucode/issues/17) を参照。
 
 ### 5.1 スコープと責務
 
@@ -173,7 +177,7 @@ v0.10.6以降は`REQUEST_INSTALL_PACKAGES`権限を持たず、`PackageInstaller
 
 ### 5.4 ビルド・配布・観測
 
-GitHub Releasesの固定資産（PRoot/loader、Debian seed、OpenVSCode、ライセンス）を検証・キャッシュしてCIと端末で同じGradleパッケージング経路を使う。資産生成は別責務。ストア対応は非ゴール。SDKの具体バージョンは実機互換性確認後に固定。Flight RecorderにビルドID/時間/終了コード、CPU/PSS/thermal/ストレージ/終了理由を取得可能な範囲で追加する。未取得はunknown、独自スケジューラなし。
+GitHub Releasesの固定資産（PRoot/loader、Debian seed、OpenVSCode、ライセンス）を検証・キャッシュしてCIと端末で同じGradleパッケージング経路を使う。資産生成は別責務。ストア対応は非ゴール。SDKの具体バージョンは実機互換性確認後に固定。観測性はFlight Recorder + OpenTelemetry（`SessionTelemetryManager` / `SessionLogStore` / `OtlpJsonSerializer` / `OtlpOutboxExporter`）に一本化し、ゲストからは`kucode doctor`および`kucode logs <list|show|export|otlp-flush>`、トリアージからは`scripts/otlp-triage.mjs`で参照する（[ADR-0013](docs/adr/0013-otel-flight-recorder-and-opt-in-otlp-export.md)、[ADR-0014](docs/adr/0014-unified-observability-cli-and-verify-harness.md)）。Flight RecorderにビルドID/時間/終了コード、CPU/PSS/thermal/ストレージ/終了理由を取得可能な範囲で記録し、未取得はunknown、独自スケジューラなしとする。
 
 ### 5.5 受け入れ条件（全必須項目をAURA実機で検証）
 

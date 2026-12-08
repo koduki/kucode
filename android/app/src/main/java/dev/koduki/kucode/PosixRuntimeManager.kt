@@ -19,7 +19,7 @@ import kotlin.coroutines.cancellation.CancellationException
 /**
  * Facade coordinating the embedded PRoot + Debian minimal + openvscode-server lifecycle on-device
  * by composing focused pure-JVM components:
- * - [RuntimeStatusStore]: atomic status snapshots & bounded log ring buffer
+ * - [RuntimeStatusStore]: atomic lock-free status snapshots
  * - [RuntimeInstaller]: atomic rootfs extraction, rollback/commit, and Machine settings merge
  * - [OpenVsCodeLauncher]: PRoot server launch, seccomp retry, log redaction, and health check
  * - [PosixShellExecutor]: non-PTY POSIX shell execution fallback with timeout & cancellation
@@ -109,7 +109,6 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
     )
 
     private fun appendUnifiedLog(rawLine: String) {
-        statusStore.appendLog(rawLine)
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) return
         val source = if (trimmed.startsWith("[runtime]") || trimmed.startsWith("[error]")) {
@@ -184,8 +183,6 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
     private var hostActions: HostActions? = null
 
     private val diagnosticsServer = LocalDiagnosticsServer(
-        onRunDiagnostics = { DiagnosticsRunner.collect(appContext, this) },
-        onGetLogs = { getLogsText() },
         onCopyToClipboard = { text -> hostActions?.onCopyToClipboard?.invoke(text) ?: false },
         onReadFromClipboard = { hostActions?.onReadFromClipboard?.invoke() },
         onOpenExternalUrl = { url -> openExternalUrlViaHost(url) },
@@ -356,12 +353,6 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
     }
 
     fun editorLaunchUrl(): String? = statusStore.editorLaunchUrl()
-
-    fun getLogsText(): String = statusStore.getLogsText()
-
-    fun clearLogs() {
-        statusStore.clearLogs()
-    }
 
     fun startIfNeeded() {
         telemetry.ensureSessionActive("start_if_needed")

@@ -15,6 +15,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -500,6 +501,15 @@ class SessionLogStore(
     private val lock = ReentrantLock()
     private val sessionsRootDir: File get() = File(diagnosticsRootDir, "sessions")
     private var active: ActiveSessionHandle? = null
+    private val historicalSessionsById = LinkedHashMap<String, SessionSummary>()
+    private val historicalJsonBySummary = HashMap<SessionSummary, JSONObject>()
+    private val cachedSessionsJson = AtomicReference(
+        formatSessionsListJson(emptyList(), null),
+    )
+
+    init {
+        seedCachedSessionsFromDiskIfPresent()
+    }
 
     val latestAiReportFile: File get() = File(diagnosticsRootDir, "latest-ai-report.md")
     val previousAbnormalReportFile: File get() = File(diagnosticsRootDir, "previous-abnormal-ai-report.md")
@@ -507,6 +517,12 @@ class SessionLogStore(
     fun currentSessionId(): String? = lock.withLock { active?.summary?.sessionId }
 
     fun currentSummary(): SessionSummary? = lock.withLock { active?.summary?.copy(isCurrentSession = true) }
+
+    /**
+     * Returns the latest immutable sessions list JSON snapshot without acquiring [lock] or
+     * performing any filesystem directory scan (safe for synchronous UI / JavaBridge readers).
+     */
+    fun listSessionsSnapshotJson(): String = cachedSessionsJson.get()
 
     fun currentTraceParent(): String? = lock.withLock {
         val summary = active?.summary ?: return null
@@ -545,6 +561,13 @@ class SessionLogStore(
                 SessionSummary.fromJsonObject(JSONObject(metaFile.readText(Charsets.UTF_8)))
             }.getOrNull() ?: return@mapNotNull null
             dir to summary
+        }
+
+        historicalSessionsById.clear()
+        for ((dir, rawSummary) in loaded) {
+            if (active?.dir != dir) {
+                historicalSessionsById[dir.name] = rawSummary.copy(isCurrentSession = false)
+            }
         }
 
         // Track consumed (pid, timestampMs) exit records so PID wraparound cannot double-attribute exits
@@ -644,6 +667,7 @@ class SessionLogStore(
                 isCurrentSession = false,
             )
             writeSummaryAtomically(dir, updatedSummary)
+            historicalSessionsById[dir.name] = updatedSummary
             reconciled.add(updatedSummary)
 
             runCatching {
@@ -657,6 +681,7 @@ class SessionLogStore(
             }
         }
         pruneOldSessionsLocked()
+        refreshCachedSessionsJsonLocked()
         return reconciled
     }
 
@@ -669,6 +694,7 @@ class SessionLogStore(
                 return existing.summary.copy(isCurrentSession = true)
             }
             existing.closeStreams()
+            historicalSessionsById[existing.dir.name] = existing.summary.copy(isCurrentSession = false)
             active = null
         }
 
@@ -732,6 +758,7 @@ class SessionLogStore(
             lastMetaPersistMs = now,
         )
         active = handle
+        historicalSessionsById.remove(dir.name)
         writeSummaryAtomically(dir, summary)
         pruneOldSessionsLocked()
 
@@ -767,6 +794,7 @@ class SessionLogStore(
                 forceMetaPersist = true,
             )
         }
+        refreshCachedSessionsJsonLocked()
         refreshLatestAiReportLocked()
         return handle.summary.copy(isCurrentSession = true)
     }
@@ -956,6 +984,7 @@ class SessionLogStore(
         handle.summary = updated
         handle.lastMetaPersistMs = now
         writeSummaryAtomically(handle.dir, updated)
+        refreshCachedSessionsJsonLocked()
     }
 
     fun recordMetric(snapshot: MetricSnapshot) = lock.withLock {
@@ -986,6 +1015,7 @@ class SessionLogStore(
             handle.summary = handle.summary.copy(updatedAtMs = now)
             handle.lastMetaPersistMs = now
             writeSummaryAtomically(handle.dir, handle.summary)
+            refreshCachedSessionsJsonLocked()
         }
     }
 
@@ -1164,28 +1194,13 @@ class SessionLogStore(
             }.getOrNull() ?: continue
             result.add(parsed)
         }
-        result.sortWith(
-            compareByDescending<SessionSummary> { it.isCurrentSession }
-                .thenByDescending { it.startedAtMs }
-                .thenByDescending { it.updatedAtMs }
-                .thenByDescending { it.sessionId },
-        )
+        result.sortWith(SESSION_SUMMARY_COMPARATOR)
         return result
     }
 
-    fun listSessionsJson(): String {
+    fun listSessionsJson(): String = lock.withLock {
         val sessions = listSessions()
-        val arr = JSONArray()
-        for (s in sessions) {
-            arr.put(s.toJsonObject())
-        }
-        val prevAbnormal = sessions.firstOrNull { !it.isCurrentSession && it.status == SessionStatus.ENDED_ABNORMALLY }
-        return JSONObject()
-            .put("schemaVersion", SCHEMA_VERSION)
-            .put("currentSessionId", currentSessionId() ?: JSONObject.NULL)
-            .put("previousAbnormalSessionId", prevAbnormal?.sessionId ?: JSONObject.NULL)
-            .put("sessions", arr)
-            .toString(2)
+        formatSessionsListJson(sessions, active?.summary?.sessionId)
     }
 
     /**
@@ -1490,6 +1505,7 @@ class SessionLogStore(
             handle.lastMetaPersistMs = now
             writeSummaryAtomically(handle.dir, updated)
         }
+        refreshCachedSessionsJsonLocked()
     }
 
     private fun rotateTailIfNeeded(handle: ActiveSessionHandle, incomingBytes: Int) {
@@ -1554,7 +1570,9 @@ class SessionLogStore(
             }
         }
         active = null
+        historicalSessionsById[handle.dir.name] = finalSummary
         pruneOldSessionsLocked()
+        runCatching { refreshCachedSessionsJsonLocked() }
     }
 
     private fun refreshLatestAiReportLocked() {
@@ -2027,8 +2045,65 @@ class SessionLogStore(
         if (dirs.size > keepLimit) {
             for (stale in dirs.drop(keepLimit)) {
                 runCatching { deleteTreeNoFollow(stale) }
+                historicalSessionsById.remove(stale.name)
             }
         }
+    }
+
+    private fun seedCachedSessionsFromDiskIfPresent() = lock.withLock {
+        val root = sessionsRootDir
+        if (!Files.isDirectory(root.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return@withLock
+        }
+        val dirs = root.listFiles()
+            ?.filter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        for (dir in dirs) {
+            val metaFile = File(dir, FILE_META)
+            if (!Files.isRegularFile(metaFile.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+            val parsed = runCatching {
+                SessionSummary.fromJsonObject(JSONObject(metaFile.readText(Charsets.UTF_8)), isCurrent = false)
+            }.getOrNull() ?: continue
+            historicalSessionsById[dir.name] = parsed
+        }
+        refreshCachedSessionsJsonLocked()
+    }
+
+    private fun refreshCachedSessionsJsonLocked() {
+        val activeDirName = active?.dir?.name
+        val currentSummary = active?.summary?.copy(isCurrentSession = true)
+        val currentId = currentSummary?.sessionId
+        val all = ArrayList<SessionSummary>(historicalSessionsById.size + 1)
+        if (currentSummary != null) {
+            all.add(currentSummary)
+        }
+        for ((dirName, summary) in historicalSessionsById) {
+            if (dirName != activeDirName) {
+                all.add(summary)
+            }
+        }
+        all.sortWith(SESSION_SUMMARY_COMPARATOR)
+        val keepSet = HashSet<SessionSummary>(historicalSessionsById.values)
+        historicalJsonBySummary.keys.retainAll(keepSet)
+
+        val arr = JSONArray()
+        for (s in all) {
+            val obj = if (s.isCurrentSession) {
+                s.toJsonObject()
+            } else {
+                historicalJsonBySummary.getOrPut(s) { s.toJsonObject() }
+            }
+            arr.put(obj)
+        }
+        val prevAbnormal = all.firstOrNull { !it.isCurrentSession && it.status == SessionStatus.ENDED_ABNORMALLY }
+        val json = JSONObject()
+            .put("schemaVersion", SCHEMA_VERSION)
+            .put("currentSessionId", currentId ?: JSONObject.NULL)
+            .put("previousAbnormalSessionId", prevAbnormal?.sessionId ?: JSONObject.NULL)
+            .put("sessions", arr)
+            .toString(2)
+        cachedSessionsJson.set(json)
     }
 
     private fun ensureRootDirectories() {
@@ -2057,6 +2132,28 @@ class SessionLogStore(
     companion object {
         const val SCHEMA_VERSION = "kucode-session-v1"
         const val ROOT_SPAN_NAME = "kucode.session"
+
+        private val SESSION_SUMMARY_COMPARATOR = compareByDescending<SessionSummary> { it.isCurrentSession }
+            .thenByDescending { it.startedAtMs }
+            .thenByDescending { it.updatedAtMs }
+            .thenByDescending { it.sessionId }
+
+        private fun formatSessionsListJson(
+            sessions: List<SessionSummary>,
+            currentId: String?,
+        ): String {
+            val arr = JSONArray()
+            for (s in sessions) {
+                arr.put(s.toJsonObject())
+            }
+            val prevAbnormal = sessions.firstOrNull { !it.isCurrentSession && it.status == SessionStatus.ENDED_ABNORMALLY }
+            return JSONObject()
+                .put("schemaVersion", SCHEMA_VERSION)
+                .put("currentSessionId", currentId ?: JSONObject.NULL)
+                .put("previousAbnormalSessionId", prevAbnormal?.sessionId ?: JSONObject.NULL)
+                .put("sessions", arr)
+                .toString(2)
+        }
 
         const val DEFAULT_MAX_SESSIONS = 20
         const val DEFAULT_MAX_HEAD_EVENTS = 250

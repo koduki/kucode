@@ -8,7 +8,6 @@ import dev.koduki.kucode.OtlpConfigStore
 import dev.koduki.kucode.OtlpJsonSerializer
 import dev.koduki.kucode.OtlpOutboxExporter
 import dev.koduki.kucode.OtlpSecretCipher
-import dev.koduki.kucode.PosixRuntimeConfig
 import dev.koduki.kucode.SessionLogStore
 import org.json.JSONObject
 import org.junit.After
@@ -30,12 +29,13 @@ import java.net.Socket
 import java.net.URL
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 /**
  * Clean-room spec-derived medium integration oracle tests for Issue #36.
  *
  * Covers AC-7 (live loopback LocalDiagnosticsServer + loopback OTLP collector E2E)
- * and AC-8 (generated kucode-logs CLI E2E).
+ * and AC-8 (kucode-cli.cjs logs E2E).
  */
 @Category(MediumTest::class)
 class OtelFlightRecorderMediumOracleTest {
@@ -270,8 +270,6 @@ class OtelFlightRecorderMediumOracleTest {
             )
 
             server = LocalDiagnosticsServer(
-                onRunDiagnostics = { "ok" },
-                onGetLogs = { "ok" },
                 onCopyToClipboard = { true },
                 onListSessions = { store.listSessionsJson() },
                 onGetSessionBundle = { selector, format -> store.renderSessionBundle(selector, format) },
@@ -492,8 +490,6 @@ class OtelFlightRecorderMediumOracleTest {
             )
 
             server = LocalDiagnosticsServer(
-                onRunDiagnostics = { "ok" },
-                onGetLogs = { "ok" },
                 onCopyToClipboard = { true },
                 onListSessions = { store.listSessionsJson() },
                 onGetSessionBundle = { selector, format -> store.renderSessionBundle(selector, format) },
@@ -505,19 +501,43 @@ class OtelFlightRecorderMediumOracleTest {
             )
             val port = server.start()
 
-            val scripts = PosixRuntimeConfig.buildHostCliHelperScripts()
-            val logsScript = File(dir, "kucode-logs").apply { writeText(scripts.getValue("kucode-logs")) }
+            val kucodeCli = listOf(
+                File("src/main/assets/kucode-cli.cjs"),
+                File("app/src/main/assets/kucode-cli.cjs"),
+                File("android/app/src/main/assets/kucode-cli.cjs"),
+            ).firstOrNull { it.isFile }
+                ?: throw AssertionError("Could not locate kucode-cli.cjs from user.dir=${System.getProperty("user.dir")}")
 
             fun runLogsCli(cwd: File, vararg args: String): Pair<Int, String> {
-                val proc = ProcessBuilder("node", logsScript.absolutePath, *args).apply {
+                val proc = ProcessBuilder("node", kucodeCli.absolutePath, "logs", *args).apply {
                     directory(cwd)
                     environment()["KUCODE_ADMIN_PORT"] = port.toString()
                     environment()["KUCODE_ADMIN_TOKEN"] = server.authToken
                 }.start()
-                val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-                val err = proc.errorStream.bufferedReader(Charsets.UTF_8).readText()
-                val rc = proc.waitFor()
-                return rc to (if (rc == 0) out else "$out\n$err")
+                var wasInterrupted = Thread.interrupted()
+                return try {
+                    runCatching { proc.outputStream.close() }
+                    val out = proc.inputStream.use { it.bufferedReader(Charsets.UTF_8).readText() }
+                    val err = proc.errorStream.use { it.bufferedReader(Charsets.UTF_8).readText() }
+                    val finished = try {
+                        proc.waitFor(10, TimeUnit.SECONDS)
+                    } catch (_: InterruptedException) {
+                        wasInterrupted = true
+                        false
+                    }
+                    if (!finished) {
+                        runCatching { proc.destroyForcibly() }
+                        return 124 to "$out\n$err\nTimed out"
+                    }
+                    val rc = proc.exitValue()
+                    rc to (if (rc == 0) out else "$out\n$err")
+                } finally {
+                    runCatching { proc.outputStream.close() }
+                    runCatching { proc.inputStream.close() }
+                    runCatching { proc.errorStream.close() }
+                    if (proc.isAlive) runCatching { proc.destroyForcibly() }
+                    if (wasInterrupted) Thread.currentThread().interrupt()
+                }
             }
 
             // 1. kucode-logs show current --otlp (default summary-and-errors omits INFO)

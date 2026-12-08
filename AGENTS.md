@@ -5,7 +5,7 @@
 ## 1. Repository Map (Progressive Disclosure)
 - Product overview & architecture: `README.md`
 - Normative spec (Section 5 supersedes v0.9.1 baseline): `spec.md`
-- Architecture Decision Records (ADR-0001..0012): `docs/adr/README.md`
+- Architecture Decision Records (ADR-0001..0014): `docs/adr/README.md`
 - AURA real-device acceptance & CLI contracts: `docs/aura-self-host-acceptance.md`
 - Runtime asset supply-chain lock (pinned SHA-256): `runtime-assets.lock.json`
 - End-to-end autonomous workflow (`/ship`): `.agents/skills/ship/SKILL.md` (Core locked by `.agents/karakuri.lock.json` from `koduki/karakuri-harness`; configured by `.agents/ship.config.json`)
@@ -24,7 +24,7 @@
 ## 3. Fast Local Verification Commands
 1. Non-ignorable guards: `node scripts/guards/run-all-guards.mjs`
 2. Clean-room oracle suites: `node scripts/guards/run-oracle-tests.mjs`
-3. Syntax checks: `bash -n scripts/*.sh .githooks/pre-commit && node --check android/app/src/main/assets/kucode-cli.cjs android/app/src/main/assets/runtime-probes.cjs android/app/src/main/assets/kucode-android/extension.js android/app/src/main/assets/kucode-tools/extension.js android/app/src/main/assets/kucode-tools/acp-client.js android/app/src/main/assets/kucode-tools/acp-webview.js`
+3. Syntax checks: `bash -n scripts/*.sh .githooks/pre-commit && node --check scripts/otlp-triage.mjs scripts/aura-verify-report.mjs android/app/src/main/assets/kucode-cli.cjs android/app/src/main/assets/kucode-android/extension.js android/app/src/main/assets/kucode-tools/extension.js android/app/src/main/assets/kucode-tools/acp-client.js android/app/src/main/assets/kucode-tools/acp-webview.js`
 4. Python & Node tests: `python3 -m unittest discover -s tests -p test_runtime_assets.py -v && node --test tests/*.test.cjs`
 5. Android JVM tests (when Android SDK is present): `cd android && ./gradlew :app:testDebugUnitTest :app:testDebugMediumUnitTest :app:testReleaseUnitTest`
 

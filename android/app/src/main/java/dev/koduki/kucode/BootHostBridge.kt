@@ -12,7 +12,7 @@ import java.util.Locale
 /**
  * Minimal, strictly non-blocking JS bridge exposed ONLY on `boot.html`
  * (never attached to the editor WebView).
- * Long-running operations (diagnostics, session report rendering/export, fallback POSIX CLI)
+ * Long-running operations (session report rendering/export, fallback POSIX CLI)
  * run on [Dispatchers.IO] and report back via callbacks so WebView's JavaBridge thread never ANRs.
  */
 class BootHostBridge(
@@ -24,7 +24,6 @@ class BootHostBridge(
     private val onOpenNotificationSettings: () -> Unit = {},
     private val onOpenBatterySettings: () -> Unit = {},
     private val onCopyToClipboard: (text: String) -> Boolean,
-    private val onDiagnosticsCompleted: (reportText: String) -> Unit,
     private val onCommandCompleted: (command: String, resultJson: String) -> Unit,
     private val onSessionReportLoaded: (selector: String, format: String, content: String) -> Unit = { _, _, _ -> },
     private val onSessionExported: (message: String) -> Unit = {},
@@ -39,14 +38,6 @@ class BootHostBridge(
 
     @JavascriptInterface
     fun getStatus(): String = runtimeManager.getStatus().toJsonString()
-
-    @JavascriptInterface
-    fun getLogs(): String = runtimeManager.getLogsText()
-
-    @JavascriptInterface
-    fun clearLogs() {
-        runtimeManager.clearLogs()
-    }
 
     @JavascriptInterface
     fun restartServer() {
@@ -90,7 +81,7 @@ class BootHostBridge(
     fun copyToClipboard(text: String): Boolean = onCopyToClipboard(text)
 
     @JavascriptInterface
-    fun listSessions(): String = telemetryManager.listSessionsJson()
+    fun listSessions(): String = telemetryManager.listSessionsSnapshotJson()
 
     @JavascriptInterface
     fun loadSessionReport(selector: String, format: String) {
@@ -170,20 +161,6 @@ class BootHostBridge(
             } catch (e: Exception) {
                 onSessionExported("Diagnostic export failed: ${e.message}")
             }
-        }
-    }
-
-    @JavascriptInterface
-    fun startDiagnostics() {
-        scope.launch {
-            val report = try {
-                DiagnosticsRunner.collect(context, runtimeManager)
-            } catch (cancel: kotlin.coroutines.cancellation.CancellationException) {
-                throw cancel
-            } catch (e: Exception) {
-                "Diagnostics Error: ${e.message}"
-            }
-            onDiagnosticsCompleted(report)
         }
     }
 

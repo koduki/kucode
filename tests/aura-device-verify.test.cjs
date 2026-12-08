@@ -314,10 +314,12 @@ exit 1
   }
 });
 
-test('aura-real-device-verify.sh enforces stale-APK guards and telemetry env isolation across verify/e2e/language scripts', () => {
+test('aura-real-device-verify.sh enforces stale-APK guards, telemetry env isolation, and embedded languages/observability/arm64-probe phases', () => {
   const verifySrc = fs.readFileSync(VERIFY_SCRIPT, 'utf8');
-  const e2eSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'aura-self-host-e2e.sh'), 'utf8');
-  const langSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'aura-language-smoke.sh'), 'utf8');
+
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, 'scripts', 'aura-self-host-e2e.sh')), false);
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, 'scripts', 'aura-language-smoke.sh')), false);
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, 'scripts', 'probe-android-arm64.sh')), false);
 
   assert.match(verifySrc, /^BUILD_GRADLE_FAILED=false$/m);
   assert.match(verifySrc, /BUILD_GRADLE_FAILED=true/);
@@ -336,20 +338,21 @@ test('aura-real-device-verify.sh enforces stale-APK guards and telemetry env iso
   assert.match(verifySrc, /newer_android_source/);
   assert.match(verifySrc, /-path "\$ROOT\/android\/app\/src\/main\/assets\/runtime" -prune/);
   assert.match(verifySrc, /-newer "\$BUILT_APK"/);
+  assert.match(verifySrc, /import venv, ensurepip/);
+  assert.match(verifySrc, /python\\tNOT RUN\\t0/);
+  assert.match(verifySrc, /kucode logs list --json/);
+  assert.match(verifySrc, /kucode logs show latest --ai --summary/);
+  assert.match(verifySrc, /kucode doctor --json/);
+  assert.equal(verifySrc.includes('kucode-logs'), false);
   assert.doesNotMatch(verifySrc, new RegExp('--disable-' + 'workspace-trust'));
 
-  assert.match(
-    e2eSrc,
-    /env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node --test tests\/\*\.test\.cjs/,
-  );
-  assert.match(langSrc, /import venv, ensurepip/);
-  assert.match(langSrc, /python\\tNOT RUN\\t0/);
-
-  // Behavioral check: reused --out dir with prior gradle-build-and-tests=FAIL refuses --interactive-install
+  // Behavioral check: reused --out dir with prior gradle-build-and-tests=FAIL refuses --interactive-install,
+  // and --phase observability writes flight-recorder-sessions.json, flight-recorder-latest-ai.md & logs/kucode-doctor.json
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-aura-stale-guard-'));
   try {
     const binDir = path.join(tmp, 'bin');
     const outDir = path.join(tmp, 'out-prior-fail');
+    const outObs = path.join(tmp, 'out-obs');
     const callLog = path.join(tmp, 'kucode-calls.log');
     const fakeApk = path.join(tmp, 'app-debug.apk');
 
@@ -373,6 +376,18 @@ echo "$*" >> "${callLog}"
 if [[ "$1" == "android" && "$2" == "install" && "$3" == "/etc/hosts" ]]; then
   echo '{"version":1,"state":"failed","message":"Path outside allowed roots"}'
   exit 1
+fi
+if [[ "$1" == "logs" && "$2" == "list" ]]; then
+  echo '{"schemaVersion":"kucode-session-v1","sessions":[]}'
+  exit 0
+fi
+if [[ "$1" == "logs" && "$2" == "show" ]]; then
+  echo '# KuCode AI Report'
+  exit 0
+fi
+if [[ "$1" == "doctor" ]]; then
+  echo '{"version":1,"ok":true,"summary":{"pass":1,"fail":0,"notRun":0},"checks":[]}'
+  exit 0
 fi
 echo '{"version":1,"state":"manual_install_required"}'
 exit 0
@@ -398,10 +413,18 @@ exit 0
     assert.equal(bridgeChk?.status, 'NOT RUN');
     assert.match(bridgeChk?.detail || '', /Gradle build\/tests failed/);
     assert.doesNotMatch(fs.readFileSync(callLog, 'utf8'), /android install .*app-debug\.apk/);
+
+    fs.writeFileSync(callLog, '', 'utf8');
+    const obsRes = spawnSync(
+      'bash',
+      [VERIFY_SCRIPT, '--phase', 'observability', '--out', outObs],
+      { cwd: REPO_ROOT, env, encoding: 'utf8' },
+    );
+    assert.equal(obsRes.status, 0, obsRes.stderr);
+    assert.equal(fs.existsSync(path.join(outObs, 'logs', 'kucode-doctor.json')), true);
+    const obsRep = JSON.parse(fs.readFileSync(path.join(outObs, 'results.json'), 'utf8'));
+    assert.equal(obsRep.checks.find((c) => c.id === 'flight-recorder-export')?.status, 'PASS');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
-
-
-

@@ -525,7 +525,7 @@ test('Codex PR gate verdict halts auto-merge on timeout or Plus quota limit and 
 });
 
 test('Flight Recorder analyzer parses both session directories and exported KuCode AI Markdown bundles', async () => {
-  const { analyzeSessionDir, parseKuCodeAiMarkdownBundle } = await import('../.agents/skills/ship/scripts/analyze-flight-recorder.mjs');
+  const { analyzeSessionDir, parseKuCodeAiMarkdownBundle } = await import('../scripts/otlp-triage.mjs');
   const tmp = makeTempDir('kucode-flight-recorder-');
   try {
     fs.writeFileSync(path.join(tmp, 'meta.json'), JSON.stringify({

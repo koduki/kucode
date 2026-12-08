@@ -452,6 +452,11 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
         }
     }
 
+    /**
+     * Lock-free, non-blocking sessions snapshot JSON safe for synchronous WebView `@JavascriptInterface` readers.
+     */
+    fun listSessionsSnapshotJson(): String = store.listSessionsSnapshotJson()
+
     fun listSessionsJson(): String {
         awaitInitialReconcile()
         return store.listSessionsJson()

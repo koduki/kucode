@@ -133,16 +133,15 @@ jobs:
           rm -f "$archive"
           "$server/node" scripts/guards/run-all-guards.mjs
           "$server/node" scripts/guards/run-oracle-tests.mjs
-          "$server/node" --check android/app/src/main/assets/runtime-probes.cjs
-          bash -n scripts/probe-android-arm64.sh scripts/aura-language-smoke.sh scripts/aura-self-host-e2e.sh
+          bash -n scripts/aura-real-device-verify.sh .githooks/pre-commit
+          "$server/node" --check scripts/otlp-triage.mjs scripts/aura-verify-report.mjs
           "$server/node" --check android/app/src/main/assets/kucode-cli.cjs
           "$server/node" --check android/app/src/main/assets/kucode-android/extension.js
-          "$server/node" --test tests/kucode-android.test.cjs tests/agentic-harness.test.cjs
+          "$server/node" --test tests/kucode-android.test.cjs tests/agentic-harness.test.cjs tests/aura-device-verify.test.cjs
           "$server/node" --check android/app/src/main/assets/kucode-tools/extension.js
           "$server/node" --check android/app/src/main/assets/kucode-tools/acp-client.js
           "$server/node" --check android/app/src/main/assets/kucode-tools/acp-webview.js
           KUCODE_NATIVE_MODULES="$server/node_modules" "$server/node" --test \
-            tests/runtime-probes.test.cjs \
             tests/kucode-extension.test.cjs \
             tests/kucode-acp.test.cjs
 
@@ -195,7 +194,6 @@ jobs:
           RELEASE_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ls -lh "$APK" "$RELEASE_APK"
           for target_apk in "$APK" "$RELEASE_APK"; do
-            unzip -p "$target_apk" assets/runtime-probes.cjs | cmp - android/app/src/main/assets/runtime-probes.cjs
             unzip -p "$target_apk" assets/kucode-cli.cjs | cmp - android/app/src/main/assets/kucode-cli.cjs
             unzip -p "$target_apk" assets/kucode-android/extension.js | cmp - android/app/src/main/assets/kucode-android/extension.js
             unzip -p "$target_apk" assets/kucode-android/package.json | cmp - android/app/src/main/assets/kucode-android/package.json

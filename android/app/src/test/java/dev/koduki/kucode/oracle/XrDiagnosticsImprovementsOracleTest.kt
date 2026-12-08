@@ -1,6 +1,5 @@
 package dev.koduki.kucode.oracle
 
-import dev.koduki.kucode.DiagnosticsRunner
 import dev.koduki.kucode.LocalDiagnosticsServer
 import dev.koduki.kucode.LogRedactor
 import dev.koduki.kucode.OtlpJsonSerializer
@@ -28,7 +27,6 @@ import java.io.InputStreamReader
 import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -193,8 +191,6 @@ class XrDiagnosticsImprovementsOracleTest {
         val batterySettingsCalls = AtomicInteger(0)
         val auditRecords = CopyOnWriteArrayList<String>()
         val server = LocalDiagnosticsServer(
-            onRunDiagnostics = { "ok" },
-            onGetLogs = { "ok" },
             onCopyToClipboard = { true },
             onAuditRequest = { method, path, status, _, detail ->
                 auditRecords.add("$method|$path|$status|$detail")
@@ -439,82 +435,6 @@ class XrDiagnosticsImprovementsOracleTest {
         statusStore.setEditorWorkspaceQuery("folder=/workspace/../escape&tkn=leak")
         assertEquals("http://127.0.0.1:18765/?folder=/workspace", statusStore.snapshot(true).serverUrl)
         assertEquals("http://127.0.0.1:18765/?folder=/workspace&tkn=tok_ws", statusStore.editorLaunchUrl())
-    }
-
-    @Test
-    fun ac5_diagnosticsRunnerBatchedProbesAndPreservedHelpers() {
-        // [AC-5] Existing helper signatures remain intact
-        val nativeCmd = DiagnosticsRunner.nativeProbeCommand("pty", "console.log(1)")
-        assertTrue(nativeCmd.contains("pty"))
-        val httpsCmd = DiagnosticsRunner.httpsSystemCaProbeCommand("https://example.com/", nodeBin = "node")
-        assertTrue(httpsCmd.contains("https://example.com/"))
-        val netChecks = DiagnosticsRunner.networkChecks()
-        assertTrue(netChecks.isNotEmpty())
-        val exchangeId = UUID.randomUUID()
-        val exchangeCmd = DiagnosticsRunner.fileExchangeCommand(".", exchangeId)
-        assertTrue(exchangeCmd.contains(exchangeId.toString()))
-
-        val target = DiagnosticsRunner.BindMountTarget(File("/tmp/ws"), "/workspace")
-        assertEquals("/workspace", target.guestDir)
-
-        // [AC-5] Batched bind-mount command executes all entries without short-circuiting and parses exit codes
-        val tmpDir = Files.createTempDirectory("kucode-bm-oracle").toFile()
-        try {
-            val id0 = UUID.randomUUID()
-            val id1 = UUID.randomUUID()
-            val id2 = UUID.randomUUID()
-            val dir0 = File(tmpDir, "d0").apply { mkdirs() }
-            val dir1 = File(tmpDir, "d1").apply { mkdirs() }
-            val dir2 = File(tmpDir, "d2").apply { mkdirs() }
-            File(dir0, ".kucode-files-$id0").writeText("android-$id0")
-            File(dir1, ".kucode-files-$id1").writeText("wrong-content")
-            File(dir2, ".kucode-files-$id2").writeText("android-$id2")
-
-            val bmDelim = "__BM_ORACLE__"
-            val bmCmd = DiagnosticsRunner.batchedBindMountCommand(
-                listOf(
-                    dir0.absolutePath to id0,
-                    dir1.absolutePath to id1,
-                    dir2.absolutePath to id2,
-                ),
-                bmDelim,
-            )
-            val bmProc = ProcessBuilder("sh", "-c", bmCmd).redirectErrorStream(true).start()
-            val bmOut = bmProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            bmProc.waitFor()
-            val bmParsed = DiagnosticsRunner.parseBatchedBindMountOutput(bmOut, 3, bmDelim)
-            assertEquals(0, bmParsed[0])
-            assertNotEquals(0, bmParsed[1])
-            assertEquals(0, bmParsed[2])
-            assertEquals("guest-$id0", File(dir0, ".kucode-files-$id0").readText())
-            assertEquals("wrong-content", File(dir1, ".kucode-files-$id1").readText())
-            assertEquals("guest-$id2", File(dir2, ".kucode-files-$id2").readText())
-
-            // [AC-5] Batched shell checks run in isolated subshells so non-zero exit in middle check doesn't abort batch
-            val checks = listOf(
-                "Check CA" to "echo ca-ok",
-                "Check DNS" to "echo dns-fail >&2; exit 42",
-                "Check CLI" to "echo cli-ok",
-            )
-            val shDelim = "__SH_ORACLE__"
-            val shCmd = DiagnosticsRunner.batchedShellChecksCommand(checks, shDelim)
-            val shProc = ProcessBuilder("sh", "-c", shCmd).redirectErrorStream(true).start()
-            val shOut = shProc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            shProc.waitFor()
-            val items = DiagnosticsRunner.parseBatchedShellChecksOutput(shOut, checks, shDelim)
-            assertEquals(3, items.size)
-            assertEquals("Check CA", items[0].name)
-            assertTrue(items[0].ok)
-            assertTrue(items[0].detail.contains("ca-ok"))
-            assertEquals("Check DNS", items[1].name)
-            assertFalse(items[1].ok)
-            assertTrue(items[1].detail.contains("dns-fail"))
-            assertEquals("Check CLI", items[2].name)
-            assertTrue(items[2].ok)
-            assertTrue(items[2].detail.contains("cli-ok"))
-        } finally {
-            deleteTreeNoFollow(tmpDir)
-        }
     }
 
     @Test

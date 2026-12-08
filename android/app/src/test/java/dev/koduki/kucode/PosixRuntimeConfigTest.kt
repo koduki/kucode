@@ -111,7 +111,7 @@ class PosixRuntimeConfigTest {
 
     @Test
     fun buildMinimalVsCodeSettingsJson_setsOstHighContrastCursorZoomAndTerminalDom() {
-        assertEquals("0.11.0-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
+        assertEquals("0.12.0-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
         val json = JSONObject(PosixRuntimeConfig.buildMinimalVsCodeSettingsJson())
         assertEquals(false, json.getBoolean("editor.minimap.enabled"))
         assertEquals(false, json.getBoolean("breadcrumbs.enabled"))
@@ -252,8 +252,16 @@ class PosixRuntimeConfigTest {
     @Test
     fun buildHostCliHelperScriptsAndProfiles_includeAgyAndCopilotInstallersAndLocalBinPath() {
         val scripts = PosixRuntimeConfig.buildHostCliHelperScripts()
+        assertEquals(setOf("kucode-copy", "kucode-paste", "kucode-open", "xdg-open"), scripts.keys)
+        assertFalse(scripts.containsKey("kucode-logs"))
         assertFalse(scripts.containsKey("kucode-install-agy"))
         assertFalse(scripts.containsKey("kucode-install-copilot"))
+
+        val readme = PosixRuntimeConfig.buildWelcomeReadme()
+        assertTrue(readme.contains("kucode doctor"))
+        assertTrue(readme.contains("kucode logs list"))
+        assertTrue(readme.contains("kucode logs show prev"))
+        assertFalse(readme.contains("kucode-logs"))
 
         val agyFile = File("src/main/assets/helpers/kucode-install-agy")
         assertTrue("Expected bundled helper at ${agyFile.absolutePath}", agyFile.isFile)

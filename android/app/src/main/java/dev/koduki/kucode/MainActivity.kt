@@ -131,16 +131,6 @@ class MainActivity : AppCompatActivity() {
             onOpenNotificationSettings = { runOnUiThread { openNotificationPermissionSettings() } },
             onOpenBatterySettings = { runOnUiThread { openBatteryOptimizationSettings() } },
             onCopyToClipboard = { text -> copyTextToClipboard(text) },
-            onDiagnosticsCompleted = { report ->
-                runOnUiThread {
-                    if (!isDestroyed && ::bootView.isInitialized) {
-                        bootView.evaluateJavascript(
-                            "window.__onDiagnosticsResult && window.__onDiagnosticsResult(${JSONObject.quote(report)});",
-                            null,
-                        )
-                    }
-                }
-            },
             onCommandCompleted = { command, resultJson ->
                 runOnUiThread {
                     if (!isDestroyed && ::bootView.isInitialized) {

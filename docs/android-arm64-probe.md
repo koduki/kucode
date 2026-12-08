@@ -11,7 +11,7 @@ Candidate matrix (2026-11-25):
 Install SDK/JDK/Gradle using reviewed official distributions (or a reviewed ARM64 fallback), set ANDROID_HOME and optionally KUCODE_AAPT2 and KUCODE_GRADLE, then run inside AURA's Linux environment:
 
 ```bash
-bash scripts/probe-android-arm64.sh
+bash scripts/aura-real-device-verify.sh --phase arm64-probe
 ```
 
 The probe checks host ABI and actual ELF headers, compiles a resource-bearing Java app with AGP 9.5.1, runs a JVM test, produces a signed debug APK, verifies signature/alignment and records checksums and logs. The fixture is separate from production KuCode; successful results do not prove Kotlin/PRoot/native runtime packaging compatibility. Record AURA model, Android build, runtime version, SDK download provenance and exact tool hashes with the report. Redact credentials before sharing logs.

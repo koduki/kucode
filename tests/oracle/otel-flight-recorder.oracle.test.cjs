@@ -18,8 +18,8 @@ const ASSETS_DIR = path.join(REPO_ROOT, 'android/app/src/main/assets');
 const CLI_PATH = path.join(ASSETS_DIR, 'kucode-cli.cjs');
 const TOOLS_DIR = path.join(ASSETS_DIR, 'kucode-tools');
 const BOOT_HTML_PATH = path.join(ASSETS_DIR, 'boot.html');
-const ANALYZER_PATH = path.join(REPO_ROOT, '.agents/skills/ship/scripts/analyze-flight-recorder.mjs');
 const TRIAGE_CLI_PATH = path.join(REPO_ROOT, 'scripts/otlp-triage.mjs');
+const ANALYZER_PATH = TRIAGE_CLI_PATH;
 
 async function withLoopbackServer(handler, fn) {
   const server = http.createServer(handler);
@@ -651,7 +651,7 @@ test('[AC-11] boot.html provides otlp export format, opt-in OTLP settings contro
   });
 });
 
-test('[AC-13] analyze-flight-recorder.mjs and scripts/otlp-triage.mjs parse single-signal, combined, batch, and HTTP OTLP JSON with filtering, untrustedData safety, and INFO omission', async (t) => {
+test('[AC-13] scripts/otlp-triage.mjs parses single-signal, combined, batch, and HTTP OTLP JSON with filtering, untrustedData safety, and INFO omission', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-oracle-ac13-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -867,7 +867,7 @@ test('[AC-13] analyze-flight-recorder.mjs and scripts/otlp-triage.mjs parse sing
   const byBuildSha = mod.filterOtlpSummaries([parsedCombined, parsedSingle], { buildSha: 'sha222ok' });
   assert.deepEqual(byBuildSha.map((x) => x.sessionId), ['sess-ok-002']);
 
-  // 3. Batch OTLP JSON array via CLI (analyze-flight-recorder.mjs & scripts/otlp-triage.mjs)
+  // 3. Batch OTLP JSON array via CLI (scripts/otlp-triage.mjs)
   const batchFile = path.join(tmp, 'batch.otlp.json');
   fs.writeFileSync(batchFile, JSON.stringify([badBundle, goodBundle]), 'utf8');
 

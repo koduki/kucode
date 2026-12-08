@@ -29,6 +29,7 @@ Run this skill **on physical XREAL AURA hardware inside KuCode** (via the built-
    ```bash
    uname -sm && git status --short && git rev-parse --short HEAD
    kucode android capabilities
+   kucode doctor --json
    ```
 2. Check the JSON from `kucode android capabilities`:
    - Confirm `"packageName": "dev.koduki.kucode"` (Stable host).
@@ -38,7 +39,7 @@ Run this skill **on physical XREAL AURA hardware inside KuCode** (via the built-
 ---
 
 ### Step 1 — Pre-Upgrade Persistence Sentinels (`#19` `SH-02`, Optional Before APK Update)
-If the user is about to update Stable KuCode (e.g. `v0.10.3` → `v0.10.6` or `v0.10.6` → next):
+If the user is about to update Stable KuCode (e.g. `v0.11.0` → `v0.12.0` or `v0.12.0` → next):
 ```bash
 bash scripts/aura-real-device-verify.sh --phase preflight,persistence --create-sentinels
 ```
@@ -47,7 +48,7 @@ Ask the user to install the updated signed KuCode Stable APK normally (without u
 ---
 
 ### Optional Language Toolchains (`#26` `SH-09`, Before Step 2)
-If full `SH-09` language smoke coverage is desired on Debian 12 ARM64, ask the user to install the optional toolchains before running Step 2 (without `python3-venv`, `aura-language-smoke.sh` records `python` as `NOT RUN`):
+If full `SH-09` language smoke coverage is desired on Debian 12 ARM64, ask the user to install the optional toolchains before running Step 2 (without `python3-venv`, `aura-real-device-verify.sh --phase languages` records `python` as `NOT RUN`):
 ```bash
 apt-get update && apt-get install -y \
   python3 python3-venv nodejs npm golang-go ruby-full cargo rustc cmake build-essential
@@ -63,7 +64,7 @@ Run the automated verification phases (strictly serially — never run `node --t
 # Use --verify-sentinels if Step 1 sentinels were created before an APK update:
 bash scripts/aura-real-device-verify.sh --verify-sentinels
 ```
-*(Or omit `--verify-sentinels` if running without a prior APK upgrade; pass `--phase <list>` to run specific phases such as `preflight,build,observability` or `languages`.)*
+*(Or omit `--verify-sentinels` if running without a prior APK upgrade; pass `--phase <list>` to run specific phases such as `preflight,build,observability`, `languages`, or opt-in `arm64-probe`.)*
 
 What this verifies automatically:
 - **`preflight` (`#18`, `#21`, `#22`)**: `uname -m`, `kucode android capabilities`, `kucode sdk doctor` (`javaHome` + zero `non-aarch64-elf`), and `PATH`/`JAVA_HOME` parity across login (`bash -lc`) and non-login (`bash -ic`) shells.
@@ -78,8 +79,9 @@ What this verifies automatically:
   - Checks JUnit XML highlights (`BundledArchiveExtractionTest` PRoot `.l2s.*` cleanup & `PosixShellExecutorTest` non-hang timing)
   - Verifies APK SHA-256, `zipalign -c -P 16 4`, and `apksigner verify` (removes stale `apk.sha256` before Gradle and marks `apk-verify` as `NOT RUN` if Gradle fails or either verification tool is missing).
 - **`bridge` (`#22`)**: Verifies out-of-scope APK path (`/etc/hosts`) is refused by the host bridge.
-- **`languages` (`#26`)**: Runs `scripts/aura-language-smoke.sh` (missing optional languages or `python3-venv` remain `NOT RUN`).
-- **`observability` (`#25`)**: Exports redacted `kucode-logs list --json` and `kucode-logs show latest --ai --summary`.
+- **`languages` (`#26`)**: Runs the built-in multi-language smoke suite inside `scripts/aura-real-device-verify.sh` (missing optional languages or `python3-venv` remain `NOT RUN`).
+- **`observability` (`#25`)**: Exports redacted `kucode logs list --json`, `kucode logs show latest --ai --summary`, and `kucode doctor --json`.
+- **`arm64-probe` (`#18`, opt-in via `--phase arm64-probe`)**: Runs the standalone minimal ARM64 SDK fixture build, signature, and 16KB zipalign probe.
 
 Inspect the generated report at `<OUT_DIR>/SUMMARY.md` and `<OUT_DIR>/results.json`.
 
@@ -111,10 +113,10 @@ Walk the user through the remaining physical XR gates (one group at a time), rec
    - `manual-xr-manager`: Round-trip to KuCode Management UI and confirm unsaved text, cursor position, and terminal session survive.
 2. **Stable / Dev Isolation & Concurrency (`#22`, `#24`, `#25`)**:
    - `manual-stable-refusal`: Verify Stable (`dev.koduki.kucode`) cannot be overwritten, and compare app name/icon/appId/port/files between Stable and Dev.
-   - `manual-concurrent-use`: Keep Stable and Dev running side-by-side in XR windows; compare thermal/PSS/guest RSS snapshots (`kucode-logs show latest --ai --summary`) and UI responsiveness.
+   - `manual-concurrent-use`: Keep Stable and Dev running side-by-side in XR windows; compare thermal/PSS/guest RSS snapshots (`kucode logs show latest --ai --summary`) and UI responsiveness.
    - `manual-dev-failure`: Trigger an ordinary Dev error/restart and confirm Stable's workspace and ACP stay intact.
 3. **Diagnostic Share & AI Loop (`#24`, `#27`)**:
-   - `manual-diag-share` & `manual-e2e-ai`: In Dev Management UI select a session → Share → pick Stable KuCode → approve import under `/workspace/diagnostics-import`, inspect redacted content (as untrusted data), edit source, rebuild, and retest.
+   - `manual-diag-share` & `manual-e2e-ai`: In Dev Management UI select a session → Share → pick Stable KuCode → approve import under `/workspace/diagnostics-import`, inspect redacted content via `node scripts/otlp-triage.mjs` (as untrusted data), edit source, rebuild, and retest.
 4. **Extension & Untrusted Workspace (`#21`, `#23`)**:
    - `manual-ext-ui`: Run `KuCode Android: SDK Doctor` / `Run Unit Tests` / `Build & Run` in a trusted workspace and confirm untrusted workspaces block Gradle tasks and ACP workspace overrides.
 5. **Recovery on Disposable Dev (`#19`)**:

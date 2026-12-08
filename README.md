@@ -48,7 +48,7 @@ adb install -r kucode-release.apk
 | 統合ターミナルを開閉 | `Ctrl+J` |
 | ターミナルのコピー / 貼り付け | 選択後右クリック（または `Ctrl+Shift+C`） / `Ctrl+Shift+V`（CLI: `kucode-copy` / `kucode-paste`） |
 | 表示スケール・OST / VST テーマ切替 | 左端 **KuCode** アイコン |
-| 実機チェック / セッション診断 (AI 用) / 管理画面 | 左端 **KuCode** アイコン、または `Ctrl+Alt+D`（CLI: `kucode-logs`） |
+| 実機チェック / セッション診断 (AI 用) / 管理画面 | 左端 **KuCode** アイコン、または `Ctrl+Alt+D`（CLI: `kucode doctor` / `kucode logs`） |
 
 ### 3. CLI ツール・AI エージェントの導入（統合ターミナル）
 
@@ -117,7 +117,7 @@ ANDROID_KEY_PASSWORD='...' \
 | ドキュメント | 内容 |
 | --- | --- |
 | [`spec.md`](spec.md) | 製品仕様・アーキテクチャ・検証ゲート |
-| [`docs/adr/`](docs/adr/README.md) | 設計判断記録（ADR-0001〜0013） |
+| [`docs/adr/`](docs/adr/README.md) | 設計判断記録（ADR-0001〜0014） |
 | [`docs/aura-self-host-acceptance.md`](docs/aura-self-host-acceptance.md) | AURA 実機セルフホスト受け入れ手順・CLI 契約 |
 | [`docs/self-host-runtime-assets.md`](docs/self-host-runtime-assets.md) | ランタイム資産の生成・ロック管理手順 |
 | [`AGENTS.md`](AGENTS.md) | リポジトリマップ・AI エージェント向け開発規約 |

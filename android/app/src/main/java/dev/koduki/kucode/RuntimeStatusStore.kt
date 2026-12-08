@@ -1,10 +1,9 @@
 package dev.koduki.kucode
 
-import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Thread-safe, atomic status & bounded log store for the embedded POSIX runtime.
+ * Thread-safe, atomic status store for the embedded POSIX runtime.
  *
  * All status fields (lifecycle state, progress, port, token, workspace path, proot readiness)
  * live inside a single immutable [RuntimeState] held in an [AtomicReference], preventing
@@ -14,7 +13,6 @@ import java.util.concurrent.atomic.AtomicReference
 internal class RuntimeStatusStore(
     initialWorkspacePath: String = "",
     initialProotReady: Boolean = false,
-    private val maxLogLines: Int = DEFAULT_MAX_LOG_LINES,
     private val appName: String = "KuCode",
     private val packageName: String = "dev.koduki.kucode",
 ) {
@@ -38,9 +36,6 @@ internal class RuntimeStatusStore(
 
     @Volatile
     private var listener: ((PosixRuntimeManager.StatusSnapshot) -> Unit)? = null
-
-    private val logLock = Any()
-    private val logs = ArrayDeque<String>()
 
     fun setListener(newListener: ((PosixRuntimeManager.StatusSnapshot) -> Unit)?) {
         listener = newListener
@@ -95,25 +90,6 @@ internal class RuntimeStatusStore(
         listener?.invoke(snapshot(hasAllFilesAccess, batteryOptIgnored, notificationsEnabled))
     }
 
-    fun appendLog(line: String) {
-        synchronized(logLock) {
-            logs.addLast(line)
-            while (logs.size > maxLogLines) {
-                logs.removeFirst()
-            }
-        }
-    }
-
-    fun getLogsText(): String = synchronized(logLock) {
-        logs.joinToString("\n")
-    }
-
-    fun clearLogs() {
-        synchronized(logLock) {
-            logs.clear()
-        }
-    }
-
     private fun toSnapshot(
         state: RuntimeState,
         hasAllFilesAccess: Boolean,
@@ -141,9 +117,5 @@ internal class RuntimeStatusStore(
             batteryOptIgnored = batteryOptIgnored,
             notificationsEnabled = notificationsEnabled,
         )
-    }
-
-    companion object {
-        internal const val DEFAULT_MAX_LOG_LINES = 300
     }
 }

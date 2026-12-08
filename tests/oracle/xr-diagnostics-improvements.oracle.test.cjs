@@ -28,7 +28,7 @@ const POSIX_CONFIG_PATH = path.join(
 );
 const ANALYZER_PATH = path.join(
   REPO_ROOT,
-  '.agents/skills/ship/scripts/analyze-flight-recorder.mjs'
+  'scripts/otlp-triage.mjs'
 );
 
 async function withLoopbackServer(handler, fn) {
@@ -1733,9 +1733,9 @@ test('[AC-3] kucode-tools registers kucode.openBatterySettings and maybePromptBa
 });
 
 // ---------------------------------------------------------------------------
-// [AC-10] analyze-flight-recorder.mjs Compatibility with Section 6 Spans Summary
+// [AC-10] scripts/otlp-triage.mjs Compatibility with Section 6 Spans Summary
 // ---------------------------------------------------------------------------
-test('[AC-10] analyze-flight-recorder.mjs parses Sections 1..5 cleanly when ## 6. スパン要約 (Spans Summary) is appended', async (t) => {
+test('[AC-10] scripts/otlp-triage.mjs parses Sections 1..5 cleanly when ## 6. スパン要約 (Spans Summary) is appended', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-ac10-analyzer-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
