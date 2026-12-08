@@ -360,21 +360,23 @@ jobs:
     name: ARM64 Bundled Runtime E2E (Debian + OpenVSCode + kucode doctor)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
-    if: hashFiles('runtime-assets.lock.json') != ''
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-java@v5
+        if: hashFiles('runtime-assets.lock.json') != ''
         with:
           distribution: temurin
           java-version: 17
 
       - name: Syntax-check ARM64 E2E & CI tooling scripts
+        if: hashFiles('runtime-assets.lock.json') != ''
         run: |
           bash -n scripts/aura-real-device-verify.sh scripts/ci-arm64-runtime-e2e.sh
           node --check scripts/otlp-triage.mjs scripts/ci-host-bridge.mjs scripts/verify-r8-dex-symbols.mjs
 
       - name: Run Native ARM64 Bundled Runtime E2E
+        if: hashFiles('runtime-assets.lock.json') != ''
         run: bash scripts/ci-arm64-runtime-e2e.sh
 
   runtime-bootstrap:
