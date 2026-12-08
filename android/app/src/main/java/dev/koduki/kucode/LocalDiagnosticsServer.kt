@@ -311,14 +311,14 @@ class LocalDiagnosticsServer(
                 when {
                     path.startsWith("/api/v1/android/") && onAndroidRequest != null -> {
                         val (code, json) = onAndroidRequest.invoke(method, path, body)
-                        respond(code, json, contentType = "application/json; charset=utf-8")
                         audit(code)
+                        respond(code, json, contentType = "application/json; charset=utf-8")
                     }
 
                     method == "GET" && path == "/sessions" -> {
                         val sessionsJson = onListSessions()
-                        respond(200, sessionsJson, contentType = "application/json; charset=utf-8")
                         audit(200)
+                        respond(200, sessionsJson, contentType = "application/json; charset=utf-8")
                     }
 
                     method == "GET" && path.startsWith("/sessions/") -> {
@@ -327,14 +327,14 @@ class LocalDiagnosticsServer(
                         val format = parseQueryParam(rawQuery, "format") ?: "ai"
                         val formatLower = format.lowercase(Locale.US)
                         if (formatLower !in SUPPORTED_SESSION_FORMATS) {
-                            respond(400, "Invalid format: $format")
                             audit(400, "invalid_format")
+                            respond(400, "Invalid format: $format")
                         } else if (formatLower == "otlp") {
                             val granularity = parseQueryParam(rawQuery, "granularity")
                                 ?: OtlpJsonSerializer.GRANULARITY_SUMMARY_AND_ERRORS
                             if (!OtlpJsonSerializer.isValidGranularity(granularity)) {
-                                respond(400, "Invalid granularity: $granularity")
                                 audit(400, "invalid_granularity")
+                                respond(400, "Invalid granularity: $granularity")
                             } else {
                                 val bundle = onGetSessionBundleWithGranularity?.invoke(selector, "otlp", granularity)
                                     ?: sessionLogStore?.renderSessionBundle(
@@ -345,11 +345,11 @@ class LocalDiagnosticsServer(
                                     )
                                     ?: onGetSessionBundle(selector, "otlp")
                                 if (bundle == null) {
-                                    respond(404, "Session not found")
                                     audit(404, "selector=$selector")
+                                    respond(404, "Session not found")
                                 } else {
-                                    respond(200, bundle, contentType = "application/json; charset=utf-8")
                                     audit(200, "selector=$selector,format=otlp,granularity=$granularity")
+                                    respond(200, bundle, contentType = "application/json; charset=utf-8")
                                 }
                             }
                         } else {
@@ -360,16 +360,16 @@ class LocalDiagnosticsServer(
                                     vscodeDataDir = vscodeDataDirProvider?.invoke(),
                                 )
                             if (bundle == null) {
-                                respond(404, "Session not found")
                                 audit(404, "selector=$selector")
+                                respond(404, "Session not found")
                             } else {
                                 val ct = if (formatLower == "json") {
                                     "application/json; charset=utf-8"
                                 } else {
                                     "text/plain; charset=utf-8"
                                 }
-                                respond(200, bundle, contentType = ct)
                                 audit(200, "selector=$selector,format=$format")
+                                respond(200, bundle, contentType = ct)
                             }
                         }
                     }
@@ -386,8 +386,8 @@ class LocalDiagnosticsServer(
                             editorServerPort = editorPort,
                         )
                         if (!safe) {
-                            respond(400, "Invalid or disallowed external URL")
                             audit(400, "rejected_url")
+                            respond(400, "Invalid or disallowed external URL")
                         } else {
                             val launched = onOpenExternalUrl(targetUrl)
                             val code = if (launched) 200 else 500
@@ -465,8 +465,8 @@ class LocalDiagnosticsServer(
                             null
                         }
                         if (json == null) {
-                            respond(400, "Invalid JSON payload")
                             audit(400, "invalid_json")
+                            respond(400, "Invalid JSON payload")
                         } else {
                             val name = json.optString("name", "").trim()
                             val rawTraceId = if (json.has("traceId") && !json.isNull("traceId")) {
@@ -494,11 +494,11 @@ class LocalDiagnosticsServer(
                                 else -> null
                             }
                             if (invalidReason != null) {
-                                respond(400, invalidReason)
                                 audit(400, "invalid_span")
+                                respond(400, invalidReason)
                             } else if (sessionLogStore == null) {
-                                respond(503, "SessionLogStore unavailable")
                                 audit(503, "no_session_store")
+                                respond(503, "SessionLogStore unavailable")
                             } else {
                                 val parsedTp = TraceContext.parseTraceParent(headers["traceparent"])
                                 val effectiveTraceId = rawTraceId.ifEmpty { parsedTp?.traceId }
@@ -575,16 +575,16 @@ class LocalDiagnosticsServer(
                                     )
                                 }
                                 if (recorded == null) {
-                                    respond(404, "No active session or span cap reached")
                                     audit(404, "span_not_recorded")
+                                    respond(404, "No active session or span cap reached")
                                 } else {
                                     val respJson = JSONObject()
                                         .put("ok", true)
                                         .put("traceId", recorded.traceId)
                                         .put("spanId", recorded.spanId)
                                         .put("parentSpanId", recorded.parentSpanId ?: JSONObject.NULL)
-                                    respond(200, respJson.toString(), contentType = "application/json; charset=utf-8")
                                     audit(200, "span=${recorded.name}")
+                                    respond(200, respJson.toString(), contentType = "application/json; charset=utf-8")
                                 }
                             }
                         }
@@ -607,24 +607,24 @@ class LocalDiagnosticsServer(
                             }
                         }
                         if (!jsonValid) {
-                            respond(400, "Invalid JSON payload")
                             audit(400, "invalid_json")
+                            respond(400, "Invalid JSON payload")
                         } else if (onFlushOtlp != null) {
                             val (code, respJson) = onFlushOtlp.invoke(parsedSelector)
-                            respond(code, respJson, contentType = "application/json; charset=utf-8")
                             audit(code, "otlp_flush")
+                            respond(code, respJson, contentType = "application/json; charset=utf-8")
                         } else if (otlpOutboxExporter == null) {
                             val unconfigured = OtlpOutboxExporter.FlushResult(
                                 ok = false,
                                 enabled = false,
                                 skippedReason = "exporter_not_configured",
                             )
-                            respond(200, unconfigured.toJsonObject().toString(), contentType = "application/json; charset=utf-8")
                             audit(200, "otlp_flush=unconfigured")
+                            respond(200, unconfigured.toJsonObject().toString(), contentType = "application/json; charset=utf-8")
                         } else {
                             if (parsedSelector != null && !otlpOutboxExporter.hasSession(parsedSelector)) {
-                                respond(404, "Session not found")
                                 audit(404, "selector=$parsedSelector")
+                                respond(404, "Session not found")
                             } else {
                                 var enqueued = 0
                                 val vscodeDir = vscodeDataDirProvider?.invoke()
@@ -638,8 +638,8 @@ class LocalDiagnosticsServer(
                                     }
                                 }
                                 val result = otlpOutboxExporter.flushOutbox(ignoreBackoff = true).copy(enqueued = enqueued)
-                                respond(200, result.toJsonObject().toString(), contentType = "application/json; charset=utf-8")
                                 audit(200, "otlp_flush:flushed=${result.flushed},failed=${result.failed},remaining=${result.remaining}")
+                                respond(200, result.toJsonObject().toString(), contentType = "application/json; charset=utf-8")
                             }
                         }
                     }
@@ -647,67 +647,67 @@ class LocalDiagnosticsServer(
                     method == "POST" && path == "/copy" -> {
                         val ok = onCopyToClipboard(body)
                         val code = if (ok) 200 else 500
-                        respond(code, if (ok) "ok" else "clipboard unavailable")
                         audit(code, "bytes=${bodyBytes.size}")
+                        respond(code, if (ok) "ok" else "clipboard unavailable")
                     }
 
                     method == "GET" && path == "/clipboard" -> {
                         val text = onReadFromClipboard()
                         if (text == null) {
-                            respond(503, "clipboard unavailable")
                             audit(503)
+                            respond(503, "clipboard unavailable")
                         } else {
                             val encoded = text.toByteArray(Charsets.UTF_8)
                             if (encoded.size > MAX_BODY_BYTES) {
-                                respond(413, "Payload Too Large")
                                 audit(413)
+                                respond(413, "Payload Too Large")
                             } else {
-                                safeWriteResponseBytes(output, 200, encoded, "text/plain; charset=utf-8")
                                 audit(200, "bytes=${encoded.size}")
+                                safeWriteResponseBytes(output, 200, encoded, "text/plain; charset=utf-8")
                             }
                         }
                     }
 
                     method == "POST" && path == "/open-boot" -> {
                         onOpenBootPage()
-                        respond(200, "ok")
                         audit(200)
+                        respond(200, "ok")
                     }
 
                     method == "POST" && path == "/storage-permission" -> {
                         onRequestStoragePermission()
-                        respond(200, "ok")
                         audit(200)
+                        respond(200, "ok")
                     }
 
                     method == "POST" && path == "/restart" -> {
                         onRestartServer()
-                        respond(200, "ok")
                         audit(200)
+                        respond(200, "ok")
                     }
 
                     method == "GET" && path == "/host-status" -> {
                         val statusJson = onGetHostStatus()
-                        respond(200, statusJson, contentType = "application/json; charset=utf-8")
                         audit(200)
+                        respond(200, statusJson, contentType = "application/json; charset=utf-8")
                     }
 
                     method == "POST" && path == "/battery-settings" -> {
                         onOpenBatterySettings()
-                        respond(200, "ok")
                         audit(200)
+                        respond(200, "ok")
                     }
 
                     else -> {
-                        respond(404, "Not Found")
                         audit(404)
+                        respond(404, "Not Found")
                     }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
-                safeWriteResponse(output, 500, "Internal Error: ${LogRedactor.redact(e.message.orEmpty())}")
                 audit(500, e.javaClass.simpleName)
+                safeWriteResponse(output, 500, "Internal Error: ${LogRedactor.redact(e.message.orEmpty())}")
             }
         }
     }

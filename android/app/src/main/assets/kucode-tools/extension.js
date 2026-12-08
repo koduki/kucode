@@ -10,7 +10,7 @@ const {
 } = acpWebviewModule;
 const { parseTraceParent } = require('./acp-client');
 
-const EXTENSION_VERSION = '0.12.0';
+const EXTENSION_VERSION = '0.12.1';
 const KUCODE_CLI_BIN = '/usr/local/bin/kucode';
 const DOCTOR_EXEC_TIMEOUT_MS = 30000;
 const DOCTOR_EXEC_MAX_BUFFER = 512 * 1024;
@@ -1439,7 +1439,7 @@ function activate(context) {
       reportHostEvent,
       reportHostSpan,
       writeHostClipboard,
-      extensionVersion: '0.12.0',
+      extensionVersion: '0.12.1',
       extensionContext: context,
       snapshotProvider: snapshotProviderInstance,
     });
@@ -1451,7 +1451,7 @@ function activate(context) {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.12.0',
+    extensionVersion: '0.12.1',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
     onOpenMissionControl: (args) => openAgentMissionControlCommand(args),
@@ -1479,7 +1479,7 @@ function activate(context) {
     missionControlPanelInstance = new AcpMissionControlPanel({
       sessionManager: activeSessionManager,
       extensionContext: context,
-      extensionVersion: '0.12.0',
+      extensionVersion: '0.12.1',
       onFocusSidebarSession: async (localId) => {
         await openAcpChatCommand();
         if (acpProviderInstance && typeof acpProviderInstance.focusSession === 'function') {

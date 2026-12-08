@@ -76,8 +76,16 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val onWriterThread = ThreadLocal<Boolean>()
     private val writerExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "kucode-telemetry-writer").apply { isDaemon = true }
+        Thread({
+            onWriterThread.set(true)
+            try {
+                r.run()
+            } finally {
+                onWriterThread.remove()
+            }
+        }, "kucode-telemetry-writer").apply { isDaemon = true }
     }
     private val hooksInstalled = AtomicBoolean(false)
     private val crashHandlerInstalled = AtomicBoolean(false)
@@ -187,7 +195,40 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
         if (!initialReconcileStarted.get()) {
             triggerInitialReconcileAsync()
         }
-        runCatching { initialReconcileLatch.await(3, TimeUnit.SECONDS) }
+        if (onWriterThread.get() == true || writerExecutor.isShutdown || initialReconcileLatch.count == 0L) {
+            return
+        }
+        try {
+            initialReconcileLatch.await(3, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    /**
+     * Bounded, re-entrancy-safe write-drain barrier ensuring previously enqueued asynchronous
+     * writes on `kucode-telemetry-writer` are flushed to [store] before synchronous readers
+     * or OTLP outbox exports proceed.
+     *
+     * Acyclic Lock DAG: `awaitPendingWrites` -> `sessionLifecycleLock` -> `SessionLogStore.lock`.
+     */
+    internal fun awaitPendingWrites(timeoutMs: Long = 2_000L): Boolean {
+        if (onWriterThread.get() == true || writerExecutor.isShutdown) {
+            return true
+        }
+        val latch = CountDownLatch(1)
+        val submitted = runCatching {
+            writerExecutor.execute { latch.countDown() }
+        }.isSuccess
+        if (!submitted) {
+            return false
+        }
+        return try {
+            latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 
     private fun enqueueWrite(block: () -> Unit) {
@@ -459,11 +500,13 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
 
     fun listSessionsJson(): String {
         awaitInitialReconcile()
+        awaitPendingWrites()
         return store.listSessionsJson()
     }
 
     internal fun listSessionSummaries(): List<SessionLogStore.SessionSummary> {
         awaitInitialReconcile()
+        awaitPendingWrites()
         return store.listSessions()
     }
 
@@ -473,6 +516,7 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
         granularity: String = OtlpJsonSerializer.GRANULARITY_SUMMARY_AND_ERRORS,
     ): String? {
         awaitInitialReconcile()
+        awaitPendingWrites()
         return store.renderSessionBundle(
             selector = selector,
             format = format,
@@ -488,6 +532,7 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
         granularity: String = OtlpJsonSerializer.GRANULARITY_SUMMARY_AND_ERRORS,
     ): File? {
         awaitInitialReconcile()
+        awaitPendingWrites()
         return store.exportSessionBundleToDirectory(
             selector = selector,
             exportDir = exportDir,
@@ -573,6 +618,7 @@ class SessionTelemetryManager private constructor(private val appContext: Contex
         ignoreBackoff: Boolean = true,
     ): Pair<Int, String> {
         awaitInitialReconcile()
+        awaitPendingWrites()
         val cleanSelector = selector?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanSelector != null && !otlpOutboxExporter.hasSession(cleanSelector)) {
             return 404 to JSONObject()

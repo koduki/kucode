@@ -1,0 +1,58 @@
+{
+  "slug": "unified-diagnostics-ci-e2e",
+  "versionTarget": "0.12.1",
+  "versionCodeTarget": 21,
+  "deliveryTarget": "release-tag",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "title": "Bounded telemetry write-drain barrier in SessionTelemetryManager (keeping reflection constructor and lock-free BootHostBridge.listSessions()) and cross-process Kotlin Host Bridge <-> kucode CLI <-> otlp-triage.mjs E2E",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — UnifiedDiagnosticsCiE2eMediumOracleTest (:app:testDebugMediumUnitTest 40/41 executed, 0 failures, 1 unrelated BundledArchiveExtractionTest assumption skip), SessionTelemetryManagerTest (3/3), and full Debug/Release unit suites (121/121 each) passed."
+    },
+    {
+      "id": "AC-2",
+      "title": "Confined, backward-compatible KUCODE_OPENVSCODE_DIR, KUCODE_WORKSPACE_DIR, KUCODE_MOUNT_DIRS, and KUCODE_LOGS_FALLBACK_PATH overrides in kucode-cli.cjs with symlink/NUL rejection and token redaction",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — [AC-2] in tests/oracle/unified-diagnostics-ci-e2e.oracle.test.cjs (5/5 oracle tests passed) + tests/kucode-android.test.cjs (101/101 Node unit tests passed)."
+    },
+    {
+      "id": "AC-3",
+      "title": "Loopback CI Host Bridge (scripts/ci-host-bridge.mjs) with LocalDiagnosticsServer security/redaction/Flight-Recorder parity and aura-real-device-verify.sh Phase 6 kucode doctor before kucode logs ordering",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — [AC-3] in tests/oracle/unified-diagnostics-ci-e2e.oracle.test.cjs + tests/ci-tooling.test.cjs + tests/aura-device-verify.test.cjs + bash -n."
+    },
+    {
+      "id": "AC-4",
+      "title": "Native ARM64 bundled runtime E2E script (scripts/ci-arm64-runtime-e2e.sh) and .github/workflows/ci.yml integration (ubuntu-24.04-arm job, x64 OpenVSCode extension+doctor smoke, and release gating)",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS (contract, non-ARM64 exit 2 gate, workflow YAML & guards) — [AC-4] in tests/oracle/unified-diagnostics-ci-e2e.oracle.test.cjs + tests/ci-tooling.test.cjs; live ubuntu-24.04-arm execution pending GitHub Actions PR CI run (NOT RUN on x86_64 host)."
+    },
+    {
+      "id": "AC-5",
+      "title": "Deterministic Release APK R8 DEX symbol and @JavascriptInterface retention verifier (scripts/verify-r8-dex-symbols.mjs) wired into CI APK verification",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — [AC-5] in tests/oracle/unified-diagnostics-ci-e2e.oracle.test.cjs + tests/ci-tooling.test.cjs + live release APK verification (node scripts/verify-r8-dex-symbols.mjs --apk android/app/build/outputs/apk/release/app-release-unsigned.apk -> OK: 4 Manifest classes, 19 @JavascriptInterface methods retained)."
+    },
+    {
+      "id": "AC-6",
+      "title": "v0.12.1 (versionCode = 21) parity across all 6 production version targets and preservation of NOT RUN status in docs/aura-self-host-acceptance.md",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — [AC-6] in tests/oracle/unified-diagnostics-ci-e2e.oracle.test.cjs + PosixRuntimeConfigTest + VsCodeExtensionAssetTest + tests/kucode-extension.test.cjs + run-all-guards.mjs (234 files)."
+    },
+    {
+      "id": "AC-7",
+      "title": "Physical XREAL AURA real-device acceptance of v0.12.1 unified observability and self-host workflow",
+      "verification": "manual-hardware",
+      "status": "NOT RUN",
+      "passed": false,
+      "evidence": "NOT RUN — Linux CI and host JVM/Node tests do not prove physical XREAL AURA compatibility (spec.md §5.5)."
+    }
+  ]
+}

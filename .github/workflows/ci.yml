@@ -133,11 +133,11 @@ jobs:
           rm -f "$archive"
           "$server/node" scripts/guards/run-all-guards.mjs
           "$server/node" scripts/guards/run-oracle-tests.mjs
-          bash -n scripts/aura-real-device-verify.sh .githooks/pre-commit
-          "$server/node" --check scripts/otlp-triage.mjs scripts/aura-verify-report.mjs
+          bash -n scripts/aura-real-device-verify.sh scripts/ci-arm64-runtime-e2e.sh .githooks/pre-commit
+          "$server/node" --check scripts/otlp-triage.mjs scripts/aura-verify-report.mjs scripts/ci-host-bridge.mjs scripts/verify-r8-dex-symbols.mjs
           "$server/node" --check android/app/src/main/assets/kucode-cli.cjs
           "$server/node" --check android/app/src/main/assets/kucode-android/extension.js
-          "$server/node" --test tests/kucode-android.test.cjs tests/agentic-harness.test.cjs tests/aura-device-verify.test.cjs
+          "$server/node" --test tests/kucode-android.test.cjs tests/agentic-harness.test.cjs tests/aura-device-verify.test.cjs tests/ci-tooling.test.cjs
           "$server/node" --check android/app/src/main/assets/kucode-tools/extension.js
           "$server/node" --check android/app/src/main/assets/kucode-tools/acp-client.js
           "$server/node" --check android/app/src/main/assets/kucode-tools/acp-webview.js
@@ -149,6 +149,8 @@ jobs:
           smoke_dir="$RUNNER_TEMP/openvscode-smoke"
           rm -rf "$smoke_dir"
           mkdir -p "$smoke_dir/user/Machine" "$smoke_dir/extensions" "$smoke_dir/workspace"
+          cp -R android/app/src/main/assets/kucode-tools "$smoke_dir/extensions/kucode-tools"
+          cp -R android/app/src/main/assets/kucode-android "$smoke_dir/extensions/kucode-android"
           printf '{"chat.disableAIFeatures":true,"security.workspace.trust.enabled":true}\n' > "$smoke_dir/user/Machine/settings.json"
           printf 'kucode-ci-smoke-token\n' > "$smoke_dir/token"
           "$server/bin/openvscode-server" \
@@ -180,6 +182,56 @@ jobs:
             exit 1
           fi
           find "$smoke_dir/user/logs" -name 'remoteagent.log' | grep -q 'remoteagent.log'
+          "$server/node" -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const smokeDir = process.argv[1];
+            const logs = [path.join(smokeDir, "stdout.log")];
+            function walk(dir) {
+              if (!fs.existsSync(dir)) return;
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full);
+                else if (ent.isFile() && ent.name.endsWith(".log")) logs.push(full);
+              }
+            }
+            walk(path.join(smokeDir, "user", "logs"));
+            const errRe = /(Cannot find module|Invalid extension manifest|Activating extension .* failed|Manifest.*(?:invalid|error)|Extension.*activation.*failed|Cannot read.*package\.json|uncaught[^\n]*extension[^\n]*error|uncaught exception in extension|kucode-(?:tools|android).*(?:SyntaxError|Cannot find module|Error:|failed))/i;
+            const bad = [];
+            for (const f of logs) {
+              if (!fs.existsSync(f)) continue;
+              const text = fs.readFileSync(f, "utf8");
+              for (const line of text.split(/\r?\n/)) {
+                if (errRe.test(line)) bad.push(`${f}: ${line}`);
+              }
+            }
+            if (bad.length > 0) {
+              console.error("Extension activation/manifest errors detected:\n" + bad.join("\n"));
+              process.exit(1);
+            }
+          ' "$smoke_dir"
+          if ! KUCODE_OPENVSCODE_DIR="$server" \
+            KUCODE_WORKSPACE_DIR="$smoke_dir/workspace" \
+            KUCODE_MOUNT_DIRS="$smoke_dir/workspace:$smoke_dir/user" \
+            "$server/node" android/app/src/main/assets/kucode-cli.cjs doctor --runtime-only > "$smoke_dir/doctor.json"; then
+            cat "$smoke_dir/doctor.json" >&2 || true
+            exit 1
+          fi
+          "$server/node" -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (report.version !== 1 || report.ok !== true || !report.summary || report.summary.fail !== 0) {
+              console.error("kucode doctor --runtime-only failed:", JSON.stringify(report, null, 2));
+              process.exit(1);
+            }
+            for (const id of ["runtime-binaries", "bind-mounts", "system-ca"]) {
+              const chk = (report.checks || []).find((c) => c.id === id);
+              if (!chk || chk.status !== "PASS") {
+                console.error(`Expected check ${id} PASS, got:`, chk);
+                process.exit(1);
+              }
+            }
+          ' "$smoke_dir/doctor.json"
           rm -rf "$smoke_dir"
 
       - uses: gradle/actions/setup-gradle@v4
@@ -249,6 +301,8 @@ jobs:
           done
           rm -rf "$ELF_TMP"
 
+          node scripts/verify-r8-dex-symbols.mjs --apk "$RELEASE_APK"
+
           mkdir -p dist-apk
           cp "$APK" "dist-apk/kucode-debug.apk"
           cp "android/app/src/main/assets/runtime/debian-manifest.txt" "dist-apk/debian-manifest.txt"
@@ -302,6 +356,27 @@ jobs:
             dist-apk/kucode-release.aab
           retention-days: 90
 
+  arm64-runtime-e2e:
+    name: ARM64 Bundled Runtime E2E (Debian + OpenVSCode + kucode doctor)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    if: hashFiles('runtime-assets.lock.json') != ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Syntax-check ARM64 E2E & CI tooling scripts
+        run: |
+          bash -n scripts/aura-real-device-verify.sh scripts/ci-arm64-runtime-e2e.sh
+          node --check scripts/otlp-triage.mjs scripts/ci-host-bridge.mjs scripts/verify-r8-dex-symbols.mjs
+
+      - name: Run Native ARM64 Bundled Runtime E2E
+        run: bash scripts/ci-arm64-runtime-e2e.sh
+
   runtime-bootstrap:
     name: Publish initial independent runtime assets
     needs: android-apk
@@ -344,8 +419,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: android-apk
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android-apk, arm64-runtime-e2e]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.android-apk.result == 'success' && (needs.arm64-runtime-e2e.result == 'success' || needs.arm64-runtime-e2e.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write

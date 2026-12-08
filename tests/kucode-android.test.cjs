@@ -17,6 +17,8 @@ const {
   doctor,
   renderDoctorMarkdown,
   runLogs,
+  validateConfinedDirectory,
+  validateConfinedRegularFile,
 } = require(root + 'kucode-cli.cjs');
 
 async function withMockHostServer(handler, fn) {
@@ -712,4 +714,364 @@ test('kucodeAndroid.diagnostics invokes /usr/local/bin/kucode logs list', async 
   assert.deepEqual(execCalls, [{bin: '/usr/local/bin/kucode', args: ['logs', 'list']}]);
   assert.ok(channelLines.some(l => l.includes('20261207-050000-cafe')));
 });
+
+async function withTempEnv(overrides, fn) {
+  const prev = {};
+  for (const [k, v] of Object.entries(overrides)) {
+    prev[k] = Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined;
+    if (v === undefined || v === null) delete process.env[k];
+    else process.env[k] = String(v);
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test('doctor honors confined KUCODE_* env overrides, options.* precedence, empty env compatibility, and symlink/relative/NUL/segment rejections', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-doctor-env-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  const caPath = path.join(tmp, 'ca.crt');
+  fs.writeFileSync(caPath, '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n', 'utf8');
+
+  const ovMinimal = path.join(tmp, 'ov-minimal');
+  fs.mkdirSync(path.join(ovMinimal, 'bin'), {recursive: true});
+  const minBin = path.join(ovMinimal, 'bin', 'openvscode-server');
+  fs.writeFileSync(minBin, '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  fs.chmodSync(minBin, 0o755);
+
+  const wsDir = path.join(tmp, 'workspace');
+  const mntA = path.join(tmp, 'mnt-a');
+  const mntB = path.join(tmp, 'mnt-b');
+  fs.mkdirSync(wsDir, {recursive: true});
+  fs.mkdirSync(mntA, {recursive: true});
+  fs.mkdirSync(mntB, {recursive: true});
+
+  // 1. Minimal KUCODE_OPENVSCODE_DIR (without optional native modules) + KUCODE_WORKSPACE_DIR + KUCODE_MOUNT_DIRS
+  const minReport = await withTempEnv({
+    KUCODE_OPENVSCODE_DIR: ovMinimal,
+    KUCODE_WORKSPACE_DIR: wsDir,
+    KUCODE_MOUNT_DIRS: ` ${mntA} ${path.delimiter} ${path.delimiter} ${mntB} `,
+  }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+  assert.equal(minReport.ok, true);
+  assert.equal(minReport.checks.find(c => c.id === 'runtime-binaries')?.status, 'PASS');
+  assert.equal(minReport.checks.find(c => c.id === 'pty')?.status, 'NOT RUN');
+  assert.equal(minReport.checks.find(c => c.id === 'watcher')?.status, 'NOT RUN');
+  assert.equal(minReport.checks.find(c => c.id === 'bind-mounts')?.status, 'PASS');
+  assert.deepEqual(fs.readdirSync(mntA), []);
+  assert.deepEqual(fs.readdirSync(mntB), []);
+
+  // 2. Full KUCODE_OPENVSCODE_DIR with node-pty & @parcel/watcher + KUCODE_WORKSPACE_DIR
+  const ovFull = path.join(tmp, 'ov-full');
+  fs.mkdirSync(path.join(ovFull, 'bin'), {recursive: true});
+  const fullBin = path.join(ovFull, 'bin', 'openvscode-server');
+  fs.writeFileSync(fullBin, '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  fs.chmodSync(fullBin, 0o755);
+  fs.mkdirSync(path.join(ovFull, 'node_modules/node-pty'), {recursive: true});
+  fs.mkdirSync(path.join(ovFull, 'node_modules/@parcel/watcher'), {recursive: true});
+  fs.writeFileSync(
+    path.join(ovFull, 'node_modules/node-pty/index.js'),
+    `'use strict';
+module.exports = {
+  spawn() {
+    let cb = null;
+    return {
+      onData(fn) { cb = fn; return {dispose() {}}; },
+      resize() {},
+      write(str) {
+        const m = String(str || '').match(/echo '([^']+)'/);
+        setTimeout(() => { if (cb) cb('30 100\\r\\n' + (m ? m[1] : '') + '\\r\\n'); }, 5);
+      },
+      kill() {},
+    };
+  },
+};
+`,
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(ovFull, 'node_modules/@parcel/watcher/index.js'),
+    `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+module.exports = {
+  async subscribe(dir, onEvent) {
+    const iv = setInterval(() => {
+      const f = fs.readdirSync(dir).find(n => n.startsWith('.kucode-watch-'));
+      if (f) {
+        clearInterval(iv);
+        onEvent(null, [{type: 'create', path: path.join(dir, f)}]);
+      }
+    }, 5);
+    return {async unsubscribe() { clearInterval(iv); }};
+  },
+};
+`,
+    'utf8',
+  );
+
+  const customWs = path.join(tmp, 'custom-ws');
+  fs.mkdirSync(customWs, {recursive: true});
+  const fullReport = await withTempEnv({
+    KUCODE_OPENVSCODE_DIR: ovFull,
+    KUCODE_WORKSPACE_DIR: customWs,
+    KUCODE_MOUNT_DIRS: mntA,
+  }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+  assert.equal(fullReport.ok, true);
+  assert.equal(fullReport.checks.find(c => c.id === 'runtime-binaries')?.status, 'PASS');
+  assert.equal(fullReport.checks.find(c => c.id === 'pty')?.status, 'PASS');
+  const watcherChk = fullReport.checks.find(c => c.id === 'watcher');
+  assert.equal(watcherChk?.status, 'PASS');
+  assert.ok(watcherChk?.detail.includes(customWs));
+
+  // 3. Explicit options.* take precedence over invalid/symlinked KUCODE_* env vars
+  const ovSymlink = path.join(tmp, 'ov-symlink');
+  fs.symlinkSync(ovFull, ovSymlink);
+  const precReport = await withTempEnv({
+    KUCODE_OPENVSCODE_DIR: ovSymlink,
+    KUCODE_WORKSPACE_DIR: 'relative/ws',
+    KUCODE_MOUNT_DIRS: 'relative/mnt',
+  }, () => doctor(['--runtime-only'], {
+    openvscodeBin: fullBin,
+    ptyModule: require(path.join(ovFull, 'node_modules/node-pty')),
+    watcherModule: require(path.join(ovFull, 'node_modules/@parcel/watcher')),
+    workspaceDir: wsDir,
+    mountDirs: [mntA],
+    caCertPath: caPath,
+  }));
+  assert.equal(precReport.ok, true);
+  for (const id of ['runtime-binaries', 'pty', 'watcher', 'bind-mounts']) {
+    assert.equal(precReport.checks.find(c => c.id === id)?.status, 'PASS');
+  }
+
+  // 4. Empty string KUCODE_* preserves unset host NOT RUN semantics
+  const unsetReport = await withTempEnv({
+    KUCODE_OPENVSCODE_DIR: undefined,
+    KUCODE_WORKSPACE_DIR: undefined,
+    KUCODE_MOUNT_DIRS: undefined,
+  }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+  const emptyReport = await withTempEnv({
+    KUCODE_OPENVSCODE_DIR: '',
+    KUCODE_WORKSPACE_DIR: '',
+    KUCODE_MOUNT_DIRS: '',
+  }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+  for (const id of ['runtime-binaries', 'pty', 'watcher', 'bind-mounts']) {
+    assert.equal(
+      emptyReport.checks.find(c => c.id === id)?.status,
+      unsetReport.checks.find(c => c.id === id)?.status,
+    );
+  }
+
+  // 5. Reject symlink (with and without trailing slash), relative, missing, file, NUL for KUCODE_OPENVSCODE_DIR
+  const regularFile = path.join(tmp, 'plain-file');
+  fs.writeFileSync(regularFile, 'x', 'utf8');
+  for (const badOv of [
+    ovSymlink,
+    `${ovSymlink}/`,
+    'relative/ov',
+    path.join(tmp, 'missing-ov'),
+    regularFile,
+  ]) {
+    const r = await withTempEnv({
+      KUCODE_OPENVSCODE_DIR: badOv,
+      KUCODE_WORKSPACE_DIR: wsDir,
+      KUCODE_MOUNT_DIRS: mntA,
+    }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+    assert.equal(r.ok, false);
+    for (const id of ['runtime-binaries', 'pty', 'watcher']) {
+      assert.equal(r.checks.find(c => c.id === id)?.status, 'FAIL', `Expected ${id} FAIL for ${JSON.stringify(badOv)}`);
+    }
+  }
+  const nulOvReport = await doctor(['--runtime-only'], {
+    caCertPath: caPath,
+    env: {
+      ...process.env,
+      KUCODE_OPENVSCODE_DIR: `${ovFull}\0nul`,
+      KUCODE_WORKSPACE_DIR: wsDir,
+      KUCODE_MOUNT_DIRS: mntA,
+    },
+  });
+  assert.equal(nulOvReport.ok, false);
+  for (const id of ['runtime-binaries', 'pty', 'watcher']) {
+    assert.equal(nulOvReport.checks.find(c => c.id === id)?.status, 'FAIL');
+  }
+  assert.equal(validateConfinedDirectory(`${ovFull}\0nul`), null);
+
+  // Reject symlinked or non-executable bin/openvscode-server under valid KUCODE_OPENVSCODE_DIR
+  const ovBadBin = path.join(tmp, 'ov-bad-bin');
+  fs.mkdirSync(path.join(ovBadBin, 'bin'), {recursive: true});
+  const targetBin = path.join(tmp, 'real-bin');
+  fs.writeFileSync(targetBin, '#!/bin/sh\n', {mode: 0o755});
+  fs.chmodSync(targetBin, 0o755);
+  fs.symlinkSync(targetBin, path.join(ovBadBin, 'bin/openvscode-server'));
+  const badBinReport = await withTempEnv({
+    KUCODE_OPENVSCODE_DIR: ovBadBin,
+    KUCODE_WORKSPACE_DIR: wsDir,
+    KUCODE_MOUNT_DIRS: mntA,
+  }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+  assert.equal(badBinReport.checks.find(c => c.id === 'runtime-binaries')?.status, 'FAIL');
+
+  // 6. Reject symlink, relative, missing, file, NUL for KUCODE_WORKSPACE_DIR even before loading @parcel/watcher
+  const wsSymlink = path.join(tmp, 'ws-symlink');
+  fs.symlinkSync(wsDir, wsSymlink);
+  for (const badWs of [
+    wsSymlink,
+    `${wsSymlink}/`,
+    'relative/ws',
+    path.join(tmp, 'missing-ws'),
+    regularFile,
+  ]) {
+    const r = await withTempEnv({
+      KUCODE_OPENVSCODE_DIR: ovMinimal,
+      KUCODE_WORKSPACE_DIR: badWs,
+      KUCODE_MOUNT_DIRS: mntA,
+    }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+    assert.equal(r.checks.find(c => c.id === 'watcher')?.status, 'FAIL');
+  }
+  const nulWsReport = await doctor(['--runtime-only'], {
+    caCertPath: caPath,
+    env: {
+      ...process.env,
+      KUCODE_OPENVSCODE_DIR: ovMinimal,
+      KUCODE_WORKSPACE_DIR: `${wsDir}\0nul`,
+      KUCODE_MOUNT_DIRS: mntA,
+    },
+  });
+  assert.equal(nulWsReport.checks.find(c => c.id === 'watcher')?.status, 'FAIL');
+
+  // 7. KUCODE_MOUNT_DIRS rejects 0 segments, >16 segments, symlink, relative, missing, file, NUL; allows exactly 16
+  const sixteenDirs = Array.from({length: 16}, (_, i) => {
+    const d = path.join(tmp, `m16-${i}`);
+    fs.mkdirSync(d, {recursive: true});
+    return d;
+  });
+  const ok16 = await withTempEnv({
+    KUCODE_OPENVSCODE_DIR: ovMinimal,
+    KUCODE_WORKSPACE_DIR: wsDir,
+    KUCODE_MOUNT_DIRS: sixteenDirs.join(path.delimiter),
+  }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+  assert.equal(ok16.checks.find(c => c.id === 'bind-mounts')?.status, 'PASS');
+
+  const seventeenth = path.join(tmp, 'm16-16');
+  fs.mkdirSync(seventeenth, {recursive: true});
+  const mntSymlink = path.join(tmp, 'mnt-symlink');
+  fs.symlinkSync(mntA, mntSymlink);
+  for (const badMounts of [
+    '   ',
+    ` ${path.delimiter} ${path.delimiter} `,
+    [...sixteenDirs, seventeenth].join(path.delimiter),
+    mntSymlink,
+    `${mntSymlink}/`,
+    'relative/mount',
+    path.join(tmp, 'missing-mount'),
+    regularFile,
+  ]) {
+    const r = await withTempEnv({
+      KUCODE_OPENVSCODE_DIR: ovMinimal,
+      KUCODE_WORKSPACE_DIR: wsDir,
+      KUCODE_MOUNT_DIRS: badMounts,
+    }, () => doctor(['--runtime-only'], {caCertPath: caPath}));
+    assert.equal(r.checks.find(c => c.id === 'bind-mounts')?.status, 'FAIL');
+  }
+  const nulMntReport = await doctor(['--runtime-only'], {
+    caCertPath: caPath,
+    env: {
+      ...process.env,
+      KUCODE_OPENVSCODE_DIR: ovMinimal,
+      KUCODE_WORKSPACE_DIR: wsDir,
+      KUCODE_MOUNT_DIRS: `${mntA}\0nul`,
+    },
+  });
+  assert.equal(nulMntReport.checks.find(c => c.id === 'bind-mounts')?.status, 'FAIL');
+});
+
+test('runLogs honors KUCODE_LOGS_FALLBACK_PATH precedence, confinement, and redactAdminToken', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-logs-env-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  // Obtain an unused port so bridge requests fail with ECONNREFUSED (!err.httpStatus)
+  const unusedServer = http.createServer();
+  await new Promise(resolve => unusedServer.listen(0, '127.0.0.1', resolve));
+  const deadPort = unusedServer.address().port;
+  await new Promise(resolve => unusedServer.close(resolve));
+
+  const secretTok = ['adm', '_tok_', 'unit_secret_9911'].join('');
+  const envFallback = path.join(tmp, 'env-fallback.md');
+  const optFallback = path.join(tmp, 'opt-fallback.md');
+  fs.writeFileSync(envFallback, `# Env Fallback\nleaked=${secretTok}\n`, 'utf8');
+  fs.writeFileSync(optFallback, `# Opt Fallback\nleaked=${secretTok}\n`, 'utf8');
+
+  // 1. options.offlineFallbackPath takes precedence over KUCODE_LOGS_FALLBACK_PATH and redacts token
+  await withTempEnv({
+    KUCODE_ADMIN_PORT: String(deadPort),
+    KUCODE_ADMIN_TOKEN: secretTok,
+    KUCODE_LOGS_FALLBACK_PATH: envFallback,
+  }, async () => {
+    const out = await runLogs(['show', 'latest', '--ai'], {offlineFallbackPath: optFallback});
+    assert.match(out, /# Opt Fallback/);
+    assert.equal(out.includes(secretTok), false);
+    assert.match(out, /\[REDACTED\]/);
+  });
+
+  // 2. KUCODE_LOGS_FALLBACK_PATH redacts token on show and export
+  const exportedDest = path.join(tmp, 'exported-env.md');
+  await withTempEnv({
+    KUCODE_ADMIN_PORT: String(deadPort),
+    KUCODE_ADMIN_TOKEN: secretTok,
+    KUCODE_LOGS_FALLBACK_PATH: envFallback,
+  }, async () => {
+    const showOut = await runLogs(['show', 'latest', '--ai']);
+    assert.match(showOut, /# Env Fallback/);
+    assert.equal(showOut.includes(secretTok), false);
+    assert.match(showOut, /\[REDACTED\]/);
+
+    const expPath = (await runLogs(['export', 'latest', exportedDest, '--ai'])).trim();
+    assert.equal(expPath, exportedDest);
+    const expText = fs.readFileSync(exportedDest, 'utf8');
+    assert.match(expText, /# Env Fallback/);
+    assert.equal(expText.includes(secretTok), false);
+    assert.match(expText, /\[REDACTED\]/);
+  });
+
+  // 3. Invalid/symlink/relative/dir/missing/NUL KUCODE_LOGS_FALLBACK_PATH rethrows original error
+  const fallbackSymlink = path.join(tmp, 'fallback-symlink.md');
+  fs.symlinkSync(envFallback, fallbackSymlink);
+  for (const badPath of [
+    fallbackSymlink,
+    'relative/fallback.md',
+    path.join(tmp, 'missing-fallback.md'),
+    tmp,
+  ]) {
+    await withTempEnv({
+      KUCODE_ADMIN_PORT: String(deadPort),
+      KUCODE_ADMIN_TOKEN: secretTok,
+      KUCODE_LOGS_FALLBACK_PATH: badPath,
+    }, async () => {
+      await assert.rejects(
+        () => runLogs(['show', 'latest', '--ai']),
+        /ECONNREFUSED|connect|unavailable|timeout/i,
+      );
+    });
+  }
+  await withTempEnv({
+    KUCODE_ADMIN_PORT: String(deadPort),
+    KUCODE_ADMIN_TOKEN: secretTok,
+  }, async () => {
+    await assert.rejects(
+      () => runLogs(['show', 'latest', '--ai'], {env: {...process.env, KUCODE_LOGS_FALLBACK_PATH: `${envFallback}\0nul`}}),
+      /ECONNREFUSED|connect|unavailable|timeout/i,
+    );
+    await assert.rejects(
+      () => runLogs(['show', 'latest', '--ai'], {offlineFallbackPath: `${envFallback}\0nul`}),
+      /ECONNREFUSED|connect|unavailable|timeout/i,
+    );
+  });
+  assert.equal(validateConfinedRegularFile(`${envFallback}\0nul`), null);
+});
+
 
