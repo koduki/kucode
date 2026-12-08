@@ -2308,6 +2308,12 @@ class SessionLogStore(
                 (message.contains("VRI[PopupWindow:", ignoreCase = true) &&
                     message.contains("Dropping event due to root view being removed", ignoreCase = true)) ->
                 "benign: Android PopupWindow dismiss hover/input race"
+            message.contains("variations_seed_loader", ignoreCase = true) &&
+                message.contains("Seed missing signature", ignoreCase = true) ->
+                "benign: Chromium WebView variations seed unsigned in offline/dev environment"
+            message.contains("OpenGLRenderer", ignoreCase = true) &&
+                message.contains("Unknown dataspace 0", ignoreCase = true) ->
+                "benign: Android XR OpenGLRenderer unknown dataspace notice"
             else -> null
         }
 

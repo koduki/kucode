@@ -1,8 +1,8 @@
-plugins { id("com.android.application") version "9.5.1" }
+plugins { id("com.android.application") }
 android {
     namespace = "dev.koduki.kucode.probe"
-    compileSdk = 37
-    buildToolsVersion = "36.0.0"
+    compileSdk = (findProperty("probeCompileSdk")?.toString()?.toIntOrNull()) ?: 36
+    buildToolsVersion = (findProperty("probeBuildTools")?.toString()) ?: "35.0.0"
     defaultConfig {
         applicationId = "dev.koduki.kucode.probe"
         minSdk = 34

@@ -628,4 +628,19 @@ class SessionLogStoreTest {
             deleteTreeNoFollow(dir)
         }
     }
+
+    @Test
+    fun classifyBenignReasonFiltersChromiumSeedAndXrOpenGlDataspaceNotices() {
+        assertNotNull(
+            SessionLogStore.classifyBenignReason(
+                "E/chromium: [1209/065403.157064:ERROR:android_webview/browser/variations/variations_seed_loader.cc:36] Seed missing signature.",
+            ),
+        )
+        assertNotNull(
+            SessionLogStore.classifyBenignReason("W/OpenGLRenderer: Unknown dataspace 0"),
+        )
+        assertNull(
+            SessionLogStore.classifyBenignReason("E/AndroidRuntime: FATAL EXCEPTION: main"),
+        )
+    }
 }

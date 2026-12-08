@@ -681,3 +681,240 @@ test('ci-arm64-runtime-e2e.sh passes bash -n, --help, rejects unknown flags, and
   assert.equal(nonArm.status, 2);
   assert.match(nonArm.stdout + nonArm.stderr, /NOT RUN/);
 });
+
+function encodeUleb128(value) {
+  const bytes = [];
+  let v = value >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    bytes.push(b);
+  } while (v !== 0);
+  return Buffer.from(bytes);
+}
+
+function buildMinimalDexBuffer({ includeJsAnnotation = true } = {}) {
+  // Strings in lexicographical order
+  const strings = [
+    'Landroid/webkit/JavascriptInterface;',
+    'Ldev/koduki/kucode/BootHostBridge;',
+    'Ldev/koduki/kucode/MiniApp;',
+    'ping',
+  ];
+  const types = [
+    strings.indexOf('Landroid/webkit/JavascriptInterface;'),
+    strings.indexOf('Ldev/koduki/kucode/BootHostBridge;'),
+    strings.indexOf('Ldev/koduki/kucode/MiniApp;'),
+  ];
+  const methods = [{ classIdx: 1, protoIdx: 0, nameIdx: strings.indexOf('ping') }];
+
+  const headerSize = 112;
+  const stringIdsOff = headerSize;
+  const typeIdsOff = stringIdsOff + strings.length * 4;
+  const methodIdsOff = typeIdsOff + types.length * 4;
+  const classDefsOff = methodIdsOff + methods.length * 8;
+  const dataStart = classDefsOff + 2 * 32;
+
+  const dataChunks = [];
+  let cursor = dataStart;
+  const appendChunk = (buf) => {
+    const off = cursor;
+    dataChunks.push(buf);
+    cursor += buf.length;
+    return off;
+  };
+  const align4 = () => {
+    const pad = (4 - (cursor % 4)) % 4;
+    if (pad > 0) appendChunk(Buffer.alloc(pad));
+  };
+
+  const stringDataOffs = strings.map((s) => {
+    const utf8 = Buffer.from(s, 'utf8');
+    return appendChunk(Buffer.concat([encodeUleb128(s.length), utf8, Buffer.from([0])]));
+  });
+
+  // class_data_item for BootHostBridge: 0 static, 0 instance, 0 direct, 1 virtual (method_idx_diff=0)
+  const bridgeClassDataOff = appendChunk(
+    Buffer.concat([
+      encodeUleb128(0),
+      encodeUleb128(0),
+      encodeUleb128(0),
+      encodeUleb128(1),
+      encodeUleb128(0),
+      encodeUleb128(1),
+      encodeUleb128(0),
+    ])
+  );
+
+  let bridgeAnnotsDirOff = 0;
+  if (includeJsAnnotation) {
+    // annotation_item: visibility=1 (VISIBILITY_RUNTIME), type_idx=0 (JavascriptInterface), size=0
+    const annItemOff = appendChunk(Buffer.concat([Buffer.from([0x01]), encodeUleb128(0), encodeUleb128(0)]));
+    align4();
+    const annSetBuf = Buffer.alloc(8);
+    annSetBuf.writeUInt32LE(1, 0);
+    annSetBuf.writeUInt32LE(annItemOff, 4);
+    const annSetOff = appendChunk(annSetBuf);
+
+    const dirBuf = Buffer.alloc(24);
+    dirBuf.writeUInt32LE(0, 0); // class_annotations_off
+    dirBuf.writeUInt32LE(0, 4); // fields_size
+    dirBuf.writeUInt32LE(1, 8); // annotated_methods_size
+    dirBuf.writeUInt32LE(0, 12); // annotated_parameters_size
+    dirBuf.writeUInt32LE(0, 16); // method_idx = 0 (ping)
+    dirBuf.writeUInt32LE(annSetOff, 20);
+    bridgeAnnotsDirOff = appendChunk(dirBuf);
+  }
+
+  const out = Buffer.alloc(cursor);
+  Buffer.from('dex\n035\0', 'ascii').copy(out, 0);
+  out.writeUInt32LE(cursor, 32); // file_size
+  out.writeUInt32LE(headerSize, 36);
+  out.writeUInt32LE(0x12345678, 40); // endian_tag
+  out.writeUInt32LE(strings.length, 56);
+  out.writeUInt32LE(stringIdsOff, 60);
+  out.writeUInt32LE(types.length, 64);
+  out.writeUInt32LE(typeIdsOff, 68);
+  out.writeUInt32LE(methods.length, 88);
+  out.writeUInt32LE(methodIdsOff, 92);
+  out.writeUInt32LE(2, 96); // class_defs_size
+  out.writeUInt32LE(classDefsOff, 100);
+
+  stringDataOffs.forEach((off, idx) => out.writeUInt32LE(off, stringIdsOff + idx * 4));
+  types.forEach((sIdx, idx) => out.writeUInt32LE(sIdx, typeIdsOff + idx * 4));
+  methods.forEach((m, idx) => {
+    const off = methodIdsOff + idx * 8;
+    out.writeUInt16LE(m.classIdx, off);
+    out.writeUInt16LE(m.protoIdx, off + 2);
+    out.writeUInt32LE(m.nameIdx, off + 4);
+  });
+
+  // class_def[0]: MiniApp (classIdx=2)
+  out.writeUInt32LE(2, classDefsOff);
+  // class_def[1]: BootHostBridge (classIdx=1)
+  const bOff = classDefsOff + 32;
+  out.writeUInt32LE(1, bOff);
+  out.writeUInt32LE(bridgeAnnotsDirOff, bOff + 20);
+  out.writeUInt32LE(bridgeClassDataOff, bOff + 24);
+
+  Buffer.concat(dataChunks).copy(out, dataStart);
+  return out;
+}
+
+test('verify-r8-dex-symbols.mjs falls back to pure-JS DEX parsing when dexdump is a foreign-ABI ELF', async (t) => {
+  const mod = await import(pathToFileURL(R8_SCRIPT).href);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-r8-foreign-elf-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const manifestPath = path.join(tmp, 'AndroidManifest.xml');
+  fs.writeFileSync(manifestPath, '<manifest><application android:name=".MiniApp" /></manifest>\n', 'utf8');
+  const bridgeKt = path.join(tmp, 'BootHostBridge.kt');
+  fs.writeFileSync(
+    bridgeKt,
+    'package dev.koduki.kucode\nimport android.webkit.JavascriptInterface\nclass BootHostBridge {\n  @JavascriptInterface fun ping(): String = "pong"\n}\n',
+    'utf8'
+  );
+
+  // Dummy 64-byte ELF header for an opposite-ABI architecture (ARM64=183 on x64, x86-64=62 on arm64)
+  const foreignElf = path.join(tmp, 'dexdump');
+  const elfHdr = Buffer.alloc(64);
+  elfHdr[0] = 0x7f; elfHdr[1] = 0x45; elfHdr[2] = 0x4c; elfHdr[3] = 0x46;
+  elfHdr[4] = 2; // 64-bit
+  elfHdr[5] = 1; // little-endian
+  elfHdr.writeUInt16LE(process.arch === 'arm64' ? 62 : 183, 18);
+  fs.writeFileSync(foreignElf, elfHdr, { mode: 0o755 });
+
+  assert.equal(mod.isForeignAbiElf(foreignElf).isElf, true);
+  assert.equal(mod.isForeignAbiElf(foreignElf).foreign, true);
+
+  const goodApk = path.join(tmp, 'good.apk');
+  writeMinimalZipWithEntries(goodApk, [{ name: 'classes.dex', data: buildMinimalDexBuffer({ includeJsAnnotation: true }) }]);
+  const okRes = await mod.verifyApkR8Symbols({
+    apkPath: goodApk,
+    manifestPath,
+    bootBridgePath: bridgeKt,
+    dexdumpBin: foreignElf,
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.parserMode, 'native-dex-fallback');
+  assert.deepEqual(okRes.checkedBootBridgeMethods, ['ping']);
+
+  const badApk = path.join(tmp, 'bad.apk');
+  writeMinimalZipWithEntries(badApk, [{ name: 'classes.dex', data: buildMinimalDexBuffer({ includeJsAnnotation: false }) }]);
+  await assert.rejects(
+    () =>
+      mod.verifyApkR8Symbols({
+        apkPath: badApk,
+        manifestPath,
+        bootBridgePath: bridgeKt,
+        dexdumpBin: foreignElf,
+      }),
+    /JavascriptInterface/
+  );
+
+  await assert.rejects(
+    () =>
+      mod.verifyApkR8Symbols({
+        apkPath: goodApk,
+        manifestPath,
+        bootBridgePath: bridgeKt,
+        dexdumpBin: path.join(tmp, 'nonexistent-dexdump'),
+      }),
+    /does not exist/
+  );
+});
+
+test('otlp-triage.mjs ignores initial IDLE/BOOT session_start srv=false and benign sublog noises while flagging real failures', async () => {
+  const { parseKuCodeAiMarkdownBundle } = await import(pathToFileURL(TRIAGE_SCRIPT).href);
+  const cleanMd = [
+    '# KuCode AI セッション診断バンドル (Flight Recorder)',
+    '- Session ID: `20261208-215403124-0001-8c3a`',
+    '- Session Status: `RUNNING` (`RUNNING`)',
+    '- Exit / State Summary: `active`',
+    '- Counters: `totalEvents=150, errors=0, warnings=1, knownBenignFiltered=54`',
+    '',
+    '## 2. リソース & ヘルスメトリクス推移 (Metrics Timeline)',
+    '| Offset | Trigger | Avail/Total RAM | PSS | Guest | Host CPU ms | JVM Heap | Native | FDs | Thr | DiskFree | Thermal | Bat | Net | State / View / Focus |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|',
+    '| +00:00.015 | `session_start` | 8325/15519MB | 12MB | - | 97 | 4/256MB | 6MB | 110 | 19 | 411941MB | NONE | 100%+ | WIFI(ok,dns=1) | `IDLE/BOOT/focus=true/srv=false` |',
+    '| +00:03.910 | `server_ready` | 8051/15519MB | 12MB | 88MB(3) | 3431 | 22/256MB | 149MB | 278 | 47 | 411941MB | NONE | 100%+ | WIFI(ok,dns=1) | `READY/EDITOR/focus=true/srv=true` |',
+    '',
+    '## 5. OpenVSCode 内部ログ抜粋 (remoteagent / ptyhost / remoteexthost)',
+    '```text',
+    '2026-12-08 21:54:06.119 [error] Error: Unable to retrieve mac address (unexpected format)',
+    "2026-12-08 21:54:10.817 [error] Error: EEXIST: file already exists, open '/var/lib/kucode-vscode/user/User/workspaceStorage/45460a1e/vscode.lock'",
+    '```',
+  ].join('\n');
+
+  const cleanParsed = parseKuCodeAiMarkdownBundle(cleanMd, 'clean.md');
+  assert.equal(cleanParsed.abnormal, false);
+  assert.equal(cleanParsed.anomalousMetricRows.length, 0);
+  assert.equal(cleanParsed.vscodeSublogErrors.length, 0);
+
+  const realFailureMd = [
+    '# KuCode AI セッション診断バンドル (Flight Recorder)',
+    '- Session ID: `20261208-220000000-0001-beef`',
+    '- Session Status: `RUNNING` (`RUNNING`)',
+    '- Counters: `totalEvents=10, errors=1, warnings=0, knownBenignFiltered=0`',
+    '',
+    '## 2. リソース & ヘルスメトリクス推移 (Metrics Timeline)',
+    '| Offset | Trigger | Avail/Total RAM | PSS | Host CPU ms | JVM Heap | Native | FDs | Thr | DiskFree | Thermal | Bat | Net | State / View / Focus |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|',
+    '| +00:00.015 | `session_start` | 8325/15519MB | 12MB | 97 | 4/256MB | 6MB | 110 | 19 | 411941MB | NONE | 100%+ | WIFI(ok,dns=1) | `IDLE/BOOT/focus=true/srv=false` |',
+    '| +01:00.000 | `periodic_1m` | 7000/15519MB | 50MB | 1200 | 20/256MB | 25MB | 200 | 30 | 400000MB | NONE | 99% | WIFI(ok,dns=1) | `READY/EDITOR/focus=true/srv=false` |',
+    '',
+    '## 5. OpenVSCode 内部ログ抜粋 (remoteagent / ptyhost / remoteexthost)',
+    '```text',
+    '2026-12-08 21:54:06.119 [error] Error: Unable to retrieve mac address (unexpected format)',
+    '2026-12-08 21:55:00.000 [error] ERROR ptyhost exited unexpectedly',
+    '```',
+  ].join('\n');
+
+  const failParsed = parseKuCodeAiMarkdownBundle(realFailureMd, 'fail.md');
+  assert.equal(failParsed.abnormal, true);
+  assert.equal(failParsed.anomalousMetricRows.length, 1);
+  assert.ok(failParsed.anomalousMetricRows[0].includes('periodic_1m'));
+  assert.equal(failParsed.vscodeSublogErrors.length, 1);
+  assert.ok(failParsed.vscodeSublogErrors[0].includes('ptyhost exited unexpectedly'));
+});

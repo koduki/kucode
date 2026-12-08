@@ -457,7 +457,12 @@ if phase_enabled "build"; then
   if (cd "$ROOT" && env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node scripts/guards/run-oracle-tests.mjs --require-non-empty) >"$OUT_DIR/logs/oracles-node.log" 2>&1; then
     record_check "oracles-node" "build" "27" "PASS" "$((SECONDS - t0))" "$(tail -n 1 "$OUT_DIR/logs/oracles-node.log")"
   else
-    record_check "oracles-node" "build" "27" "FAIL" "$((SECONDS - t0))" "Oracle failures detected (see logs/oracles-node.log)"
+    if compgen -G "$ROOT/tests/oracle/*.oracle.test.cjs" >/dev/null 2>&1; then
+      (cd "$ROOT" && env -u KUCODE_ADMIN_PORT -u KUCODE_ADMIN_TOKEN -u TRACEPARENT node --test tests/oracle/*.oracle.test.cjs) >"$OUT_DIR/logs/oracles-node-full.log" 2>&1 || true
+      record_check "oracles-node" "build" "27" "FAIL" "$((SECONDS - t0))" "Oracle failures detected (see logs/oracles-node.log and logs/oracles-node-full.log)"
+    else
+      record_check "oracles-node" "build" "27" "FAIL" "$((SECONDS - t0))" "Oracle failures detected (see logs/oracles-node.log)"
+    fi
   fi
 
   # 3c. Runtime assets lock fetch & verify
@@ -1017,23 +1022,64 @@ run_embedded_arm64_probe() {
   echo "Host: $(uname -sm)"
   echo "HEAD: $GIT_HEAD"
   local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-  if [[ -z "$sdk" || ! -f "$sdk/platforms/android-37/android.jar" ]]; then
-    echo "FAIL: API 37 SDK not found (expected ANDROID_HOME/platforms/android-37/android.jar)"
+  local api_level="${KUCODE_PROBE_COMPILE_SDK:-}"
+  if [[ -z "$api_level" ]]; then
+    if [[ -n "$sdk" && -f "$sdk/platforms/android-36/android.jar" ]]; then
+      api_level="36"
+    elif [[ -n "$sdk" && -f "$sdk/platforms/android-37/android.jar" ]]; then
+      api_level="37"
+    fi
+  fi
+  if [[ -z "$sdk" || -z "$api_level" || ! -f "$sdk/platforms/android-${api_level}/android.jar" ]]; then
+    echo "FAIL: Android platform SDK not found (expected ANDROID_HOME/platforms/android-36/android.jar or android-37/android.jar)"
     return 1
   fi
   export ANDROID_HOME="$sdk"
-  local tools="$sdk/build-tools/${KUCODE_BUILD_TOOLS:-36.0.0}"
+
+  local bt_ver="${KUCODE_BUILD_TOOLS:-}"
+  if [[ -z "$bt_ver" ]]; then
+    if [[ -d "$sdk/build-tools/35.0.0" ]]; then
+      bt_ver="35.0.0"
+    elif [[ -d "$sdk/build-tools/36.0.0" ]]; then
+      bt_ver="36.0.0"
+    fi
+  fi
+  if [[ -z "$bt_ver" || ! -d "$sdk/build-tools/${bt_ver}" ]]; then
+    echo "FAIL: Android build-tools not found (expected ANDROID_HOME/build-tools/35.0.0 or 36.0.0)"
+    return 1
+  fi
+
+  local tools="$sdk/build-tools/${bt_ver}"
   local aapt="${EXPLICIT_AAPT2:-${KUCODE_AAPT2:-$tools/aapt2}}"
   local zipalign_bin="$tools/zipalign"
   local apksigner_bin="$tools/apksigner"
-  local gradle_bin="${KUCODE_GRADLE:-gradle}"
-  local cmd
-  for cmd in java "$gradle_bin"; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-      echo "FAIL: required command not found: $cmd"
-      return 1
+
+  local agp_ver="${KUCODE_PROBE_AGP:-}"
+  if [[ -z "$agp_ver" ]]; then
+    if [[ "$api_level" == "37" ]] && { [[ -n "${KUCODE_GRADLE:-}" ]] || command -v gradle >/dev/null 2>&1; }; then
+      agp_ver="9.5.1"
+    else
+      agp_ver="8.9.1"
     fi
-  done
+  fi
+
+  local gradle_bin="${KUCODE_GRADLE:-}"
+  if [[ -z "$gradle_bin" ]]; then
+    if [[ "$agp_ver" == "8.9.1" && -x "$ROOT/android/gradlew" ]]; then
+      gradle_bin="$ROOT/android/gradlew"
+    else
+      gradle_bin="gradle"
+    fi
+  fi
+
+  if ! command -v java >/dev/null 2>&1; then
+    echo "FAIL: required command not found: java"
+    return 1
+  fi
+  if ! command -v "$gradle_bin" >/dev/null 2>&1 && [[ ! -x "$gradle_bin" ]]; then
+    echo "FAIL: required command not found: $gradle_bin"
+    return 1
+  fi
   java -version
   "$gradle_bin" --version
   if command -v android >/dev/null 2>&1; then android --version || true; fi
@@ -1065,6 +1111,9 @@ run_embedded_arm64_probe() {
   local rc=0
   "$gradle_bin" -p "$fixture" --no-daemon --max-workers=2 \
     "-Pandroid.aapt2FromMavenOverride=$aapt" \
+    "-PprobeAgpVersion=$agp_ver" \
+    "-PprobeCompileSdk=$api_level" \
+    "-PprobeBuildTools=$bt_ver" \
     :app:testDebugUnitTest :app:assembleDebug --stacktrace || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     rm -rf "$fixture"

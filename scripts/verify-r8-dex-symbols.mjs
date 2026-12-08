@@ -679,6 +679,236 @@ function streamDexdumpIntoParser(dexdumpBin, dexFile, parser) {
   });
 }
 
+const ELF_MACHINE_BY_ARCH = {
+  x64: 62,
+  arm64: 183,
+  ia32: 3,
+  arm: 40,
+  riscv64: 243,
+};
+
+export function isForeignAbiElf(filePath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const hdr = Buffer.alloc(20);
+    const bytesRead = fs.readSync(fd, hdr, 0, 20, 0);
+    if (bytesRead < 20) {
+      return { isElf: false, foreign: false, machine: null };
+    }
+    if (hdr[0] !== 0x7f || hdr[1] !== 0x45 || hdr[2] !== 0x4c || hdr[3] !== 0x46) {
+      return { isElf: false, foreign: false, machine: null };
+    }
+    const eiData = hdr[5];
+    const machine = eiData === 2 ? hdr.readUInt16BE(18) : hdr.readUInt16LE(18);
+    const expected = ELF_MACHINE_BY_ARCH[process.arch];
+    const foreign = process.platform !== "linux" || (expected !== undefined && machine !== expected);
+    return { isElf: true, foreign, machine };
+  } catch {
+    return { isElf: false, foreign: false, machine: null };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function readUleb128(buf, offset) {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  for (let i = 0; i < 5; i += 1) {
+    if (pos >= buf.length) {
+      throw new Error(`DEX ULEB128 out of bounds at offset ${pos}`);
+    }
+    const byte = buf[pos];
+    pos += 1;
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return { value: result >>> 0, nextOffset: pos };
+    }
+    shift += 7;
+  }
+  throw new Error(`Invalid DEX ULEB128 (>5 bytes) at offset ${offset}`);
+}
+
+export function parseDexBuffer(buf, classesByDescriptor = new Map()) {
+  if (!Buffer.isBuffer(buf) || buf.length < 112) {
+    throw new Error("Invalid DEX buffer: smaller than 112-byte header");
+  }
+  if (buf[0] !== 0x64 || buf[1] !== 0x65 || buf[2] !== 0x78 || buf[3] !== 0x0a || buf[7] !== 0x00) {
+    throw new Error("Invalid DEX magic");
+  }
+  if (buf.readUInt32LE(40) !== 0x12345678) {
+    throw new Error("Unsupported DEX endianness");
+  }
+
+  const stringIdsSize = buf.readUInt32LE(56);
+  const stringIdsOff = buf.readUInt32LE(60);
+  const typeIdsSize = buf.readUInt32LE(64);
+  const typeIdsOff = buf.readUInt32LE(68);
+  const methodIdsSize = buf.readUInt32LE(88);
+  const methodIdsOff = buf.readUInt32LE(92);
+  const classDefsSize = buf.readUInt32LE(96);
+  const classDefsOff = buf.readUInt32LE(100);
+
+  const stringCache = new Map();
+  const getString = (idx) => {
+    if (idx < 0 || idx >= stringIdsSize) {
+      throw new Error(`DEX string_id index out of range: ${idx}`);
+    }
+    if (stringCache.has(idx)) return stringCache.get(idx);
+    const idOff = stringIdsOff + idx * 4;
+    if (idOff + 4 > buf.length) {
+      throw new Error(`DEX string_ids entry out of bounds: ${idx}`);
+    }
+    const dataOff = buf.readUInt32LE(idOff);
+    const { nextOffset } = readUleb128(buf, dataOff);
+    let end = nextOffset;
+    while (end < buf.length && buf[end] !== 0) {
+      end += 1;
+    }
+    if (end >= buf.length && buf[end - 1] !== 0) {
+      throw new Error(`Unterminated DEX string at ${dataOff}`);
+    }
+    const value = buf.subarray(nextOffset, end).toString("utf8");
+    stringCache.set(idx, value);
+    return value;
+  };
+
+  const getType = (idx) => {
+    if (idx < 0 || idx >= typeIdsSize) {
+      throw new Error(`DEX type_id index out of range: ${idx}`);
+    }
+    const off = typeIdsOff + idx * 4;
+    if (off + 4 > buf.length) {
+      throw new Error(`DEX type_ids entry out of bounds: ${idx}`);
+    }
+    return getString(buf.readUInt32LE(off));
+  };
+
+  const getMethodName = (idx) => {
+    if (idx < 0 || idx >= methodIdsSize) {
+      throw new Error(`DEX method_id index out of range: ${idx}`);
+    }
+    const off = methodIdsOff + idx * 8;
+    if (off + 8 > buf.length) {
+      throw new Error(`DEX method_ids entry out of bounds: ${idx}`);
+    }
+    return getString(buf.readUInt32LE(off + 4));
+  };
+
+  const getOrCreateClass = (descriptor) => {
+    let entry = classesByDescriptor.get(descriptor);
+    if (!entry) {
+      entry = { methods: new Set(), jsAnnotatedMethods: new Set() };
+      classesByDescriptor.set(descriptor, entry);
+    }
+    return entry;
+  };
+
+  for (let i = 0; i < classDefsSize; i += 1) {
+    const base = classDefsOff + i * 32;
+    if (base + 32 > buf.length) {
+      throw new Error(`DEX class_def entry out of bounds: ${i}`);
+    }
+    const classIdx = buf.readUInt32LE(base);
+    const annotationsOff = buf.readUInt32LE(base + 20);
+    const classDataOff = buf.readUInt32LE(base + 24);
+    const entry = getOrCreateClass(getType(classIdx));
+
+    if (classDataOff !== 0) {
+      let pos = classDataOff;
+      const sf = readUleb128(buf, pos);
+      pos = sf.nextOffset;
+      const inf = readUleb128(buf, pos);
+      pos = inf.nextOffset;
+      const dm = readUleb128(buf, pos);
+      pos = dm.nextOffset;
+      const vm = readUleb128(buf, pos);
+      pos = vm.nextOffset;
+
+      const totalFields = sf.value + inf.value;
+      for (let f = 0; f < totalFields; f += 1) {
+        pos = readUleb128(buf, pos).nextOffset;
+        pos = readUleb128(buf, pos).nextOffset;
+      }
+
+      let methodIdx = 0;
+      for (let m = 0; m < dm.value; m += 1) {
+        const diff = readUleb128(buf, pos);
+        pos = diff.nextOffset;
+        methodIdx += diff.value;
+        pos = readUleb128(buf, pos).nextOffset; // access_flags
+        pos = readUleb128(buf, pos).nextOffset; // code_off
+        entry.methods.add(getMethodName(methodIdx));
+      }
+
+      methodIdx = 0;
+      for (let m = 0; m < vm.value; m += 1) {
+        const diff = readUleb128(buf, pos);
+        pos = diff.nextOffset;
+        methodIdx += diff.value;
+        pos = readUleb128(buf, pos).nextOffset; // access_flags
+        pos = readUleb128(buf, pos).nextOffset; // code_off
+        entry.methods.add(getMethodName(methodIdx));
+      }
+    }
+
+    if (annotationsOff !== 0) {
+      if (annotationsOff + 16 > buf.length) {
+        throw new Error(`DEX annotations_directory_item out of bounds at ${annotationsOff}`);
+      }
+      const fieldsSize = buf.readUInt32LE(annotationsOff + 4);
+      const annotatedMethodsSize = buf.readUInt32LE(annotationsOff + 8);
+      const methodAnnotsOff = annotationsOff + 16 + fieldsSize * 8;
+      for (let m = 0; m < annotatedMethodsSize; m += 1) {
+        const mOff = methodAnnotsOff + m * 8;
+        if (mOff + 8 > buf.length) {
+          throw new Error(`DEX method_annotation out of bounds at ${mOff}`);
+        }
+        const methodIdx = buf.readUInt32LE(mOff);
+        const annSetOff = buf.readUInt32LE(mOff + 4);
+        if (annSetOff === 0) continue;
+        if (annSetOff + 4 > buf.length) {
+          throw new Error(`DEX annotation_set_item out of bounds at ${annSetOff}`);
+        }
+        const annCount = buf.readUInt32LE(annSetOff);
+        for (let a = 0; a < annCount; a += 1) {
+          const itemRefOff = annSetOff + 4 + a * 4;
+          if (itemRefOff + 4 > buf.length) {
+            throw new Error(`DEX annotation_set_item entry out of bounds at ${itemRefOff}`);
+          }
+          const annItemOff = buf.readUInt32LE(itemRefOff);
+          if (annItemOff === 0) continue;
+          if (annItemOff + 1 >= buf.length) {
+            throw new Error(`DEX annotation_item out of bounds at ${annItemOff}`);
+          }
+          const visibility = buf[annItemOff];
+          const typeIdx = readUleb128(buf, annItemOff + 1).value;
+          if (visibility === 0x01 && getType(typeIdx) === "Landroid/webkit/JavascriptInterface;") {
+            entry.jsAnnotatedMethods.add(getMethodName(methodIdx));
+          }
+        }
+      }
+    }
+  }
+
+  return classesByDescriptor;
+}
+
+function parseDexFilesInJs(dexFiles) {
+  const classesByDescriptor = new Map();
+  for (const dexFile of dexFiles) {
+    parseDexBuffer(fs.readFileSync(dexFile), classesByDescriptor);
+  }
+  return classesByDescriptor;
+}
+
 export async function verifyApkR8Symbols({
   apkPath,
   manifestPath = DEFAULT_MANIFEST_REL,
@@ -711,6 +941,7 @@ export async function verifyApkR8Symbols({
   }
 
   const resolvedDexdump = resolveDexdumpBinary(dexdumpBin);
+  const elfInfo = isForeignAbiElf(resolvedDexdump);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kucode-r8-dex-"));
   try {
     const dexFiles = extractClassesDexFiles(absApk, tmpDir);
@@ -718,11 +949,33 @@ export async function verifyApkR8Symbols({
       throw new Error(`No classes*.dex entries found inside APK: ${absApk}`);
     }
 
-    const parser = createDexdumpParser();
-    for (const dexFile of dexFiles) {
-      await streamDexdumpIntoParser(resolvedDexdump, dexFile, parser);
+    let classesByDescriptor;
+    let parserMode = "dexdump";
+    if (elfInfo.foreign) {
+      classesByDescriptor = parseDexFilesInJs(dexFiles);
+      parserMode = "native-dex-fallback";
+    } else {
+      const parser = createDexdumpParser();
+      try {
+        for (const dexFile of dexFiles) {
+          await streamDexdumpIntoParser(resolvedDexdump, dexFile, parser);
+        }
+        classesByDescriptor = parser.finish();
+      } catch (err) {
+        if ((err?.code === "ENOENT" || err?.code === "ENOEXEC") && elfInfo.isElf) {
+          classesByDescriptor = parseDexFilesInJs(dexFiles);
+          parserMode = "native-dex-fallback";
+        } else if (err?.code === "ENOENT" || err?.code === "ENOEXEC") {
+          throw new Error(
+            `Failed to execute dexdump (${resolvedDexdump}) on ${process.platform}/${process.arch} (${err.code}): ${err.message}`,
+            { cause: err }
+          );
+        } else {
+          throw err;
+        }
+      }
     }
-    const result = validateAgainstClasses(parser.finish(), {
+    const result = validateAgainstClasses(classesByDescriptor, {
       manifestClasses,
       bootBridgeClass: `${DEFAULT_PACKAGE}.BootHostBridge`,
       bootBridgeMethods,
@@ -732,6 +985,7 @@ export async function verifyApkR8Symbols({
       apkPath: absApk,
       dexdumpBin: resolvedDexdump,
       dexFiles: dexFiles.map((f) => path.basename(f)),
+      parserMode,
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

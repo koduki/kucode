@@ -24,3 +24,7 @@ Partial diagnostics observed in KuCode's Debian 12 (`glibc 2.36`) ARM64 PRoot en
 - Google SDK `cmdline-tools;24.0` invokes an embedded `x86_64` `android` binary (exit `127` / Exec format error on ARM64); Java-based `cmdline-tools;19.0` works cleanly on Debian 12 ARM64.
 - Google Android CLI (`linux_arm64`) currently links against `GLIBC_2.38`, so it fails on Debian 12's `glibc 2.36`.
 - Google Maven `aapt2:8.9.1` lacks a `linux_arm64` artifact (`404`), and `aapt2:9.5.3-16666295:linux_arm64` bundles/requires sibling `lib64/libc_musl.so`; meanwhile static `aarch64` `aapt2`/`zipalign` (`lzhiyong/android-sdk-tools` `37.0.0`, ELF `AArch64`) verified `:app:assembleDebug` and `zipalign -c -P 16 4` alignment. Physical `kucode android install`/`launch` and #18 acceptance remain `NOT RUN`.
+
+### Adopted Debian 12 ARM64 matrix auto-detection
+
+`--phase arm64-probe` auto-detects the verified Debian 12 ARM64 adopted set (`compileSdk=36`, `build-tools/35.0.0`, AGP `8.9.1`, `android/gradlew` `8.11.1`) when present, and supports `KUCODE_PROBE_COMPILE_SDK`, `KUCODE_BUILD_TOOLS`, `KUCODE_PROBE_AGP`, and `KUCODE_GRADLE` overrides (such as testing the API 37 / AGP 9.5.1 / Build Tools 36.0.0 candidate matrix).

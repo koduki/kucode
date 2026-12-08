@@ -448,7 +448,17 @@ async function checkWatcher(watcher, workspace, timeoutMs = 6000) {
 
 async function checkPty(pty, timeoutMs = 6000) {
   const sentinel = `__kucode_pty_${crypto.randomBytes(8).toString('hex')}__`;
-  const terminal = pty.spawn('/bin/sh', [], {cols: 80, rows: 24});
+  const pathParts = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const fallbackDir of ['/usr/bin', '/bin']) {
+    if (!pathParts.includes(fallbackDir)) pathParts.push(fallbackDir);
+  }
+  const ptyEnv = {
+    ...process.env,
+    PATH: pathParts.join(path.delimiter),
+    PS1: '',
+    PS2: '',
+  };
+  const terminal = pty.spawn('/bin/sh', [], {cols: 80, rows: 24, env: ptyEnv});
   let timer;
   let dataDisposable;
   let exitDisposable;
@@ -465,7 +475,7 @@ async function checkPty(pty, timeoutMs = 6000) {
   try {
     await new Promise((resolve, reject) => {
       const check = () => {
-        const hasSize = /(?:^|[\r\n])\s*30\s+100\s*(?:[\r\n]|$)/.test(output);
+        const hasSize = /(?:^|[\r\n])\s*(?:[#$%>]\s+)?30\s+100\s*(?:[\r\n]|$)/.test(output);
         const hasSentinel = output.split(/\r?\n/).some(line => line.trim() === sentinel);
         if (hasSize && hasSentinel) resolve();
       };
@@ -490,7 +500,7 @@ async function checkPty(pty, timeoutMs = 6000) {
       }
       try {
         terminal.resize(100, 30);
-        terminal.write(`stty size; echo '${sentinel}'\n`);
+        terminal.write(`printf '\\n'; stty size; echo '${sentinel}'\n`);
       } catch (err) {
         reject(err);
       }

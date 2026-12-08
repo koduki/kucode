@@ -22,7 +22,27 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_FETCH_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000; // 15s
 const SUBLOG_ERROR_RE = /(error|fatal|exception|eacces|enospc|crash|killed|sigsegv|sigkill)/i;
+const BENIGN_SUBLOG_PATTERNS = [
+  /Unable to retrieve mac address\s*\(unexpected format\)/i,
+  /EEXIST:\s*file already exists,\s*open\s+['"][^'"]*vscode\.lock['"]/i,
+];
 const HEADER_NAME_VALUE_RE = /^([A-Za-z0-9-]+)\s*:\s*(.+)$/;
+
+function isBenignSublogLine(line) {
+  return BENIGN_SUBLOG_PATTERNS.some((re) => re.test(line));
+}
+
+function isActionableSublogLine(line) {
+  return SUBLOG_ERROR_RE.test(line) && !isBenignSublogLine(line);
+}
+
+function isAnomalousMarkdownMetricRow(line) {
+  if (!line.startsWith("| +")) return false;
+  if (/(?:MB!|MODERATE|SEVERE|CRITICAL|EMERGENCY|SHUTDOWN)/i.test(line)) return true;
+  if (!/srv=false/i.test(line)) return false;
+  const isInitialBootRow = /\|\s*`session_start`\s*\|/.test(line) && /IDLE\/BOOT\/.*srv=false/i.test(line);
+  return !isInitialBootRow;
+}
 
 function readJsonl(filePath) {
   if (!fs.existsSync(filePath)) return [];
@@ -335,7 +355,7 @@ function finalizeOtlpBucket(bucket, sourceLabel) {
 
     if (logKind === "vscode_sublogs") {
       for (const line of bodyText.split(/\r?\n/)) {
-        if (SUBLOG_ERROR_RE.test(line)) {
+        if (isActionableSublogLine(line)) {
           vscodeSublogErrors.push(truncateText(line.trimEnd(), 400));
         }
       }
@@ -766,7 +786,7 @@ export function analyzeSessionDir(sessionDir) {
     ? fs
         .readFileSync(sublogsPath, "utf8")
         .split(/\r?\n/)
-        .filter((l) => SUBLOG_ERROR_RE.test(l))
+        .filter((l) => isActionableSublogLine(l))
         .slice(-20)
     : [];
 
@@ -847,7 +867,7 @@ export function parseKuCodeAiMarkdownBundle(text, sourceLabel = "bundle.md") {
   const sec2 = section(2);
   const anomalousMetricRows = sec2
     .split(/\r?\n/)
-    .filter((l) => l.startsWith("| +") && (/srv=false|MB!|MODERATE|SEVERE|CRITICAL|EMERGENCY|SHUTDOWN/i.test(l)))
+    .filter((l) => isAnomalousMarkdownMetricRow(l))
     .slice(0, 12);
 
   const sec3 = section(3)
@@ -860,7 +880,7 @@ export function parseKuCodeAiMarkdownBundle(text, sourceLabel = "bundle.md") {
   const sec5 = section(5)
     .replace(/```[a-z]*\n?/gi, "")
     .split(/\r?\n/)
-    .filter((l) => SUBLOG_ERROR_RE.test(l))
+    .filter((l) => isActionableSublogLine(l))
     .slice(-20);
 
   const sec6 = section(6);

@@ -508,6 +508,48 @@ test('checkPty rejects raw input echo without resized stty size and kills PTY on
   assert.equal(happyKilled, 1);
 });
 
+test('checkPty suppresses prompt collision (# 30 100) and appends /usr/bin:/bin after restricted PATH', async () => {
+  const prevPath = process.env.PATH;
+  process.env.PATH = '/tmp/custom-only';
+  let spawnOpts = null;
+  let killedCount = 0;
+  try {
+    const promptCollidingPty = {
+      spawn(_shell, _args, opts) {
+        spawnOpts = opts;
+        let cb = null;
+        return {
+          onData(fn) { cb = fn; return {dispose() {}}; },
+          resize() {},
+          write(input) {
+            const m = String(input).match(/echo '([^']+)'/);
+            setTimeout(() => {
+              if (cb && m) {
+                cb(`stty size; echo '${m[1]}'\r\n# 30 100\r\n${m[1]}\r\n# `);
+              }
+            }, 5);
+          },
+          kill() { killedCount++; },
+        };
+      },
+    };
+    await checkPty(promptCollidingPty, 1500);
+    assert.equal(spawnOpts?.env?.PS1, '');
+    assert.equal(spawnOpts?.env?.PS2, '');
+    const parts = String(spawnOpts?.env?.PATH || '').split(path.delimiter);
+    assert.equal(parts[0], '/tmp/custom-only');
+    assert.ok(parts.indexOf('/usr/bin') > 0);
+    assert.ok(parts.indexOf('/bin') > 0);
+    assert.equal(killedCount, 1);
+  } finally {
+    if (prevPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = prevPath;
+    }
+  }
+});
+
 const nativeModulesDir = process.env.KUCODE_NATIVE_MODULES;
 if (nativeModulesDir) {
   test('OpenVSCode native node-pty and @parcel/watcher round trip', async (t) => {
