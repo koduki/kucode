@@ -988,13 +988,13 @@ if phase_enabled "observability"; then
   t0="$SECONDS"
   if command -v kucode >/dev/null 2>&1; then
     obs_ok=true
-    kucode logs list --json >"$OUT_DIR/flight-recorder-sessions.json" 2>"$OUT_DIR/logs/observability-list.err" || obs_ok=false
-    kucode logs show latest --ai --summary >"$OUT_DIR/flight-recorder-latest-ai.md" 2>"$OUT_DIR/logs/observability-show.err" || obs_ok=false
     doc_json_rc=0
     kucode doctor --json >"$OUT_DIR/logs/kucode-doctor.json" 2>"$OUT_DIR/logs/observability-doctor.err" || doc_json_rc=$?
     if [[ ! -s "$OUT_DIR/logs/kucode-doctor.json" ]]; then
       obs_ok=false
     fi
+    kucode logs list --json >"$OUT_DIR/flight-recorder-sessions.json" 2>"$OUT_DIR/logs/observability-list.err" || obs_ok=false
+    kucode logs show latest --ai --summary >"$OUT_DIR/flight-recorder-latest-ai.md" 2>"$OUT_DIR/logs/observability-show.err" || obs_ok=false
     if [[ "$obs_ok" == true && -s "$OUT_DIR/flight-recorder-latest-ai.md" ]]; then
       has_build_span="$(grep -Eq 'proot\.command|selfhost\.build|kucode\.doctor' "$OUT_DIR/flight-recorder-latest-ai.md" && echo yes || echo no)"
       record_check "flight-recorder-export" "observability" "17,25,27" "PASS" "$((SECONDS - t0))" "Exported redacted Flight Recorder AI summary & kucode doctor report (doctorExit=$doc_json_rc, buildSpanOrEvent=$has_build_span)"

@@ -92,6 +92,71 @@ function isExecutableFile(targetPath) {
   }
 }
 
+function sanitizeDetailPath(value) {
+  return String(value ?? '').replace(/\0/g, '\\0');
+}
+
+function validateConfinedDirectory(targetPath) {
+  if (typeof targetPath !== 'string' || targetPath.length === 0 || targetPath.includes('\0')) {
+    return null;
+  }
+  if (!path.isAbsolute(targetPath)) {
+    return null;
+  }
+  const normalized = targetPath.length > 1 ? (targetPath.replace(/\/+$/, '') || '/') : targetPath;
+  const st = lstatOrNull(normalized);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+    return null;
+  }
+  return normalized;
+}
+
+function validateConfinedRegularFile(targetPath) {
+  if (typeof targetPath !== 'string' || targetPath.length === 0 || targetPath.includes('\0')) {
+    return null;
+  }
+  if (!path.isAbsolute(targetPath) || targetPath.endsWith('/')) {
+    return null;
+  }
+  const st = lstatOrNull(targetPath);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    return null;
+  }
+  return targetPath;
+}
+
+function isConfinedExecutableFile(targetPath) {
+  const valid = validateConfinedRegularFile(targetPath);
+  if (!valid) return false;
+  try {
+    fs.accessSync(valid, fs.constants.X_OK);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function readConfinedRegularFileUtf8(targetPath) {
+  const valid = validateConfinedRegularFile(targetPath);
+  if (!valid) return null;
+  const nofollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(valid, fs.constants.O_RDONLY | nofollowFlag);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return null;
+    return fs.readFileSync(fd, 'utf8');
+  } catch (_) {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_) {}
+    }
+  }
+}
+
 function redactAdminToken(text) {
   const str = String(text ?? '');
   const tok = process.env.KUCODE_ADMIN_TOKEN;
@@ -535,6 +600,48 @@ function readSystemCaBundle(options = {}) {
   }
 }
 
+function validateConfinedNetworkUrls(rawEnvUrls) {
+  if (typeof rawEnvUrls !== 'string' || rawEnvUrls.includes('\0')) {
+    return {ok: false, detail: 'invalid KUCODE_NETWORK_URLS: NUL byte rejected'};
+  }
+  const segments = rawEnvUrls.split(',').map(s => s.trim()).filter(Boolean);
+  if (segments.length < 1 || segments.length > 8) {
+    return {
+      ok: false,
+      detail: `invalid KUCODE_NETWORK_URLS: must contain 1..8 HTTPS URLs (got ${segments.length})`,
+    };
+  }
+  const urls = [];
+  for (const seg of segments) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(seg);
+    } catch (_) {
+      return {ok: false, detail: 'invalid KUCODE_NETWORK_URLS entry: malformed URL'};
+    }
+    const safeTarget = parsedUrl.origin && parsedUrl.origin !== 'null'
+      ? `${parsedUrl.origin}${parsedUrl.pathname}`
+      : `protocol ${parsedUrl.protocol || 'unknown'}`;
+    if (parsedUrl.protocol !== 'https:') {
+      return {
+        ok: false,
+        detail: `invalid KUCODE_NETWORK_URLS entry (${safeTarget}): only https: URLs are allowed`,
+      };
+    }
+    if (!parsedUrl.hostname) {
+      return {ok: false, detail: 'invalid KUCODE_NETWORK_URLS entry: missing hostname'};
+    }
+    if (parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash) {
+      return {
+        ok: false,
+        detail: `invalid KUCODE_NETWORK_URLS entry (${safeTarget}): userinfo, query, and hash are not allowed`,
+      };
+    }
+    urls.push(`${parsedUrl.origin}${parsedUrl.pathname}`);
+  }
+  return {ok: true, urls};
+}
+
 function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(targetUrl);
@@ -554,14 +661,18 @@ function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
         agent: false,
         timeout: timeoutMs,
         headers: {
-          'User-Agent': 'KuCode-Doctor/0.12.0',
+          'User-Agent': 'KuCode-Doctor/0.12.1',
           Connection: 'close',
         },
       }, res => {
         res.resume();
+        res.on('error', err => reject(new Error(`${parsed.origin}: ${err.message}`)));
         res.on('end', () => {
+          const rateLimitRemaining = String((res.headers && res.headers['x-ratelimit-remaining']) || '').trim();
           if (res.statusCode >= 200 && res.statusCode < 400) {
             resolve(`${parsed.origin} -> HTTP ${res.statusCode}`);
+          } else if ((res.statusCode === 403 || res.statusCode === 429) && rateLimitRemaining === '0') {
+            resolve(`${parsed.origin} -> HTTP ${res.statusCode} (TLS verified, rate-limited)`);
           } else {
             reject(new Error(`${parsed.origin} returned HTTP ${res.statusCode}`));
           }
@@ -579,6 +690,7 @@ async function doctor(args = [], options = {}) {
   const runtimeOnly = args.includes('--runtime-only');
   const networkFlag = args.includes('--network');
   const probeTimeoutMs = options.probeTimeoutMs || 6000;
+  const envVars = options && options.env && typeof options.env === 'object' ? options.env : process.env;
 
   const startMs = Date.now();
   const checks = [];
@@ -631,6 +743,18 @@ async function doctor(args = [], options = {}) {
         }
         return {status: 'FAIL', detail: `openvscode binary missing or non-executable: ${options.openvscodeBin}`};
       }
+      const envOvDir = envVars.KUCODE_OPENVSCODE_DIR;
+      if (typeof envOvDir === 'string' && envOvDir.length > 0) {
+        const validOvDir = validateConfinedDirectory(envOvDir);
+        if (!validOvDir) {
+          return {status: 'FAIL', detail: `invalid KUCODE_OPENVSCODE_DIR: ${sanitizeDetailPath(envOvDir)}`};
+        }
+        const candidateBin = path.join(validOvDir, 'bin', 'openvscode-server');
+        if (isConfinedExecutableFile(candidateBin)) {
+          return {status: 'PASS', detail: `node=${process.version}, openvscode=${candidateBin}`};
+        }
+        return {status: 'FAIL', detail: `${candidateBin} missing, symlinked, or non-executable`};
+      }
       const guestRoot = '/opt/openvscode-server';
       const defaultBin = '/opt/openvscode-server/bin/openvscode-server';
       if (!lstatOrNull(guestRoot)) {
@@ -645,7 +769,16 @@ async function doctor(args = [], options = {}) {
     await runCheck('pty', 'POSIX PTY Round-Trip & Resize', async () => {
       let ptyMod = options.ptyModule || null;
       if (!ptyMod) {
-        const modPath = '/opt/openvscode-server/node_modules/node-pty';
+        const envOvDir = envVars.KUCODE_OPENVSCODE_DIR;
+        let ovDir = '/opt/openvscode-server';
+        if (typeof envOvDir === 'string' && envOvDir.length > 0) {
+          const validOvDir = validateConfinedDirectory(envOvDir);
+          if (!validOvDir) {
+            return {status: 'FAIL', detail: `invalid KUCODE_OPENVSCODE_DIR: ${sanitizeDetailPath(envOvDir)}`};
+          }
+          ovDir = validOvDir;
+        }
+        const modPath = path.join(ovDir, 'node_modules', 'node-pty');
         if (!lstatOrNull(modPath)) {
           return {status: 'NOT RUN', detail: 'node-pty module not present on this host'};
         }
@@ -656,21 +789,74 @@ async function doctor(args = [], options = {}) {
     });
 
     await runCheck('watcher', 'Workspace File Watcher', async () => {
+      let targetWs = options.workspaceDir;
+      if (!targetWs) {
+        const envWsDir = envVars.KUCODE_WORKSPACE_DIR;
+        if (typeof envWsDir === 'string' && envWsDir.length > 0) {
+          const validWsDir = validateConfinedDirectory(envWsDir);
+          if (!validWsDir) {
+            return {status: 'FAIL', detail: `invalid KUCODE_WORKSPACE_DIR: ${sanitizeDetailPath(envWsDir)}`};
+          }
+          targetWs = validWsDir;
+        } else {
+          targetWs = isDirectory('/workspace') ? '/workspace' : process.cwd();
+        }
+      }
       let watcherMod = options.watcherModule || null;
       if (!watcherMod) {
-        const modPath = '/opt/openvscode-server/node_modules/@parcel/watcher';
+        const envOvDir = envVars.KUCODE_OPENVSCODE_DIR;
+        let ovDir = '/opt/openvscode-server';
+        if (typeof envOvDir === 'string' && envOvDir.length > 0) {
+          const validOvDir = validateConfinedDirectory(envOvDir);
+          if (!validOvDir) {
+            return {status: 'FAIL', detail: `invalid KUCODE_OPENVSCODE_DIR: ${sanitizeDetailPath(envOvDir)}`};
+          }
+          ovDir = validOvDir;
+        }
+        const modPath = path.join(ovDir, 'node_modules', '@parcel', 'watcher');
         if (!lstatOrNull(modPath)) {
           return {status: 'NOT RUN', detail: '@parcel/watcher module not present on this host'};
         }
         watcherMod = require(modPath);
       }
-      const targetWs = options.workspaceDir || (isDirectory('/workspace') ? '/workspace' : process.cwd());
       await checkWatcher(watcherMod, targetWs, probeTimeoutMs);
       return {status: 'PASS', detail: `create event delivered in ${targetWs}`};
     });
 
     await runCheck('bind-mounts', 'Persistent Bind Mounts', async () => {
-      const hasExplicitMounts = Array.isArray(options.mountDirs);
+      const hasOptionsMounts = Array.isArray(options.mountDirs);
+      const envMountRaw = envVars.KUCODE_MOUNT_DIRS;
+      const hasEnvMounts = !hasOptionsMounts && typeof envMountRaw === 'string' && envMountRaw.length > 0;
+      if (hasEnvMounts) {
+        const segments = envMountRaw.split(path.delimiter).map(s => s.trim()).filter(Boolean);
+        if (segments.length === 0 || segments.length > 16) {
+          return {
+            status: 'FAIL',
+            detail: `KUCODE_MOUNT_DIRS must contain 1..16 mount directories (got ${segments.length})`,
+          };
+        }
+        const verified = [];
+        const failed = [];
+        for (const seg of segments) {
+          const validDir = validateConfinedDirectory(seg);
+          if (!validDir) {
+            failed.push(`${sanitizeDetailPath(seg)} (invalid, relative, symlink, or not a directory)`);
+            continue;
+          }
+          try {
+            probeBindMountSentinel(validDir);
+            verified.push(validDir);
+          } catch (err) {
+            failed.push(`${validDir} (${err.message})`);
+          }
+        }
+        if (failed.length > 0) {
+          return {status: 'FAIL', detail: `mount probe failed: ${failed.join('; ')}`};
+        }
+        return {status: 'PASS', detail: `verified write/read/unlink in ${verified.join(', ')}`};
+      }
+
+      const hasExplicitMounts = hasOptionsMounts;
       const mountDirs = hasExplicitMounts
         ? options.mountDirs
         : [process.env.HOME || '/root', '/workspace', '/var/log/kucode'];
@@ -741,13 +927,22 @@ async function doctor(args = [], options = {}) {
       if (!networkFlag) {
         return {status: 'NOT RUN', detail: 'pass --network to run live HTTPS/DNS checks'};
       }
+      let urls;
+      if (Array.isArray(options.networkUrls) && options.networkUrls.length > 0) {
+        urls = options.networkUrls;
+      } else if (typeof envVars.KUCODE_NETWORK_URLS === 'string' && envVars.KUCODE_NETWORK_URLS.trim().length > 0) {
+        const parsedEnvUrls = validateConfinedNetworkUrls(envVars.KUCODE_NETWORK_URLS);
+        if (!parsedEnvUrls.ok) {
+          return {status: 'FAIL', detail: parsedEnvUrls.detail};
+        }
+        urls = parsedEnvUrls.urls;
+      } else {
+        urls = ['https://deb.debian.org/', 'https://api.github.com/zen'];
+      }
       const caRes = readSystemCaBundle(options);
       if (caRes.status !== 'PASS' || !caRes.pem) {
         return {status: 'FAIL', detail: `cannot verify HTTPS without valid system CA: ${caRes.detail}`};
       }
-      const urls = Array.isArray(options.networkUrls) && options.networkUrls.length > 0
-        ? options.networkUrls
-        : ['https://deb.debian.org/', 'https://api.github.com/zen'];
       const results = [];
       for (const targetUrl of urls) {
         results.push(await verifyHttpsWithSystemCa(targetUrl, caRes.pem, options.networkTimeoutMs || 8000));
@@ -889,9 +1084,21 @@ async function runLogs(args = [], options = {}) {
   try {
     content = await requestHostText('GET', '/sessions/' + encodedSelector + query, '', 15000);
   } catch (err) {
-    const fallbackPath = options.offlineFallbackPath || '/var/log/kucode/latest-ai-report.md';
-    if (!err.httpStatus && format === 'ai' && rawSelector === 'latest' && isRegularFile(fallbackPath)) {
-      content = fs.readFileSync(fallbackPath, 'utf8');
+    if (!err.httpStatus && format === 'ai' && rawSelector === 'latest') {
+      const envVars = options && options.env && typeof options.env === 'object' ? options.env : process.env;
+      const envFallback = envVars.KUCODE_LOGS_FALLBACK_PATH;
+      const fallbackPath =
+        typeof options.offlineFallbackPath === 'string' && options.offlineFallbackPath.length > 0
+          ? options.offlineFallbackPath
+          : (typeof envFallback === 'string' && envFallback.length > 0
+            ? envFallback
+            : '/var/log/kucode/latest-ai-report.md');
+      const fallbackText = readConfinedRegularFileUtf8(fallbackPath);
+      if (fallbackText !== null) {
+        content = redactAdminToken(fallbackText);
+      } else {
+        throw err;
+      }
     } else {
       throw err;
     }
@@ -1069,4 +1276,6 @@ module.exports = {
   doctor,
   renderDoctorMarkdown,
   runLogs,
+  validateConfinedDirectory,
+  validateConfinedRegularFile,
 };

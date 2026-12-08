@@ -369,6 +369,7 @@ test('aura-real-device-verify.sh enforces stale-APK guards, telemetry env isolat
       '#!/usr/bin/env bash\nif [[ "${1:-}" == "-m" ]]; then echo "aarch64"; else echo "Linux 6.1 aarch64"; fi\n',
       { mode: 0o755 },
     );
+    const doctorFlag = path.join(tmp, 'doctor-ran.flag');
     fs.writeFileSync(
       path.join(binDir, 'kucode'),
       `#!/usr/bin/env bash
@@ -383,9 +384,13 @@ if [[ "$1" == "logs" && "$2" == "list" ]]; then
 fi
 if [[ "$1" == "logs" && "$2" == "show" ]]; then
   echo '# KuCode AI Report'
+  if [[ -f "${doctorFlag}" ]]; then
+    echo '| \`kucode.doctor\` | 1 | 1 | 0 | 0 | 1 | 1 |'
+  fi
   exit 0
 fi
 if [[ "$1" == "doctor" ]]; then
+  echo 'ran' > "${doctorFlag}"
   echo '{"version":1,"ok":true,"summary":{"pass":1,"fail":0,"notRun":0},"checks":[]}'
   exit 0
 fi
@@ -422,8 +427,15 @@ exit 0
     );
     assert.equal(obsRes.status, 0, obsRes.stderr);
     assert.equal(fs.existsSync(path.join(outObs, 'logs', 'kucode-doctor.json')), true);
+    const obsCalls = fs.readFileSync(callLog, 'utf8').trim().split(/\r?\n/);
+    const doctorIdx = obsCalls.indexOf('doctor --json');
+    const listIdx = obsCalls.indexOf('logs list --json');
+    const showIdx = obsCalls.indexOf('logs show latest --ai --summary');
+    assert.ok(doctorIdx >= 0 && listIdx > doctorIdx && showIdx > doctorIdx, `Expected doctor before logs in Phase 6: ${obsCalls.join(', ')}`);
     const obsRep = JSON.parse(fs.readFileSync(path.join(outObs, 'results.json'), 'utf8'));
-    assert.equal(obsRep.checks.find((c) => c.id === 'flight-recorder-export')?.status, 'PASS');
+    const frChk = obsRep.checks.find((c) => c.id === 'flight-recorder-export');
+    assert.equal(frChk?.status, 'PASS');
+    assert.match(frChk?.detail || '', /buildSpanOrEvent=yes/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
