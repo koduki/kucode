@@ -390,7 +390,7 @@ function createBootDomSandbox(html, cssRules, kuCodeHost) {
   }
   const selectTagRe = /<select\b([^>]*)>([\s\S]*?)<\/select>/gi;
   let sm;
-  while ((sm = selectTagRe.exec(htmlWithoutScript)) !== null) {
+  while ((sm = selectTagRe.exec(htmlNoScript)) !== null) {
     const selAttrs = extractTagAttributes(`<select ${sm[1]}>`);
     const selId = selAttrs.get('id');
     const selEl = selId ? elementsById.get(selId) : null;
