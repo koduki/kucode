@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="diagnostic-share" path="diagnostic-share/" />
+    <cache-path name="file-share" path="file-share/" />
 </paths>

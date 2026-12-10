@@ -2,6 +2,7 @@ package dev.koduki.kucode
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -17,13 +18,16 @@ import android.os.Looper
 import android.os.Message
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.util.Base64
 import android.view.DragAndDropPermissions
 import android.view.DragEvent
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.JsResult
+import android.webkit.MimeTypeMap
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
@@ -38,13 +42,25 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -80,6 +96,24 @@ class MainActivity : AppCompatActivity() {
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
     private var activeDragPermissions: DragAndDropPermissions? = null
     private val activePopups = LinkedHashSet<ActivePopup>()
+    private var editorDownloadNonce: String = generateSecureNonce()
+    private val editorWebViewGeneration = AtomicInteger(0)
+    private val downloadThreadCounter = AtomicInteger(1)
+    private val downloadExecutor = ThreadPoolExecutor(
+        1,
+        2,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(4),
+        ThreadFactory { runnable ->
+            Thread(runnable, "kucode-webview-dl-${downloadThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+        ThreadPoolExecutor.AbortPolicy(),
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -251,6 +285,70 @@ class MainActivity : AppCompatActivity() {
                     runOnMainThreadBlocking(false) {
                         val parsed = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return@runOnMainThreadBlocking false
                         openExternalBrowserUri(parsed, source = "host.api:/open-url")
+                    }
+                },
+                onShareFile = { stagedFile, displayName, mimeType ->
+                    runOnMainThreadBlocking(
+                        ShareLaunchResult(
+                            launched = false,
+                            contentUri = null,
+                            errorMessage = "Keep KuCode in foreground to open Android share sheet.",
+                        ),
+                    ) {
+                        if (isFinishing ||
+                            isDestroyed ||
+                            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        ) {
+                            return@runOnMainThreadBlocking ShareLaunchResult(
+                                launched = false,
+                                contentUri = null,
+                                errorMessage = "Keep KuCode in foreground to open Android share sheet.",
+                            )
+                        }
+                        try {
+                            if (!stagedFile.isFile) {
+                                ShareLaunchResult(
+                                    launched = false,
+                                    contentUri = null,
+                                    errorMessage = "Android share sheet is unavailable for this file.",
+                                )
+                            } else {
+                                val uri = FileProvider.getUriForFile(
+                                    this@MainActivity,
+                                    "$packageName.diagnostic-share",
+                                    stagedFile,
+                                )
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = mimeType
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = ClipData.newUri(contentResolver, displayName, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(shareIntent, displayName))
+                                ShareLaunchResult(
+                                    launched = true,
+                                    contentUri = uri.toString(),
+                                )
+                            }
+                        } catch (_: ActivityNotFoundException) {
+                            ShareLaunchResult(
+                                launched = false,
+                                contentUri = null,
+                                errorMessage = "Keep KuCode in foreground to open Android share sheet.",
+                            )
+                        } catch (_: SecurityException) {
+                            ShareLaunchResult(
+                                launched = false,
+                                contentUri = null,
+                                errorMessage = "Keep KuCode in foreground to open Android share sheet.",
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            ShareLaunchResult(
+                                launched = false,
+                                contentUri = null,
+                                errorMessage = "Android share sheet is unavailable for this file.",
+                            )
+                        }
                     }
                 },
             ),
@@ -427,7 +525,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 val parsed = url?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return
-                val editorPort = runtimeManager.getStatus().port
+                val editorPort = runtimeManager.currentEditorPort()
                 val adminPort = runtimeManager.getAdminPort()
                 telemetry.info("webview.nav", "onPageStarted: ${LogRedactor.redact(url)}")
                 if (PosixRuntimeConfig.shouldKeepInsideWebView(
@@ -439,6 +537,7 @@ class MainActivity : AppCompatActivity() {
                         adminServerPort = adminPort,
                     )
                 ) {
+                    editorDownloadNonce = generateSecureNonce()
                     // 1. Mask navigator.clipboard.readText() so rightClickBehavior="copyPaste" never triggers
                     //    a sticky Android WebView permission modal (paste runs via kucode-tools GET /clipboard).
                     // 2. Forward uncaught window errors & unhandled promise rejections to console.error so
@@ -448,6 +547,10 @@ class MainActivity : AppCompatActivity() {
                         PosixRuntimeConfig.buildEditorDiagnosticHookScript(),
                         null,
                     )
+                    view.evaluateJavascript(
+                        WebViewDownloadPolicy.buildEditorDownloadHookScript(editorDownloadNonce),
+                        null,
+                    )
                 }
             }
 
@@ -455,6 +558,24 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 if (!url.isNullOrEmpty()) {
                     telemetry.info("webview.nav", "onPageFinished: ${LogRedactor.redact(url)}")
+                }
+                val parsed = url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                val editorPort = runtimeManager.currentEditorPort()
+                val adminPort = runtimeManager.getAdminPort()
+                if (parsed != null &&
+                    PosixRuntimeConfig.shouldKeepInsideWebView(
+                        scheme = parsed.scheme,
+                        host = parsed.host,
+                        port = parsed.port,
+                        editorServerPort = editorPort,
+                        isForMainFrame = true,
+                        adminServerPort = adminPort,
+                    )
+                ) {
+                    view.evaluateJavascript(
+                        WebViewDownloadPolicy.buildEditorDownloadHookScript(editorDownloadNonce),
+                        null,
+                    )
                 }
                 persistWorkspaceFromEditorUrl(url)
             }
@@ -742,10 +863,57 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         }
+
+        setDownloadListener { url, _, contentDisposition, mimetype, contentLength ->
+            val gen = editorWebViewGeneration.get()
+            val nonce = editorDownloadNonce
+            val editorPort = runtimeManager.currentEditorPort()
+            val target = WebViewDownloadPolicy.classifyDownloadUrl(url, editorPort)
+            if (target == null) {
+                telemetry.warn(
+                    "webview.download",
+                    "Rejected WebView download outside editor origin (${redactDownloadRejectDetail(url)})",
+                )
+                showDownloadToast("Blocked untrusted WebView download")
+                return@setDownloadListener
+            }
+            if (contentLength > target.maxBytes) {
+                telemetry.warn(
+                    "webview.download",
+                    "Rejected oversized WebView download (kind=${target.kind.name}, declaredBytes=$contentLength)",
+                )
+                showDownloadToast("Download exceeds size limit")
+                return@setDownloadListener
+            }
+            val cookieHeader = if (target.kind == WebViewDownloadPolicy.DownloadSourceKind.HTTP_LOOPBACK) {
+                runCatching { CookieManager.getInstance().getCookie(target.url) }.getOrNull()
+            } else {
+                null
+            }
+            try {
+                downloadExecutor.execute {
+                    executeWebViewDownload(
+                        editorView = this,
+                        generation = gen,
+                        nonce = nonce,
+                        target = target,
+                        contentDisposition = contentDisposition,
+                        rawMimeType = mimetype,
+                        declaredContentLength = contentLength,
+                        cookieHeader = cookieHeader,
+                    )
+                }
+            } catch (_: RejectedExecutionException) {
+                telemetry.warn("webview.download", "Rejected WebView download: queue full (kind=${target.kind.name})")
+                showDownloadToast("Too many concurrent downloads")
+            }
+        }
     }
 
     private fun recoverEditorWebViewAfterRendererGone(deadView: WebView) {
         if (isDestroyed || !::rootFrame.isInitialized || !::webView.isInitialized || deadView !== webView) return
+        editorWebViewGeneration.incrementAndGet()
+        editorDownloadNonce = generateSecureNonce()
         runCatching {
             rootFrame.removeView(deadView)
             deadView.destroy()
@@ -863,6 +1031,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        editorWebViewGeneration.incrementAndGet()
+        runCatching { downloadExecutor.shutdownNow() }
         mainHandler.removeCallbacksAndMessages(null)
         activePopups.toList().forEach { runCatching { it.cleanup() } }
         activePopups.clear()
@@ -1075,15 +1245,427 @@ class MainActivity : AppCompatActivity() {
         }
         val result = AtomicReference(defaultValue)
         val latch = CountDownLatch(1)
-        mainHandler.post {
+        val gate = AtomicBoolean(false)
+        val posted = mainHandler.post {
+            if (!gate.compareAndSet(false, true)) {
+                latch.countDown()
+                return@post
+            }
             try {
                 result.set(action())
             } finally {
                 latch.countDown()
             }
         }
-        latch.await(3, TimeUnit.SECONDS)
+        if (!posted) {
+            gate.set(true)
+            return defaultValue
+        }
+        val completed = try {
+            latch.await(3, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            gate.set(true)
+            Thread.currentThread().interrupt()
+            return defaultValue
+        }
+        if (!completed) {
+            gate.set(true)
+            return defaultValue
+        }
         return result.get()
+    }
+
+    private fun executeWebViewDownload(
+        editorView: WebView,
+        generation: Int,
+        nonce: String,
+        target: WebViewDownloadPolicy.DownloadTarget,
+        contentDisposition: String?,
+        rawMimeType: String?,
+        declaredContentLength: Long,
+        cookieHeader: String?,
+    ) {
+        try {
+            when (target.kind) {
+                WebViewDownloadPolicy.DownloadSourceKind.BLOB -> downloadBlobToMediaStore(
+                    editorView = editorView,
+                    generation = generation,
+                    nonce = nonce,
+                    target = target,
+                    contentDisposition = contentDisposition,
+                    rawMimeType = rawMimeType,
+                )
+                WebViewDownloadPolicy.DownloadSourceKind.HTTP_LOOPBACK -> downloadLoopbackHttpToMediaStore(
+                    generation = generation,
+                    target = target,
+                    contentDisposition = contentDisposition,
+                    rawMimeType = rawMimeType,
+                    declaredContentLength = declaredContentLength,
+                    cookieHeader = cookieHeader,
+                )
+            }
+        } catch (e: Exception) {
+            telemetry.warn(
+                "webview.download",
+                "WebView download failed (kind=${target.kind.name}, error=${e.javaClass.simpleName})",
+            )
+            showDownloadToast("Download failed")
+        }
+    }
+
+    private fun downloadBlobToMediaStore(
+        editorView: WebView,
+        generation: Int,
+        nonce: String,
+        target: WebViewDownloadPolicy.DownloadTarget,
+        contentDisposition: String?,
+        rawMimeType: String?,
+    ) {
+        val bridgeKeyLiteral = JSONObject.quote("__kucodeDl_$nonce")
+        val startResp = evaluateBlobBridgeCall(
+            editorView = editorView,
+            expectedGeneration = generation,
+            jsCall = "(function(){var b=window[$bridgeKeyLiteral];return b?b.start(${JSONObject.quote(target.url)}):null;})()",
+        )
+        if (!startResp.ok || startResp.status != "ready") {
+            throw IOException("Blob bridge start failed (${startResp.errorCode ?: startResp.status})")
+        }
+        val readId = startResp.readId ?: throw IOException("Blob bridge missing readId")
+        try {
+            val totalBytes = startResp.totalBytes
+            if (totalBytes < 0L || totalBytes > target.maxBytes) {
+                throw IOException("Blob download size out of bounds")
+            }
+
+            val metadata = WebViewDownloadPolicy.resolveDownloadMetadata(
+                url = target.url,
+                contentDisposition = contentDisposition,
+                rawMimeType = startResp.mimeType ?: rawMimeType,
+                suggestedName = startResp.suggestedName,
+                platformLookup = ::lookupPlatformMimeType,
+            )
+            val sink = AndroidMediaStoreDownloadSink(applicationContext.contentResolver)
+            val handle = sink.insertPending(
+                displayName = metadata.displayName,
+                mimeType = metadata.mimeType,
+                relativePath = WorkspaceFileTransferPolicy.EXPORT_RELATIVE_PATH,
+            )
+            var completed = false
+            try {
+                handle.openOutputStream().use { out ->
+                    var offset = 0L
+                    val chunkTimeoutMs = 15_000L
+                    while (offset < totalBytes) {
+                        if (Thread.currentThread().isInterrupted ||
+                            isDestroyed ||
+                            isFinishing ||
+                            editorWebViewGeneration.get() != generation
+                        ) {
+                            throw IOException("Blob download cancelled")
+                        }
+                        val chunkDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(chunkTimeoutMs)
+                        var chunkResp: WebViewDownloadPolicy.BlobBridgeResponse
+                        while (true) {
+                            if (Thread.currentThread().isInterrupted ||
+                                isDestroyed ||
+                                isFinishing ||
+                                editorWebViewGeneration.get() != generation
+                            ) {
+                                throw IOException("Blob download cancelled")
+                            }
+                            chunkResp = evaluateBlobBridgeCall(
+                                editorView = editorView,
+                                expectedGeneration = generation,
+                                jsCall = "(function(){var b=window[$bridgeKeyLiteral];return b?b.poll(${JSONObject.quote(readId)},$offset):null;})()",
+                            )
+                            if (!chunkResp.ok) {
+                                throw IOException("Blob bridge poll failed (${chunkResp.errorCode ?: chunkResp.status})")
+                            }
+                            if (chunkResp.status == "pending") {
+                                if (System.nanoTime() >= chunkDeadlineNs) {
+                                    throw IOException("Blob chunk read timed out")
+                                }
+                                try {
+                                    Thread.sleep(15L)
+                                } catch (_: InterruptedException) {
+                                    Thread.currentThread().interrupt()
+                                    throw IOException("Blob download interrupted")
+                                }
+                                continue
+                            }
+                            if (chunkResp.status == "chunk") {
+                                break
+                            }
+                            throw IOException("Unexpected blob bridge status (${chunkResp.status})")
+                        }
+
+                        val b64 = chunkResp.chunkBase64.orEmpty()
+                        val decoded = if (b64.isEmpty()) {
+                            ByteArray(0)
+                        } else {
+                            try {
+                                Base64.decode(b64, Base64.DEFAULT)
+                            } catch (_: IllegalArgumentException) {
+                                throw IOException("Invalid base64 chunk from blob bridge")
+                            }
+                        }
+                        if (decoded.isEmpty() && offset < totalBytes) {
+                            throw IOException("Empty chunk returned before end of blob")
+                        }
+                        val nextOffset = offset + decoded.size.toLong()
+                        if (nextOffset > totalBytes || nextOffset > target.maxBytes) {
+                            throw IOException("Blob download exceeded expected byte bounds")
+                        }
+                        out.write(decoded)
+                        offset = nextOffset
+                        if (chunkResp.done) {
+                            break
+                        }
+                    }
+                    if (offset != totalBytes) {
+                        throw IOException("Blob download truncated")
+                    }
+                }
+                val result = handle.markCompleted()
+                completed = true
+                telemetry.info(
+                    "webview.download",
+                    "Completed WebView download (kind=BLOB, bytes=${result.bytes})",
+                )
+                showDownloadToast("Saved to ${result.relativePath}/${result.displayName}")
+            } finally {
+                if (!completed) {
+                    runCatching { handle.deletePending() }
+                }
+            }
+        } finally {
+            finishBlobReadBestEffort(editorView, generation, bridgeKeyLiteral, readId)
+        }
+    }
+
+    private fun downloadLoopbackHttpToMediaStore(
+        generation: Int,
+        target: WebViewDownloadPolicy.DownloadTarget,
+        contentDisposition: String?,
+        rawMimeType: String?,
+        declaredContentLength: Long,
+        cookieHeader: String?,
+    ) {
+        if (declaredContentLength > target.maxBytes) {
+            throw IOException("HTTP download exceeds maximum allowed size")
+        }
+        val conn = (URL(target.url).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 10_000
+            readTimeout = 30_000
+            requestMethod = "GET"
+            if (!cookieHeader.isNullOrBlank()) {
+                setRequestProperty("Cookie", cookieHeader)
+            }
+        }
+        try {
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                throw IOException("Loopback download returned HTTP $status")
+            }
+            val headerContentLength = conn.contentLengthLong
+            if (headerContentLength > target.maxBytes) {
+                throw IOException("HTTP Content-Length exceeds maximum allowed size")
+            }
+            val effectiveContentDisposition = conn.getHeaderField("Content-Disposition")
+                ?.takeIf { it.isNotBlank() }
+                ?: contentDisposition
+            val effectiveMimeType = conn.getHeaderField("Content-Type")
+                ?.takeIf { it.isNotBlank() }
+                ?: rawMimeType
+            val metadata = WebViewDownloadPolicy.resolveDownloadMetadata(
+                url = target.url,
+                contentDisposition = effectiveContentDisposition,
+                rawMimeType = effectiveMimeType,
+                suggestedName = null,
+                platformLookup = ::lookupPlatformMimeType,
+            )
+            val sink = AndroidMediaStoreDownloadSink(applicationContext.contentResolver)
+            val handle = sink.insertPending(
+                displayName = metadata.displayName,
+                mimeType = metadata.mimeType,
+                relativePath = WorkspaceFileTransferPolicy.EXPORT_RELATIVE_PATH,
+            )
+            var completed = false
+            try {
+                conn.inputStream.use { input ->
+                    handle.openOutputStream().use { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            if (Thread.currentThread().isInterrupted ||
+                                isDestroyed ||
+                                isFinishing ||
+                                editorWebViewGeneration.get() != generation
+                            ) {
+                                throw IOException("HTTP download cancelled")
+                            }
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            total += n.toLong()
+                            if (total > target.maxBytes) {
+                                throw IOException("HTTP download exceeded maximum allowed size")
+                            }
+                            out.write(buffer, 0, n)
+                        }
+                    }
+                }
+                val result = handle.markCompleted()
+                completed = true
+                telemetry.info(
+                    "webview.download",
+                    "Completed WebView download (kind=HTTP_LOOPBACK, bytes=${result.bytes})",
+                )
+                showDownloadToast("Saved to ${result.relativePath}/${result.displayName}")
+            } finally {
+                if (!completed) {
+                    runCatching { handle.deletePending() }
+                }
+            }
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    private fun evaluateBlobBridgeCall(
+        editorView: WebView,
+        expectedGeneration: Int,
+        jsCall: String,
+    ): WebViewDownloadPolicy.BlobBridgeResponse {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return WebViewDownloadPolicy.BlobBridgeResponse(
+                ok = false,
+                status = "error",
+                errorCode = "MAIN_THREAD_BLOCKED",
+            )
+        }
+        if (isDestroyed ||
+            isFinishing ||
+            editorWebViewGeneration.get() != expectedGeneration ||
+            !::webView.isInitialized ||
+            editorView !== webView
+        ) {
+            return WebViewDownloadPolicy.BlobBridgeResponse(
+                ok = false,
+                status = "error",
+                errorCode = "WEBVIEW_DISPOSED",
+            )
+        }
+        val resultRef = AtomicReference<String?>(null)
+        val latch = CountDownLatch(1)
+        val posted = mainHandler.post {
+            if (isDestroyed ||
+                isFinishing ||
+                editorWebViewGeneration.get() != expectedGeneration ||
+                !::webView.isInitialized ||
+                editorView !== webView
+            ) {
+                latch.countDown()
+                return@post
+            }
+            runCatching {
+                editorView.evaluateJavascript(jsCall) { raw ->
+                    resultRef.set(raw)
+                    latch.countDown()
+                }
+            }.onFailure {
+                latch.countDown()
+            }
+        }
+        if (!posted) {
+            return WebViewDownloadPolicy.BlobBridgeResponse(
+                ok = false,
+                status = "error",
+                errorCode = "MAIN_LOOPER_UNAVAILABLE",
+            )
+        }
+        val completed = try {
+            latch.await(5, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return WebViewDownloadPolicy.BlobBridgeResponse(
+                ok = false,
+                status = "error",
+                errorCode = "INTERRUPTED",
+            )
+        }
+        if (!completed) {
+            return WebViewDownloadPolicy.BlobBridgeResponse(
+                ok = false,
+                status = "error",
+                errorCode = "BRIDGE_TIMEOUT",
+            )
+        }
+        if (isDestroyed || isFinishing || editorWebViewGeneration.get() != expectedGeneration) {
+            return WebViewDownloadPolicy.BlobBridgeResponse(
+                ok = false,
+                status = "error",
+                errorCode = "WEBVIEW_DISPOSED",
+            )
+        }
+        return WebViewDownloadPolicy.parseBlobBridgeResponse(resultRef.get())
+    }
+
+    private fun finishBlobReadBestEffort(
+        editorView: WebView,
+        expectedGeneration: Int,
+        bridgeKeyLiteral: String,
+        readId: String,
+    ) {
+        val jsFinish = "(function(){var b=window[$bridgeKeyLiteral];return b?b.finish(${JSONObject.quote(readId)}):null;})()"
+        mainHandler.post {
+            if (!isDestroyed &&
+                !isFinishing &&
+                editorWebViewGeneration.get() == expectedGeneration &&
+                ::webView.isInitialized &&
+                editorView === webView
+            ) {
+                runCatching { editorView.evaluateJavascript(jsFinish, null) }
+            }
+        }
+    }
+
+    private fun lookupPlatformMimeType(extension: String): String? {
+        val normalized = extension.trim().trimStart('.').lowercase(Locale.US)
+        if (normalized.isEmpty()) return null
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(normalized)
+    }
+
+    private fun redactDownloadRejectDetail(rawUrl: String?): String {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "empty"
+        val scheme = trimmed.substringBefore(':').lowercase(Locale.US)
+        return if (scheme == "http" || scheme == "https") {
+            LogRedactor.redactExternalBrowserUrl(trimmed)
+        } else {
+            val safeScheme = scheme.takeIf { it.matches(Regex("[a-z0-9+.-]{1,16}")) } ?: "unknown"
+            "scheme=$safeScheme"
+        }
+    }
+
+    private fun showDownloadToast(message: String) {
+        if (isDestroyed || isFinishing) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+        } else {
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) {
+                    android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun generateSecureNonce(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(Locale.US, it) }
     }
 
     companion object {

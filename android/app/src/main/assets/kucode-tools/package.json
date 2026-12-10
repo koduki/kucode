@@ -2,7 +2,7 @@
   "name": "kucode-tools",
   "displayName": "KuCode Diagnostics & Tools",
   "description": "Built-in Android XR ACP AI agent chat, diagnostics, clipboard bridge, optical presets, log viewer, and storage menu for KuCode",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "publisher": "koduki",
   "engines": {
     "vscode": "^1.80.0"
@@ -120,6 +120,14 @@
         "title": "KuCode: Android Files で /workspace を開く"
       },
       {
+        "command": "kucode.exportToDownloads",
+        "title": "KuCode: Export to Android Downloads (Download/KuCode)"
+      },
+      {
+        "command": "kucode.shareViaAndroid",
+        "title": "KuCode: Share via Android"
+      },
+      {
         "command": "kucode.openBatterySettings",
         "title": "バッテリー最適化除外を開く",
         "category": "KuCode"
@@ -235,6 +243,16 @@
         }
       ],
       "explorer/context": [
+        {
+          "command": "kucode.exportToDownloads",
+          "when": "!explorerResourceIsFolder && resourceScheme == file",
+          "group": "7_kucode_transfer@1"
+        },
+        {
+          "command": "kucode.shareViaAndroid",
+          "when": "!explorerResourceIsFolder && resourceScheme == file",
+          "group": "7_kucode_transfer@2"
+        },
         {
           "command": "kucode.runDoctor",
           "group": "z_kucode@1"

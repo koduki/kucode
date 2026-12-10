@@ -39,7 +39,7 @@ class VsCodeExtensionAssetTest {
             assertTrue(extDir.resolve("acp-webview.js").isFile)
             val pkgJson = JSONObject(extDir.resolve("package.json").readText())
             assertEquals("kucode-tools", pkgJson.getString("name"))
-            assertEquals("0.12.1", pkgJson.getString("version"))
+            assertEquals("0.13.0", pkgJson.getString("version"))
             assertEquals("./extension.js", pkgJson.getString("main"))
 
             val contributes = pkgJson.getJSONObject("contributes")
@@ -65,6 +65,8 @@ class VsCodeExtensionAssetTest {
             assertTrue(commandIds.contains("kucode.selectOpticalTheme"))
             assertTrue(commandIds.contains("kucode.openManager"))
             assertTrue(commandIds.contains("kucode.requestStorage"))
+            assertTrue(commandIds.contains("kucode.exportToDownloads"))
+            assertTrue(commandIds.contains("kucode.shareViaAndroid"))
             assertTrue(commandIds.contains("kucode.openBatterySettings"))
 
             val missionControlCmd = (0 until commands.length())
@@ -139,6 +141,23 @@ class VsCodeExtensionAssetTest {
             )
             assertTrue(menus.has("editor/context"))
             assertTrue(menus.has("explorer/context"))
+            val explorerContext = menus.getJSONArray("explorer/context")
+            assertTrue(
+                (0 until explorerContext.length()).any { idx ->
+                    val item = explorerContext.getJSONObject(idx)
+                    item.getString("command") == "kucode.exportToDownloads" &&
+                        item.getString("when") == "!explorerResourceIsFolder && resourceScheme == file" &&
+                        item.getString("group") == "7_kucode_transfer@1"
+                },
+            )
+            assertTrue(
+                (0 until explorerContext.length()).any { idx ->
+                    val item = explorerContext.getJSONObject(idx)
+                    item.getString("command") == "kucode.shareViaAndroid" &&
+                        item.getString("when") == "!explorerResourceIsFolder && resourceScheme == file" &&
+                        item.getString("group") == "7_kucode_transfer@2"
+                },
+            )
             assertTrue(contributes.getJSONObject("viewsContainers").has("activitybar"))
             assertTrue(contributes.getJSONObject("views").has("kucode"))
 
@@ -171,7 +190,7 @@ class VsCodeExtensionAssetTest {
             val js = extDir.resolve("extension.js").readText()
             assertTrue(js.contains("KUCODE_ADMIN_PORT"))
             assertTrue(js.contains("KUCODE_ADMIN_TOKEN"))
-            assertTrue(js.contains("0.12.1"))
+            assertTrue(js.contains("0.13.0"))
             assertTrue(js.contains("kucode.runDoctor"))
             assertTrue(js.contains("kucode.openBatterySettings"))
             assertTrue(js.contains("maybePromptBatteryOptimization"))

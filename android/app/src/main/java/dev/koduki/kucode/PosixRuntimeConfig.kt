@@ -18,7 +18,7 @@ import java.util.Locale
  */
 object PosixRuntimeConfig {
 
-    const val RUNTIME_VERSION = "0.12.1-debian12-openvscode-1.109.5"
+    const val RUNTIME_VERSION = "0.13.0-debian12-openvscode-1.109.5"
     const val ASSET_ROOTFS = "runtime/debian-arm64-rootfs.tgz"
     const val ASSET_OPENVSCODE = "runtime/openvscode-server-linux-arm64.tgz"
 
@@ -1102,8 +1102,9 @@ object PosixRuntimeConfig {
 - **実機チェック / 表示サイズ / OST・VST切替**: 左端 Activity Bar の **KuCode** アイコン（または `Ctrl+Alt+D`、CLI では `kucode doctor`）
 
 ## Android ↔ POSIX ファイル共有 & 永続領域
-- **POSIX → Android**: `/workspace/android/shared`（`/android/shared`）および Android 標準の「Files」アプリ経由でのファイル連携
-- **Android → POSIX**: Android XR の「Files」アプリから **KuCode**（`/workspace`）および **KuCode Logs**（起動〜終了ごとの診断レポート）を直接参照できます。
+- **POSIX → Android ダウンロード (`Download/KuCode/`)**: ターミナルで `kucode export <path>`、VS Code Explorer 右クリック（「Export to Android Downloads」）、または組み込み Explorer の `Download...` で Android の `Download/KuCode/`（Files by Google → Downloads に表示）へ直接保存できます（追加ストレージ権限不要）。
+- **POSIX → Android 共有シート**: ターミナルで `kucode share <path>`、または VS Code Explorer 右クリック（「Share via Android」）で Android 標準の共有シートを開きます。
+- **Android ↔ POSIX 直接アクセス**: Android 標準「Files」アプリの SAF プロバイダ（**KuCode** `/workspace` および **KuCode Logs** 起動〜終了ごとの診断レポート）や `/workspace/android/shared`（`/android/shared`）も利用できます。
 - **永続ホーム (`/root`)**: `~/.local/bin`, `~/.gemini`, `~/.ssh`, `~/.gitconfig`, `~/.config/gh` は rootfs 外に分離保存されるため、アプリ更新後も引き継がれます。
 
 ## Antigravity (`agy`) / `gh` / Copilot CLI 導入（POSIX ターミナル内）

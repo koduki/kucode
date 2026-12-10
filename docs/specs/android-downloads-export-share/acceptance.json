@@ -1,0 +1,65 @@
+{
+  "slug": "android-downloads-export-share",
+  "versionTarget": "0.13.0",
+  "versionCodeTarget": 22,
+  "deliveryTarget": "release-tag",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "title": "Zero extra storage/install permissions in AndroidManifest.xml, FileProvider file-share path declaration in diagnostic_share_paths.xml, and proguard-rules.pro unchanged (zero @JavascriptInterface on editorWebView)",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — AndroidDownloadsExportShareOracleTest#ac1_manifestFileProviderProguardAndWebViewJavascriptInterfaceInvariants (:app:testDebugUnitTest 139/139, :app:testReleaseUnitTest 139/139) and run-all-guards.mjs (243 files)."
+    },
+    {
+      "id": "AC-2",
+      "title": "GET /api/v1/android/capabilities additive export/share metadata and POST /api/v1/android/export MediaStore.Downloads IS_PENDING=1->0 lifecycle, auto-disambiguated displayName return, and deletePending() rollback on failure/overflow",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — AndroidDownloadsExportShareOracleTest#ac2_capabilitiesAndPendingExportLifecycleWithDisambiguationAndRollback, WorkspaceFileTransferPolicyTest (5/5), and AndroidInstallPolicyTest (7/7) across Debug/Release unit tests."
+    },
+    {
+      "id": "AC-3",
+      "title": "POST /api/v1/android/share FileProvider staging under cacheDir/file-share/<uuid>/, foreground chooser launch (200), 409 + immediate staged cleanup when backgrounded, and stale cache pruning",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — AndroidDownloadsExportShareOracleTest#ac3_shareStagingChooserLaunchBackgroundCleanupAndPruning, WorkspaceFileTransferPolicyTest (5/5), and AndroidInstallPolicyTest (7/7) across Debug/Release unit tests."
+    },
+    {
+      "id": "AC-4",
+      "title": "Strict /workspace/ regular-file confinement via NOFOLLOW_LINKS segment traversal (rejecting /workspace/android symlink ancestor, symlink leaves, directories, .., NUL), 256 MiB / 100 MiB caps, strict MIME/displayName validation, and LocalDiagnosticsServer E2E auth/CSRF/redaction with zero filename/path/token leakage",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — AndroidDownloadsExportShareOracleTest#ac4_workspaceConfinementSymlinkTraversalLimitsMimeAndErrorRedaction and AndroidDownloadsExportShareMediumOracleTest (:app:testDebugMediumUnitTest 41/41 executed, 1 unrelated BundledArchiveExtractionTest skip)."
+    },
+    {
+      "id": "AC-5",
+      "title": "WebViewDownloadPolicy strict loopback origin/port/scheme confinement (blob: <= 32 MiB & http://127.0.0.1:<editorPort>/... <= 256 MiB vs rejected origins/ports/schemes), RFC 5987 Content-Disposition filename sanitization, and nonce-gated main-frame blob shim contract",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — AndroidDownloadsExportShareOracleTest#ac5_webViewDownloadPolicyConfinementMetadataAndBlobBridgeContract and WebViewDownloadPolicyTest (5/5) across Debug/Release unit tests."
+    },
+    {
+      "id": "AC-6",
+      "title": "kucode-cli.cjs (export, share, android export, android share, --name, --mime, exit codes, KUCODE_ADMIN_TOKEN redaction) and kucode-tools (kucode.exportToDownloads, kucode.shareViaAndroid, explorer/context menu, activeTextEditor fallback, exact 5-file lock, zero kucode-android cross-references)",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — tests/oracle/android-downloads-export-share.oracle.test.cjs ([AC-6]), tests/kucode-android.test.cjs (18/18), and tests/kucode-extension.test.cjs (16/16); total Node unit tests 106/106, Node oracle runner 15/15."
+    },
+    {
+      "id": "AC-7",
+      "title": "Forward-compatible v0.13.0 (versionCode >= 22) parity across all 6 production version targets + kucode-cli.cjs User-Agent and UI/docs alignment (boot.html, PosixRuntimeConfig.buildWelcomeReadme, spec.md, docs/aura-self-host-acceptance.md keeping NOT RUN)",
+      "verification": "automated-oracle",
+      "passed": true,
+      "evidence": "PASS — tests/oracle/android-downloads-export-share.oracle.test.cjs ([AC-7]), PosixRuntimeConfigTest (17/17), VsCodeExtensionAssetTest (3/3), and run-all-guards.mjs (243 files)."
+    },
+    {
+      "id": "AC-8",
+      "title": "Physical XREAL AURA real-device verification of MediaStore.Downloads Files by Google visibility, Android share sheet delivery, and VS Code Explorer Download... / right-click Export & Share",
+      "verification": "manual-hardware",
+      "status": "NOT RUN",
+      "passed": false,
+      "evidence": "NOT RUN — CI and host JVM/Node tests do not prove physical XREAL AURA real-device compatibility (spec.md §5.5)."
+    }
+  ]
+}

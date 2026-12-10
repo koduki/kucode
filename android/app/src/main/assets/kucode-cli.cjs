@@ -175,18 +175,23 @@ function getAdminConfig() {
   return {port, token};
 }
 
-function request(method, route, body) {
+const responseHttpStatus = new WeakMap();
+
+function request(method, route, body, options = {}) {
   const admin = getAdminConfig();
   if (!admin) {
     return Promise.reject(new Error('KuCode host bridge unavailable'));
   }
+  const timeoutMs = options && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : 10000;
   const payload = body ? Buffer.from(JSON.stringify(body)) : Buffer.alloc(0);
   const headers = {'X-KuCode-Token': admin.token, 'Content-Type': 'application/json', 'Content-Length': payload.length};
   const tp = parseTraceParent(process.env.TRACEPARENT);
   if (tp) headers.traceparent = tp.normalized;
   return new Promise((resolve, reject) => {
     const req = http.request({
-      host: '127.0.0.1', port: admin.port, method, path: route, timeout: 10000,
+      host: '127.0.0.1', port: admin.port, method, path: route, timeout: timeoutMs,
       headers,
     }, res => {
       let length = 0;
@@ -196,25 +201,42 @@ function request(method, route, body) {
         if (length > 65536) { res.destroy(new Error('Host response too large')); return; }
         chunks.push(chunk);
       });
-      res.on('error', reject);
+      res.on('error', err => reject(new Error(redactAdminToken(err && err.message ? err.message : String(err)))));
       res.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8');
         let result;
         try {
           result = JSON.parse(raw);
         } catch (_) {
-          reject(new Error('Host API HTTP ' + res.statusCode + ': ' + raw.trim().slice(0, 200)));
+          reject(new Error('Host API HTTP ' + res.statusCode + ': ' + redactAdminToken(raw.trim().slice(0, 200))));
           return;
         }
-        if (!result || typeof result !== 'object' || result.version !== 1) {
+        if (!result || typeof result !== 'object') {
+          if (res.statusCode >= 400) {
+            reject(new Error('Host API HTTP ' + res.statusCode + ': ' + redactAdminToken(raw.trim().slice(0, 200))));
+            return;
+          }
           reject(new Error('Unsupported Android host bridge version'));
           return;
         }
+        if (result.version !== 1) {
+          if (res.statusCode >= 400 && !('version' in result)) {
+            const msg = typeof result.message === 'string' ? result.message : raw.trim().slice(0, 200);
+            reject(new Error('Host API HTTP ' + res.statusCode + ': ' + redactAdminToken(msg)));
+            return;
+          }
+          reject(new Error('Unsupported Android host bridge version'));
+          return;
+        }
+        if (typeof result.message === 'string') {
+          result.message = redactAdminToken(result.message);
+        }
+        responseHttpStatus.set(result, res.statusCode || 0);
         resolve(result);
       });
     });
     req.on('timeout', () => req.destroy(new Error('Host request timed out')));
-    req.on('error', reject);
+    req.on('error', err => reject(new Error(redactAdminToken(err && err.message ? err.message : String(err)))));
     req.end(payload);
   });
 }
@@ -661,7 +683,7 @@ function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
         agent: false,
         timeout: timeoutMs,
         headers: {
-          'User-Agent': 'KuCode-Doctor/0.12.1',
+          'User-Agent': 'KuCode-Doctor/0.13.0',
           Connection: 'close',
         },
       }, res => {
@@ -1175,22 +1197,134 @@ async function build(args) {
   return result.code;
 }
 
-async function main(args) {
-  const [group, command, value, extra] = args;
+function parseFileTransferArgs(mode, rawArgs = []) {
+  if (!Array.isArray(rawArgs)) {
+    throw new Error(`Invalid arguments for ${mode}`);
+  }
+  const positional = [];
+  let displayName;
+  let mimeType;
+  let endOfOptions = false;
+
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    if (typeof arg !== 'string') {
+      throw new Error(`Invalid argument for ${mode}`);
+    }
+    if (!endOfOptions && arg === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (!endOfOptions && (arg === '--name' || arg.startsWith('--name='))) {
+      if (mode !== 'export') {
+        throw new Error(`Unknown option for ${mode}: --name`);
+      }
+      let val;
+      if (arg === '--name') {
+        if (i + 1 >= rawArgs.length) {
+          throw new Error('Missing value for --name');
+        }
+        val = rawArgs[++i];
+      } else {
+        val = arg.slice('--name='.length);
+      }
+      if (typeof val !== 'string' || val.trim().length === 0 || val.includes('\0')) {
+        throw new Error('Invalid --name value: must be non-empty and contain no NUL bytes');
+      }
+      displayName = val;
+      continue;
+    }
+    if (!endOfOptions && (arg === '--mime' || arg.startsWith('--mime='))) {
+      let val;
+      if (arg === '--mime') {
+        if (i + 1 >= rawArgs.length) {
+          throw new Error('Missing value for --mime');
+        }
+        val = rawArgs[++i];
+      } else {
+        val = arg.slice('--mime='.length);
+      }
+      if (typeof val !== 'string' || val.trim().length === 0 || val.includes('\0')) {
+        throw new Error('Invalid --mime value: must be non-empty and contain no NUL bytes');
+      }
+      mimeType = val;
+      continue;
+    }
+    if (!endOfOptions && arg.startsWith('-')) {
+      throw new Error(`Unknown option for ${mode}: ${redactAdminToken(arg.split('=')[0])}`);
+    }
+    positional.push(arg);
+  }
+
+  if (positional.length === 0) {
+    throw new Error('File path required');
+  }
+  if (positional.length > 1) {
+    throw new Error(`Unexpected extra argument for ${mode}`);
+  }
+  const rawPath = positional[0];
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    throw new Error('File path must not be empty');
+  }
+  if (rawPath.includes('\0')) {
+    throw new Error('File path must not contain NUL bytes');
+  }
+  const resolvedPath = path.resolve(rawPath);
+  if (resolvedPath.includes('\0')) {
+    throw new Error('File path must not contain NUL bytes');
+  }
+  return {path: resolvedPath, displayName, mimeType};
+}
+
+async function runFileTransfer(mode, restArgs) {
+  const {path: resolvedPath, displayName, mimeType} = parseFileTransferArgs(mode, restArgs);
+  const body = mode === 'export'
+    ? {
+      path: resolvedPath,
+      ...(displayName ? {displayName} : {}),
+      ...(mimeType ? {mimeType} : {}),
+    }
+    : {
+      path: resolvedPath,
+      ...(mimeType ? {mimeType} : {}),
+    };
+  const result = await request('POST', '/api/v1/android/' + mode, body, {timeoutMs: 120000});
+  if (!result || result.version !== 1) {
+    throw new Error('Unsupported Android host bridge version');
+  }
+  const expectedState = mode === 'export' ? 'exported' : 'shared';
+  const httpStatus = responseHttpStatus.get(result) ?? 200;
+  const ok = httpStatus >= 200 && httpStatus < 300 && result.state === expectedState;
+  return {result, exit: ok ? 0 : 1};
+}
+
+async function main(args = []) {
+  const safeArgs = Array.isArray(args) ? args : [];
+  const [group, command, value, extra] = safeArgs;
   if (group === 'sdk' && command === 'doctor') {
     const {result, exit} = collectSdkDoctor();
     return {result, exit};
   }
   if (group === 'doctor') {
-    const report = await doctor(args.slice(1));
+    const report = await doctor(safeArgs.slice(1));
     return {result: report, exit: report.ok ? 0 : 1};
   }
   if (group === 'logs') {
-    const output = await runLogs(args.slice(1));
+    const output = await runLogs(safeArgs.slice(1));
     return {result: output, exit: 0};
   }
+  if (group === 'export' || group === 'share') {
+    return runFileTransfer(group, safeArgs.slice(1));
+  }
   if (group !== 'android') {
-    throw new Error('Usage: kucode doctor [flags] | kucode logs <list|show|export|otlp-flush> | kucode sdk doctor | kucode android capabilities|install <apk> [package]|launch <package>|operation-status <id>|cancel <id>');
+    throw new Error(
+      'Usage: kucode doctor [flags] | kucode logs <list|show|export|otlp-flush> | kucode sdk doctor | ' +
+      'kucode export <path> [--name <displayName>] [--mime <mimeType>] | kucode share <path> [--mime <mimeType>] | ' +
+      'kucode android capabilities|install <apk> [package]|export <path> [--name <displayName>] [--mime <mimeType>]|share <path> [--mime <mimeType>]|launch <package>|operation-status <id>|cancel <id>',
+    );
+  }
+  if (command === 'export' || command === 'share') {
+    return runFileTransfer(command, safeArgs.slice(2));
   }
   const base = '/api/v1/android/';
   let result;
@@ -1225,7 +1359,7 @@ if (require.main === module) {
   if (subcommand === 'build') {
     build(process.argv.slice(3))
       .then(code => { process.exitCode = code; })
-      .catch(error => { console.error(error.message); process.exitCode = 1; });
+      .catch(error => { console.error(redactAdminToken(error && error.message ? error.message : String(error))); process.exitCode = 1; });
   } else if (subcommand === 'doctor') {
     const docArgs = process.argv.slice(3);
     const asMarkdown = docArgs.includes('--markdown');
@@ -1239,7 +1373,7 @@ if (require.main === module) {
         process.exitCode = report.ok ? 0 : 1;
       })
       .catch(error => {
-        console.error('kucode doctor: ' + redactAdminToken(error.message));
+        console.error('kucode doctor: ' + redactAdminToken(error && error.message ? error.message : String(error)));
         process.exitCode = 1;
       });
   } else if (subcommand === 'logs') {
@@ -1250,7 +1384,7 @@ if (require.main === module) {
         }
       })
       .catch(error => {
-        console.error('kucode logs: ' + redactAdminToken(error.message));
+        console.error('kucode logs: ' + redactAdminToken(error && error.message ? error.message : String(error)));
         process.exitCode = 1;
       });
   } else {
@@ -1258,7 +1392,7 @@ if (require.main === module) {
       console.log(JSON.stringify(result));
       process.exitCode = exit;
     }).catch(error => {
-      console.log(JSON.stringify({version: 1, state: 'failed', message: redactAdminToken(error.message)}));
+      console.log(JSON.stringify({version: 1, state: 'failed', message: redactAdminToken(error && error.message ? error.message : String(error))}));
       process.exitCode = 1;
     });
   }
@@ -1278,4 +1412,6 @@ module.exports = {
   runLogs,
   validateConfinedDirectory,
   validateConfinedRegularFile,
+  request,
+  redactAdminToken,
 };

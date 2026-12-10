@@ -542,7 +542,7 @@
       openEditorBtn.disabled = status.state !== 'READY';
 
       storageBtn.textContent = 'Android Files で /workspace を開く';
-      storageHint.textContent = 'Android の「Files」アプリから「KuCode」(/workspace) と「KuCode Logs」(診断履歴) を直接読み書きできます（全ストレージ権限不要）。POSIX 側からは /workspace と /android/shared を利用できます。';
+      storageHint.textContent = 'Export / ダウンロード: kucode export、Explorer 右クリック (Export to Android Downloads)、または Download... で Download/KuCode/（Files by Google → Downloads）へ保存、kucode share / 右クリック (Share via Android) で Android 共有シートを開けます（追加ストレージ権限不要）。Android「Files」の SAF（KuCode / KuCode Logs）と /android/shared も利用できます。';
       if (batteryWarnBanner) {
         if (status.batteryOptIgnored === false) {
           batteryWarnBanner.classList.remove('hidden');

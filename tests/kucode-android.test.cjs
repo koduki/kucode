@@ -19,6 +19,7 @@ const {
   runLogs,
   validateConfinedDirectory,
   validateConfinedRegularFile,
+  request,
 } = require(root + 'kucode-cli.cjs');
 
 async function withMockHostServer(handler, fn) {
@@ -1257,3 +1258,390 @@ test('doctor network-ca honors confined KUCODE_NETWORK_URLS, options.networkUrls
     assert.equal((plain403Chk?.detail || '').includes('TLS verified'), false);
   }
 });
+
+test('kucode export and share support top-level & android aliases, flags, relative non-realpath resolution, and zero telemetry', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-export-share-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  const realRoot = fs.realpathSync(tmp);
+  const wsDir = path.join(realRoot, 'workspace');
+  const outsideDir = path.join(realRoot, 'outside');
+  fs.mkdirSync(wsDir, {recursive: true});
+  fs.mkdirSync(outsideDir, {recursive: true});
+
+  const plainFile = path.join(wsDir, 'report.txt');
+  fs.writeFileSync(plainFile, 'hello export\n', 'utf8');
+  const outsideTarget = path.join(outsideDir, 'secret.txt');
+  fs.writeFileSync(outsideTarget, 'outside\n', 'utf8');
+  const symlinkRel = 'escape-link.txt';
+  const symlinkFull = path.join(wsDir, symlinkRel);
+  fs.symlinkSync(outsideTarget, symlinkFull);
+  const symlinkDir = path.join(wsDir, 'dir-link');
+  fs.symlinkSync(outsideDir, symlinkDir);
+
+  const requests = [];
+  const telemetryHits = [];
+
+  await withMockHostServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (req.url === '/event' || req.url === '/span') {
+        telemetryHits.push({url: req.url, raw});
+        res.end('ok');
+        return;
+      }
+      assert.equal(req.headers['x-kucode-token'], 'test-token');
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({method: req.method, url: req.url, body});
+      if (req.url === '/api/v1/android/export') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          version: 1,
+          state: 'exported',
+          relativePath: 'Download/KuCode',
+          displayName: body.displayName || path.basename(body.path),
+          mimeType: body.mimeType || 'text/plain',
+          bytes: 13,
+          contentUri: 'content://media/external/downloads/42',
+          message: 'Exported to Download/KuCode/' + (body.displayName || path.basename(body.path)),
+        }));
+      } else if (req.url === '/api/v1/android/share') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          version: 1,
+          state: 'shared',
+          displayName: path.basename(body.path),
+          mimeType: body.mimeType || 'text/plain',
+          bytes: 13,
+          contentUri: 'content://dev.koduki.kucode.debug.diagnostic-share/file-share/1/report.txt',
+          message: 'Opened Android share sheet for ' + path.basename(body.path),
+        }));
+      } else {
+        res.statusCode = 404;
+        res.end(JSON.stringify({version: 1, state: 'failed', message: 'Not found'}));
+      }
+    });
+  }, async () => {
+    // 1. Relative path resolves against CWD WITHOUT dereferencing symlink segments
+    const prevCwd = process.cwd();
+    process.chdir(wsDir);
+    try {
+      const symRes = await main(['export', symlinkRel]);
+      assert.equal(symRes.exit, 0);
+      assert.equal(symRes.result.state, 'exported');
+      assert.equal(requests.at(-1).url, '/api/v1/android/export');
+      assert.equal(requests.at(-1).body.path, symlinkFull);
+      assert.notEqual(requests.at(-1).body.path, fs.realpathSync(symlinkFull));
+
+      const symDirRes = await main(['share', path.join('dir-link', 'secret.txt')]);
+      assert.equal(symDirRes.exit, 0);
+      assert.equal(requests.at(-1).url, '/api/v1/android/share');
+      assert.equal(requests.at(-1).body.path, path.join(wsDir, 'dir-link', 'secret.txt'));
+      assert.notEqual(requests.at(-1).body.path, outsideTarget);
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // 2. kucode export <path> --name <name> --mime <mime> (and flags before path / = form)
+    const expWithFlags = await main(['export', plainFile, '--name', 'summary.md', '--mime', 'text/markdown']);
+    assert.equal(expWithFlags.exit, 0);
+    assert.equal(expWithFlags.result.displayName, 'summary.md');
+    assert.deepEqual(requests.at(-1), {
+      method: 'POST',
+      url: '/api/v1/android/export',
+      body: {path: plainFile, displayName: 'summary.md', mimeType: 'text/markdown'},
+    });
+
+    const expEqFlags = await main(['export', '--name=custom.json', '--mime=application/json', plainFile]);
+    assert.equal(expEqFlags.exit, 0);
+    assert.deepEqual(requests.at(-1), {
+      method: 'POST',
+      url: '/api/v1/android/export',
+      body: {path: plainFile, displayName: 'custom.json', mimeType: 'application/json'},
+    });
+
+    // 3. kucode android export <path>
+    const androidExp = await main(['android', 'export', plainFile, '--name', 'via-alias.txt']);
+    assert.equal(androidExp.exit, 0);
+    assert.deepEqual(requests.at(-1), {
+      method: 'POST',
+      url: '/api/v1/android/export',
+      body: {path: plainFile, displayName: 'via-alias.txt'},
+    });
+
+    // 4. kucode share <path> [--mime <mime>] and kucode android share <path>
+    const shareRes = await main(['share', plainFile, '--mime', 'text/plain']);
+    assert.equal(shareRes.exit, 0);
+    assert.equal(shareRes.result.state, 'shared');
+    assert.deepEqual(requests.at(-1), {
+      method: 'POST',
+      url: '/api/v1/android/share',
+      body: {path: plainFile, mimeType: 'text/plain'},
+    });
+
+    const androidShareRes = await main(['android', 'share', plainFile]);
+    assert.equal(androidShareRes.exit, 0);
+    assert.equal(androidShareRes.result.state, 'shared');
+    assert.deepEqual(requests.at(-1), {
+      method: 'POST',
+      url: '/api/v1/android/share',
+      body: {path: plainFile},
+    });
+
+    // 5. CLI subprocess E2E with relative path inside CWD symlink
+    const {execFile} = require('node:child_process');
+    const cliPath = path.resolve(__dirname, root + 'kucode-cli.cjs');
+    const cliStdout = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [cliPath, 'export', symlinkRel, '--name', 'sub.txt', '--mime', 'text/plain'],
+        {cwd: wsDir, env: process.env},
+        (err, stdout, stderr) => {
+          if (err) reject(new Error(`Unexpected CLI failure (${err.code}): ${stdout} ${stderr}`));
+          else resolve(stdout);
+        },
+      );
+    });
+    const cliParsed = JSON.parse(cliStdout.trim());
+    assert.equal(cliParsed.version, 1);
+    assert.equal(cliParsed.state, 'exported');
+    assert.equal(cliParsed.displayName, 'sub.txt');
+    assert.equal(requests.at(-1).body.path, symlinkFull);
+  });
+
+  assert.deepEqual(telemetryHits, []);
+});
+
+test('kucode export/share handles validation errors, server 400/409/500, timeoutMs, and KUCODE_ADMIN_TOKEN redaction without telemetry', async (t) => {
+  const {execFile} = require('node:child_process');
+  const cliPath = path.resolve(__dirname, root + 'kucode-cli.cjs');
+  const secretTok = ['adm', '_exp_', 'secret_tok_7711'].join('');
+  const telemetryHits = [];
+
+  // 1. Local argument validation rejections (no server required)
+  for (const badArgs of [
+    ['export'],
+    ['share'],
+    ['android', 'export'],
+    ['android', 'share'],
+    ['export', ''],
+    ['export', '   '],
+    ['share', ''],
+    ['export', '/workspace/a\0b.txt'],
+    ['share', '/workspace/a\0b.txt'],
+    ['export', '/workspace/a.txt', '--unknown'],
+    ['share', '/workspace/a.txt', '--unknown'],
+    ['share', '/workspace/a.txt', '--name', 'foo.txt'],
+    ['share', '/workspace/a.txt', '--name=foo.txt'],
+    ['export', '/workspace/a.txt', '--name'],
+    ['export', '/workspace/a.txt', '--mime'],
+    ['share', '/workspace/a.txt', '--mime'],
+    ['export', '/workspace/a.txt', '--name', ''],
+    ['export', '/workspace/a.txt', '--name', '   '],
+    ['export', '/workspace/a.txt', '--name='],
+    ['export', '/workspace/a.txt', '--name', 'bad\0name.txt'],
+    ['export', '/workspace/a.txt', '--mime', ''],
+    ['export', '/workspace/a.txt', '--mime', '   '],
+    ['export', '/workspace/a.txt', '--mime='],
+    ['export', '/workspace/a.txt', '--mime', 'text/plain\0'],
+    ['export', '/workspace/a.txt', 'extra-arg'],
+  ]) {
+    await assert.rejects(() => main(badArgs), Error, `Expected rejection for ${JSON.stringify(badArgs)}`);
+  }
+
+  // CLI subprocess local validation exits 1 with JSON {version: 1, state: 'failed', message}
+  const badCliRes = await new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [cliPath, 'export', '/workspace/a.txt', '--unknown'],
+      {env: {...process.env, KUCODE_ADMIN_TOKEN: secretTok}},
+      (err, stdout, stderr) => resolve({code: err ? err.code : 0, stdout, stderr}),
+    );
+  });
+  assert.equal(badCliRes.code, 1);
+  const badCliJson = JSON.parse(badCliRes.stdout.trim());
+  assert.equal(badCliJson.version, 1);
+  assert.equal(badCliJson.state, 'failed');
+  assert.match(badCliJson.message, /Unknown option/i);
+
+  // 2. Server 400 / 409 / 500 JSON responses & non-JSON error with KUCODE_ADMIN_TOKEN redaction
+  let mode = '400';
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/event' || req.url === '/span') {
+        telemetryHits.push(req.url);
+        res.end('ok');
+        return;
+      }
+      if (mode === '400') {
+        res.statusCode = 400;
+        res.end(JSON.stringify({version: 1, state: 'failed', message: `Invalid path token=${secretTok}`}));
+      } else if (mode === '409') {
+        res.statusCode = 409;
+        res.end(JSON.stringify({version: 1, state: 'failed', message: 'Keep KuCode in foreground'}));
+      } else if (mode === '500') {
+        res.statusCode = 500;
+        res.end(JSON.stringify({version: 1, state: 'failed', message: `Disk I/O failed token=${secretTok}`}));
+      } else if (mode === '500-bad-state') {
+        res.statusCode = 500;
+        res.end(JSON.stringify({version: 1, state: 'exported', message: 'Inconsistent'}));
+      } else if (mode === '500-text') {
+        res.statusCode = 500;
+        res.end(`Internal Error secret=${secretTok}`);
+      } else if (mode === 'slow') {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.end(JSON.stringify({version: 1, state: 'exported'}));
+          }
+        }, 300);
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  await withTempEnv({
+    KUCODE_ADMIN_PORT: String(server.address().port),
+    KUCODE_ADMIN_TOKEN: secretTok,
+  }, async () => {
+    mode = '400';
+    const res400 = await main(['export', '/workspace/file.txt']);
+    assert.equal(res400.exit, 1);
+    assert.equal(res400.result.version, 1);
+    assert.equal(res400.result.state, 'failed');
+    assert.equal(res400.result.message.includes(secretTok), false);
+    assert.match(res400.result.message, /\[REDACTED\]/);
+
+    mode = '409';
+    const res409 = await main(['share', '/workspace/file.txt']);
+    assert.equal(res409.exit, 1);
+    assert.equal(res409.result.state, 'failed');
+
+    mode = '500';
+    const res500 = await main(['android', 'export', '/workspace/file.txt']);
+    assert.equal(res500.exit, 1);
+    assert.equal(res500.result.state, 'failed');
+    assert.equal(res500.result.message.includes(secretTok), false);
+    assert.match(res500.result.message, /\[REDACTED\]/);
+
+    mode = '500-bad-state';
+    const resBadState = await main(['export', '/workspace/file.txt']);
+    assert.equal(resBadState.exit, 1);
+
+    mode = '500-text';
+    await assert.rejects(
+      () => main(['export', '/workspace/file.txt']),
+      err => {
+        assert.match(err.message, /HTTP 500/);
+        assert.equal(err.message.includes(secretTok), false);
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+
+    // Subprocess CLI handles 500 non-JSON & redacts KUCODE_ADMIN_TOKEN cleanly
+    const cliErrRes = await new Promise((resolve) => {
+      execFile(
+        process.execPath,
+        [cliPath, 'share', '/workspace/file.txt'],
+        {env: process.env},
+        (err, stdout, stderr) => resolve({code: err ? err.code : 0, stdout, stderr}),
+      );
+    });
+    assert.equal(cliErrRes.code, 1);
+    assert.equal(cliErrRes.stdout.includes(secretTok), false);
+    assert.equal(cliErrRes.stderr.includes(secretTok), false);
+    const cliErrJson = JSON.parse(cliErrRes.stdout.trim());
+    assert.equal(cliErrJson.version, 1);
+    assert.equal(cliErrJson.state, 'failed');
+    assert.match(cliErrJson.message, /HTTP 500.*\[REDACTED\]/);
+
+    // request() honors custom timeoutMs option
+    mode = 'slow';
+    await assert.rejects(
+      () => request('POST', '/api/v1/android/export', {path: '/workspace/file.txt'}, {timeoutMs: 50}),
+      /timed out/i,
+    );
+  });
+
+  assert.deepEqual(telemetryHits, []);
+});
+
+test('doctor network-ca sends KuCode-Doctor/0.13.0 User-Agent header', async (t) => {
+  const https = require('node:https');
+  const util = require('node:util');
+  const {execFile} = require('node:child_process');
+  const execFileAsync = util.promisify(execFile);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kucode-cli-ua-'));
+  t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  const certKey = path.join(tmp, 'srv.key');
+  const certPem = path.join(tmp, 'srv.crt');
+  await execFileAsync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-keyout', certKey, '-out', certPem,
+    '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1',
+  ]);
+
+  const seenUserAgents = [];
+  const server = https.createServer(
+    {key: fs.readFileSync(certKey), cert: fs.readFileSync(certPem)},
+    (req, res) => {
+      seenUserAgents.push(req.headers['user-agent']);
+      res.writeHead(200, {'Content-Type': 'text/plain'});
+      res.end('ok');
+    },
+  );
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const fakeBin = path.join(tmp, 'openvscode-server');
+  fs.writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  fs.chmodSync(fakeBin, 0o755);
+
+  const stubPty = {
+    spawn() {
+      let cb = null;
+      return {
+        onData(fn) { cb = fn; return {dispose() {}}; },
+        resize() {},
+        write(str) {
+          const m = String(str).match(/echo '([^']+)'/);
+          setTimeout(() => { if (cb) cb(`30 100\r\n${m ? m[1] : ''}\r\n`); }, 5);
+        },
+        kill() {},
+      };
+    },
+  };
+  const stubWatcher = {
+    async subscribe(rootDir, onEvent) {
+      const iv = setInterval(() => {
+        const f = fs.readdirSync(rootDir).find(n => n.startsWith('.kucode-watch-'));
+        if (f) {
+          clearInterval(iv);
+          onEvent(null, [{type: 'create', path: path.join(rootDir, f)}]);
+        }
+      }, 5);
+      return {async unsubscribe() { clearInterval(iv); }};
+    },
+  };
+
+  const report = await doctor(['--runtime-only', '--network'], {
+    openvscodeBin: fakeBin,
+    ptyModule: stubPty,
+    watcherModule: stubWatcher,
+    workspaceDir: tmp,
+    mountDirs: [tmp],
+    caCertPath: certPem,
+    networkUrls: [`https://127.0.0.1:${server.address().port}/ok`],
+  });
+  assert.equal(report.ok, true);
+  assert.deepEqual(seenUserAgents, ['KuCode-Doctor/0.13.0']);
+});
+

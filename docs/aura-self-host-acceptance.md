@@ -56,6 +56,7 @@ remains NOT RUN until the signed host is available.
 | Languages | Run smoke fixtures above, record JDK/Kotlin/JS/TS/Python/Go/Ruby/Rust/C/C++ versions and failures | NOT RUN |
 | Observability | Collect Flight Recorder reports during Gradle builds, install, launch, simultaneous use and ordinary Dev failure. Host CPU time is cumulative process CPU, not total guest CPU; PSS is host-app PSS; unknown values remain unknown | NOT RUN |
 | End-to-end | Stable AI analyzes imported Dev report, edits source, rebuilds and retests | NOT RUN |
+| Downloads export & share | Export `/workspace` files via `kucode export`, VS Code Explorer right-click (`Export to Android Downloads`), and built-in `Download...` (`blob:` and loopback HTTP) to `MediaStore.Downloads` (`Download/KuCode/`), confirm visibility in Files by Google -> Downloads, and verify `kucode share` / `Share via Android` opens the Android share sheet without extra storage permissions | NOT RUN |
 
 ## CLI contracts
 
@@ -64,6 +65,8 @@ remains NOT RUN until the signed host is available.
 - `kucode android operation-status ID`: disabled in `files_app` mode (HTTP 404, `state: "interrupted"` — direct install sessions are disabled). On legacy `package_installer` builds: exit 0 completed, 10 pending, 1 failed/interrupted/cancelled/timed out.
 - `kucode android cancel ID`: disabled in `files_app` mode (HTTP 404, `state: "interrupted"` — no active session to cancel). On legacy `package_installer` builds: cancels pending session.
 - `kucode android launch package.name`: requires foreground KuCode, launcher activity and package visibility.
+- `kucode export <path> [--name <displayName>] [--mime <mimeType>]` (alias `kucode android export <path> [--name <displayName>] [--mime <mimeType>]`): exports a strictly confined `/workspace` regular file (`NOFOLLOW_LINKS`, max 256 MiB) via `POST /api/v1/android/export` to `MediaStore.Downloads` (`Download/KuCode/`) without extra storage permissions.
+- `kucode share <path> [--mime <mimeType>]` (alias `kucode android share <path> [--mime <mimeType>]`): stages a strictly confined `/workspace` regular file (`NOFOLLOW_LINKS`, max 100 MiB) via `POST /api/v1/android/share` into `${applicationId}.diagnostic-share` (`file-share/`) and opens Android's `ACTION_SEND` share sheet while KuCode is in the foreground.
 - `kucode sdk doctor`: inspects SDK environment and executable architecture without executing project files.
 - `kucode doctor [--json|--markdown] [--sdk-only|--runtime-only] [--network]`: runs non-destructive SDK ABI + runtime (`runtime-binaries`, `pty`, `watcher`, `bind-mounts`, `system-ca`, `host-bridge`, optional `network-ca`) checks and emits a `kucode.doctor` Span & Event to Flight Recorder when the host bridge is active.
 - `kucode logs <list|show|export|otlp-flush>`: lists Flight Recorder sessions, displays or exports redacted AI Markdown / raw / JSON / OTLP bundles (`--ai|--raw|--json|--otlp`, `--summary|--full`), and triggers `POST /otlp/flush`.

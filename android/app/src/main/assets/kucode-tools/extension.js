@@ -10,7 +10,7 @@ const {
 } = acpWebviewModule;
 const { parseTraceParent } = require('./acp-client');
 
-const EXTENSION_VERSION = '0.12.1';
+const EXTENSION_VERSION = '0.13.0';
 const KUCODE_CLI_BIN = '/usr/local/bin/kucode';
 const DOCTOR_EXEC_TIMEOUT_MS = 30000;
 const DOCTOR_EXEC_MAX_BUFFER = 512 * 1024;
@@ -118,12 +118,16 @@ function callHost(method, path, body, options) {
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
+        res.on('error', reject);
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           if (res.statusCode >= 200 && res.statusCode < 300) {
             resolve(text);
           } else {
-            reject(new Error('Host API HTTP ' + res.statusCode + ': ' + text));
+            const err = new Error('Host API HTTP ' + res.statusCode + ': ' + text);
+            err.statusCode = res.statusCode;
+            err.responseText = text;
+            reject(err);
           }
         });
       }
@@ -525,6 +529,125 @@ async function requestStorageCommand() {
   } catch (err) {
     vscode.window.showErrorMessage('Android Files を開けませんでした: ' + err.message);
   }
+}
+
+function resolveTargetFilePath(uri) {
+  if (uri && uri.scheme === 'file' && typeof uri.fsPath === 'string' && uri.fsPath.length > 0) {
+    return uri.fsPath;
+  }
+  const editorUri =
+    vscode.window &&
+    vscode.window.activeTextEditor &&
+    vscode.window.activeTextEditor.document &&
+    vscode.window.activeTextEditor.document.uri;
+  if (
+    editorUri &&
+    editorUri.scheme === 'file' &&
+    typeof editorUri.fsPath === 'string' &&
+    editorUri.fsPath.length > 0
+  ) {
+    return editorUri.fsPath;
+  }
+  return null;
+}
+
+function extractHostErrorMessage(err) {
+  const rawText = err && typeof err.responseText === 'string' ? err.responseText : '';
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string' && parsed.message.trim()) {
+        return redactAdminToken(parsed.message);
+      }
+    } catch (_) {
+      // Non-JSON response body
+    }
+  }
+  const msg = err && err.message ? String(err.message) : String(err || 'Unknown error');
+  const httpJsonMatch = /^Host API HTTP \d+:\s*(\{[\s\S]*\})$/.exec(msg);
+  if (httpJsonMatch) {
+    try {
+      const parsed = JSON.parse(httpJsonMatch[1]);
+      if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string' && parsed.message.trim()) {
+        return redactAdminToken(parsed.message);
+      }
+    } catch (_) {
+      // Non-JSON response body
+    }
+  }
+  return redactAdminToken(msg);
+}
+
+async function runHostFileTransfer(config, uri) {
+  const targetPath = resolveTargetFilePath(uri);
+  if (!targetPath) {
+    if (vscode.window && typeof vscode.window.showErrorMessage === 'function') {
+      vscode.window.showErrorMessage(config.missingUriMessage);
+    }
+    return null;
+  }
+
+  try {
+    const raw = await callHost(
+      'POST',
+      config.endpoint,
+      JSON.stringify({ path: targetPath }),
+      { contentType: 'application/json; charset=utf-8', timeoutMs: 120000 }
+    );
+    let parsed;
+    try {
+      parsed = JSON.parse(raw || '{}');
+    } catch (_) {
+      throw new Error('Invalid JSON response from Android host bridge');
+    }
+    if (!parsed || typeof parsed !== 'object' || parsed.state !== config.expectedState) {
+      const failDetail =
+        parsed && typeof parsed === 'object' && typeof parsed.message === 'string' && parsed.message.trim()
+          ? parsed.message
+          : 'Unexpected host response state';
+      throw new Error(failDetail);
+    }
+    const successMessage =
+      typeof parsed.message === 'string' && parsed.message.trim()
+        ? parsed.message
+        : config.defaultSuccessMessage;
+    if (vscode.window && typeof vscode.window.showInformationMessage === 'function') {
+      vscode.window.showInformationMessage(redactAdminToken(successMessage));
+    }
+    return parsed;
+  } catch (err) {
+    const detail = extractHostErrorMessage(err);
+    if (vscode.window && typeof vscode.window.showErrorMessage === 'function') {
+      vscode.window.showErrorMessage(config.errorPrefix + ': ' + detail);
+    }
+    return null;
+  }
+}
+
+async function exportToDownloadsCommand(uri) {
+  return await runHostFileTransfer(
+    {
+      endpoint: '/api/v1/android/export',
+      expectedState: 'exported',
+      errorPrefix: 'Android Downloads へのエクスポートに失敗しました',
+      missingUriMessage: 'エクスポート対象のファイルが見つかりません（Explorer またはエディタでファイルを選択してください）',
+      defaultSuccessMessage: 'Exported to Download/KuCode',
+    },
+    uri
+  );
+}
+
+async function shareViaAndroidCommand(uri) {
+  return await runHostFileTransfer(
+    {
+      endpoint: '/api/v1/android/share',
+      expectedState: 'shared',
+      errorPrefix: 'Android での共有に失敗しました',
+      missingUriMessage: '共有対象のファイルが見つかりません（Explorer またはエディタでファイルを選択してください）',
+      defaultSuccessMessage: 'Opened Android share sheet',
+    },
+    uri
+  );
 }
 
 async function openBatterySettingsCommand() {
@@ -1439,7 +1562,7 @@ function activate(context) {
       reportHostEvent,
       reportHostSpan,
       writeHostClipboard,
-      extensionVersion: '0.12.1',
+      extensionVersion: '0.13.0',
       extensionContext: context,
       snapshotProvider: snapshotProviderInstance,
     });
@@ -1451,7 +1574,7 @@ function activate(context) {
     reportHostEvent,
     reportHostSpan,
     writeHostClipboard,
-    extensionVersion: '0.12.1',
+    extensionVersion: '0.13.0',
     extensionContext: context,
     snapshotProvider: snapshotProviderInstance,
     onOpenMissionControl: (args) => openAgentMissionControlCommand(args),
@@ -1479,7 +1602,7 @@ function activate(context) {
     missionControlPanelInstance = new AcpMissionControlPanel({
       sessionManager: activeSessionManager,
       extensionContext: context,
-      extensionVersion: '0.12.1',
+      extensionVersion: '0.13.0',
       onFocusSidebarSession: async (localId) => {
         await openAcpChatCommand();
         if (acpProviderInstance && typeof acpProviderInstance.focusSession === 'function') {
@@ -1520,6 +1643,8 @@ function activate(context) {
     vscode.commands.registerCommand('kucode.selectOpticalTheme', selectOpticalThemeCommand),
     vscode.commands.registerCommand('kucode.openManager', openManagerCommand),
     vscode.commands.registerCommand('kucode.requestStorage', requestStorageCommand),
+    vscode.commands.registerCommand('kucode.exportToDownloads', exportToDownloadsCommand),
+    vscode.commands.registerCommand('kucode.shareViaAndroid', shareViaAndroidCommand),
     vscode.commands.registerCommand('kucode.openBatterySettings', openBatterySettingsCommand),
     vscode.window.registerTreeDataProvider('kucode.menuView', createSidebarMenuProvider()),
     {
@@ -1675,6 +1800,9 @@ module.exports = {
   prevAcpSessionCommand,
   nextAcpSessionCommand,
   runDoctorCommand,
+  exportToDownloadsCommand,
+  shareViaAndroidCommand,
+  redactAdminToken,
   openBatterySettingsCommand,
   maybePromptBatteryOptimization,
 };

@@ -19,8 +19,8 @@ android {
         applicationId = "dev.koduki.kucode"
         minSdk = 34
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.12.1"
+        versionCode = 22
+        versionName = "0.13.0"
         resValue("string", "kucode_build_sha", buildSha.get())
 
         ndk {

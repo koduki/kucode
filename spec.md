@@ -21,7 +21,7 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
    - 「ファイルを開く / 閉じる / 編集する / 保存する」の基礎操作に集中し、スマホ向け仮想キーや過剰な独自 UI は持たない。
    - `user/Machine/settings.json` に純黒 OST テーマ（`#000000`）と `"chat.disableAIFeatures": true` の初期値を適用し、Welcome・ミニマップ・パンくず・テレメトリ・ワークスペース信頼ダイアログ・動作しない OpenVSCode 内蔵チャット導入 UI のノイズを抑える（ユーザー側の `user/User/settings.json` や JSONC 設定は上書きしない）。
 3. **Android XR ↔ POSIX 双方向ファイルアクセス**
-   - **POSIX → Android 領域（マウント）**：アプリ共有領域を `/android/shared` に常時マウントし、ユーザーが全ファイルアクセス（`MANAGE_EXTERNAL_STORAGE`）を許可した場合は `/storage/emulated/0` を `/android/sdcard` としてマウント（`/workspace/android` から直接参照可能）。
+   - **POSIX → Android 領域（マウント & 明示エクスポート／共有）**：アプリ共有領域を `/android/shared` に常時マウントしつつ、追加のストレージ権限不要で `/workspace` 配下の通常ファイル（`NOFOLLOW_LINKS` セグメント境界制御付き）を Android へ安全に受け渡す。`POST /api/v1/android/export`（`MediaStore.Downloads` 経由で `Download/KuCode/` へ保存、最大 256 MiB）、`POST /api/v1/android/share`（`FileProvider` + `Intent.ACTION_SEND` 共有シート、最大 100 MiB）、CLI（`kucode export` / `kucode share`）、`kucode-tools` Explorer コンテキストコマンド、およびエディタ WebView `DownloadListener`（`Download...` 操作、`blob:` 最大 32 MiB / loopback HTTP 最大 256 MiB）を提供する。
    - **Android → POSIX 領域（通常フォルダ公開）**：Android 標準 `DocumentsProvider`（`KuCodeDocumentsProvider`）を実装し、Android XR の標準「Files」アプリや他アプリから POSIX の `/workspace` を通常フォルダとして読み書きできる（`NOFOLLOW_LINKS` 境界制御付き）。
 4. **内蔵ターミナル・パッケージ管理 & 内蔵 ACP AI エージェントチャット**
    - 人間と AI エージェントが同じ `/workspace` 上で開発できるよう、Debian POSIX 世界（`apt` / `git` / `gh` / `/usr/local/bin/node`）と `kucode-install-agy` / `kucode-install-copilot` 補助コマンドを内蔵する。
@@ -173,7 +173,7 @@ Android XR（XREAL AURA 等）の空間マルチウィンドウ環境（物理�
 
 ### 5.3 ホスト連携・安全性
 
-v0.10.6以降は`REQUEST_INSTALL_PACKAGES`権限を持たず、`PackageInstaller.Session`による直接インストールの代わりに、`KuCodeDocumentsProvider`と`Intent.ACTION_VIEW`を用いてAndroid標準の「Files」アプリへAPK導入を委譲する（`installMode: "files_app"`、`state: "manual_install_required"`）。Host BridgeはAPK対象・署名・パス検証（`/workspace`・`HOME`境界・`NOFOLLOW_LINKS`）、`/workspace/android-apks/`へのステージング、Stable（`dev.koduki.kucode`）誤更新防止、フォアグラウンド起動、バックグラウンド起動やpackage visibility制約の遵守を実装する。標準権限を迂回しない。Stable/Devは独立UID・データ・SDK・認証情報・ポート・Authority・署名。Dev診断は`FileProvider`等の明示的なOS標準共有で取得し機密除去する。任意アプリのログ/JDWP等は保証しない。既存のトークン認証は同一UID内の隔離ではない。
+v0.10.6以降は`REQUEST_INSTALL_PACKAGES`権限を持たず、`PackageInstaller.Session`による直接インストールの代わりに、`KuCodeDocumentsProvider`と`Intent.ACTION_VIEW`を用いてAndroid標準の「Files」アプリへAPK導入を委譲する（`installMode: "files_app"`、`state: "manual_install_required"`）。Host BridgeはAPK対象・署名・パス検証（`/workspace`・`HOME`境界・`NOFOLLOW_LINKS`）、`/workspace/android-apks/`へのステージング、Stable（`dev.koduki.kucode`）誤更新防止、フォアグラウンド起動、バックグラウンド起動やpackage visibility制約の遵守を実装する。標準権限を迂回しない。Stable/Devは独立UID・データ・SDK・認証情報・ポート・Authority・署名。Dev診断は`FileProvider`等の明示的なOS標準共有で取得し機密除去する。任意アプリのログ/JDWP等は保証しない。既存のトークン認証は同一UID内の隔離ではない。また、`MANAGE_EXTERNAL_STORAGE`等の追加ストレージ権限を持たずに、`/workspace`通常ファイルの`MediaStore.Downloads`（`Download/KuCode/`、最大256 MiB）エクスポート、`FileProvider` + `Intent.ACTION_SEND`共有シート（最大100 MiB）、およびエディタWebView `DownloadListener`（loopback editor origin/port限定、`blob:`最大32 MiB / loopback HTTP最大256 MiB、`NOFOLLOW_LINKS`セグメント境界制御）を提供する。
 
 ### 5.4 ビルド・配布・観測
 
