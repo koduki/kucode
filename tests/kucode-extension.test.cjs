@@ -274,9 +274,9 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.12.1');
+  assert.equal(pkg.version, '0.13.0');
   assert.equal(pkg.main, './extension.js');
-  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 24);
+  assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 26);
 
   const commandIds = new Set(pkg.contributes.commands.map((c) => c.command));
   assert.equal(commandIds.has('kucode.runDiagnostics'), false);
@@ -299,6 +299,8 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
     'kucode.terminalPaste',
     'kucode.runDoctor',
     'kucode.openSessionLogs',
+    'kucode.exportToDownloads',
+    'kucode.shareViaAndroid',
     'kucode.openBatterySettings',
   ]) {
     assert.ok(commandIds.has(required), `Missing command ${required} in package.json`);
@@ -367,11 +369,31 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
   assert.ok(!editorCtx.includes('kucode.runDiagnostics'));
   assert.ok(!editorCtx.includes('kucode.openLogs'));
 
-  const explorerCtx = pkg.contributes.menus['explorer/context'].map((m) => m.command);
+  const explorerCtxEntries = pkg.contributes.menus['explorer/context'];
+  const explorerCtx = explorerCtxEntries.map((m) => m.command);
+  assert.ok(explorerCtx.includes('kucode.exportToDownloads'));
+  assert.ok(explorerCtx.includes('kucode.shareViaAndroid'));
   assert.ok(explorerCtx.includes('kucode.runDoctor'));
   assert.ok(explorerCtx.includes('kucode.openSessionLogs'));
+  assert.ok(explorerCtx.includes('kucode.openManager'));
   assert.ok(!explorerCtx.includes('kucode.runDiagnostics'));
   assert.ok(!explorerCtx.includes('kucode.openLogs'));
+  assert.deepEqual(
+    explorerCtxEntries.find((m) => m.command === 'kucode.exportToDownloads'),
+    {
+      command: 'kucode.exportToDownloads',
+      when: '!explorerResourceIsFolder && resourceScheme == file',
+      group: '7_kucode_transfer@1',
+    }
+  );
+  assert.deepEqual(
+    explorerCtxEntries.find((m) => m.command === 'kucode.shareViaAndroid'),
+    {
+      command: 'kucode.shareViaAndroid',
+      when: '!explorerResourceIsFolder && resourceScheme == file',
+      group: '7_kucode_transfer@2',
+    }
+  );
 
   const terminalCtx = pkg.contributes.menus['terminal/context'].map((m) => m.command);
   assert.ok(terminalCtx.includes('kucode.terminalCopy'));
@@ -389,7 +411,7 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
 
   ext.activate(context);
 
-  assert.equal(ext.EXTENSION_VERSION, '0.12.1');
+  assert.equal(ext.EXTENSION_VERSION, '0.13.0');
   assert.equal(mock.commands.has('kucode.runDiagnostics'), false);
   assert.equal(mock.commands.has('kucode.openLogs'), false);
   for (const cmd of pkg.contributes.commands) {
@@ -850,7 +872,7 @@ test('createSnapshotContentProvider stores, serves, and clears snapshots and reg
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
 
   const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
-  assert.equal(webviewProvider.extensionVersion, '0.12.1');
+  assert.equal(webviewProvider.extensionVersion, '0.13.0');
 
   ext.deactivate();
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
@@ -1214,10 +1236,10 @@ test('maybePromptBatteryOptimization prompts once per version until dismissed an
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), true);
   assert.equal(infoCalls.length, 1);
   assert.deepEqual(infoCalls[0].items, ['設定を開く', '今後表示しない']);
-  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.12.1');
+  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.13.0');
   assert.equal(batteryPostCount, 1);
 
-  // Already prompted for 0.12.1 -> skipped
+  // Already prompted for 0.13.0 -> skipped
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
   assert.equal(infoCalls.length, 1);
 
@@ -1376,10 +1398,10 @@ test('multi-agent hub wires shared sessionManager, Mission Control, cycling/jump
   const provider = createdProviders[0];
   const mcPanel = createdPanels[0];
 
-  assert.equal(mgr.options.extensionVersion, '0.12.1');
-  assert.equal(provider.options.extensionVersion, '0.12.1');
+  assert.equal(mgr.options.extensionVersion, '0.13.0');
+  assert.equal(provider.options.extensionVersion, '0.13.0');
   assert.equal(provider.options.sessionManager, mgr);
-  assert.equal(mcPanel.options.extensionVersion, '0.12.1');
+  assert.equal(mcPanel.options.extensionVersion, '0.13.0');
   assert.equal(mcPanel.options.sessionManager, mgr);
 
   // Sidebar openMissionControl hook triggers Mission Control
@@ -1543,3 +1565,193 @@ test('AC-5 test harness isolates KUCODE_ADMIN_PORT, KUCODE_ADMIN_TOKEN, and TRAC
   ext.reportHostEvent('INFO', 'test', 'should not send');
   assert.equal(await ext.reportHostSpan({ name: 'test' }), null);
 });
+
+test('kucode.exportToDownloads and kucode.shareViaAndroid handle Explorer URIs, activeTextEditor fallback, errors, and token redaction', async (t) => {
+  const expectedToken = 'export-' + 'share-secret-' + 'token-99';
+  const requests = [];
+  let mode = 'ok';
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      if (req.headers['x-kucode-token'] !== expectedToken) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: 1, state: 'failed', message: 'Forbidden' }));
+        return;
+      }
+      requests.push({
+        method: req.method,
+        url: req.url,
+        contentType: req.headers['content-type'],
+        body: rawBody ? JSON.parse(rawBody) : null,
+      });
+
+      if (mode === 'leak-json-error') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          version: 1,
+          state: 'failed',
+          message: 'Internal error with token ' + expectedToken,
+        }));
+        return;
+      }
+      if (mode === 'leak-plain-error') {
+        res.writeHead(503, { 'Content-Type': 'text/plain' });
+        res.end('Bridge unavailable ' + expectedToken);
+        return;
+      }
+      if (mode === 'foreground-409') {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          version: 1,
+          state: 'failed',
+          message: 'Keep KuCode in foreground to open Android share sheet.',
+        }));
+        return;
+      }
+      if (mode === 'failed-200') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          version: 1,
+          state: 'failed',
+          message: 'Unexpected failure ' + expectedToken,
+        }));
+        return;
+      }
+      if (mode === 'ok-no-message') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          version: 1,
+          state: req.url === '/api/v1/android/export' ? 'exported' : 'shared',
+        }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/api/v1/android/export') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          version: 1,
+          state: 'exported',
+          relativePath: 'Download/KuCode',
+          displayName: 'report.txt',
+          mimeType: 'text/plain',
+          bytes: 42,
+          contentUri: 'content://media/external/downloads/123',
+          message: 'Exported to Download/KuCode/report.txt',
+        }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/v1/android/share') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          version: 1,
+          state: 'shared',
+          displayName: 'notes.md',
+          mimeType: 'text/markdown',
+          bytes: 18,
+          contentUri: 'content://dev.koduki.kucode.diagnostic-share/file-share/uuid/notes.md',
+          message: 'Opened Android share sheet for notes.md',
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not Found');
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  process.env.KUCODE_ADMIN_PORT = String(server.address().port);
+  process.env.KUCODE_ADMIN_TOKEN = expectedToken;
+
+  const mock = createMockVscode();
+  // Ensure vscode.Uri constructor is absent in minimal mocks
+  assert.equal(mock.vscode.Uri, undefined);
+  const ext = loadExtensionWithMockVscode(mock.vscode);
+  const subscriptions = [];
+  ext.activate({ subscriptions });
+  t.after(() => ext.deactivate());
+
+  // 1. Explicit Explorer URI takes precedence over activeTextEditor (and preserves symlink path as-is)
+  mock.vscode.window.activeTextEditor = {
+    document: { uri: { scheme: 'file', fsPath: '/workspace/editor-active.txt' } },
+  };
+  const exportRes = await mock.commands.get('kucode.exportToDownloads')({
+    scheme: 'file',
+    fsPath: '/workspace/symlink-dir/report.txt',
+  });
+  assert.equal(exportRes.state, 'exported');
+  assert.deepEqual(requests.at(-1), {
+    method: 'POST',
+    url: '/api/v1/android/export',
+    contentType: 'application/json; charset=utf-8',
+    body: { path: '/workspace/symlink-dir/report.txt' },
+  });
+  assert.equal(mock.infoMessages.at(-1), 'Exported to Download/KuCode/report.txt');
+
+  // 2. Fallback to activeTextEditor.document.uri when invoked without Explorer URI
+  mock.vscode.window.activeTextEditor = {
+    document: { uri: { scheme: 'file', fsPath: '/workspace/notes.md' } },
+  };
+  const shareRes = await mock.commands.get('kucode.shareViaAndroid')();
+  assert.equal(shareRes.state, 'shared');
+  assert.deepEqual(requests.at(-1), {
+    method: 'POST',
+    url: '/api/v1/android/share',
+    contentType: 'application/json; charset=utf-8',
+    body: { path: '/workspace/notes.md' },
+  });
+  assert.equal(mock.infoMessages.at(-1), 'Opened Android share sheet for notes.md');
+
+  // 3. Fallback success message when host omits message field
+  mode = 'ok-no-message';
+  await mock.commands.get('kucode.exportToDownloads')({ scheme: 'file', fsPath: '/workspace/a.txt' });
+  assert.equal(mock.infoMessages.at(-1), 'Exported to Download/KuCode');
+  await mock.commands.get('kucode.shareViaAndroid')({ scheme: 'file', fsPath: '/workspace/a.txt' });
+  assert.equal(mock.infoMessages.at(-1), 'Opened Android share sheet');
+
+  // 4. Missing file URI (no arg and no file activeTextEditor) shows error without hitting Host Bridge
+  const requestCountBeforeMissing = requests.length;
+  mock.vscode.window.activeTextEditor = undefined;
+  assert.equal(await mock.commands.get('kucode.exportToDownloads')(), null);
+  assert.equal(mock.errorMessages.length, 1);
+  assert.equal(requests.length, requestCountBeforeMissing);
+
+  mock.vscode.window.activeTextEditor = {
+    document: { uri: { scheme: 'untitled', fsPath: '/workspace/untitled.txt' } },
+  };
+  assert.equal(await mock.commands.get('kucode.shareViaAndroid')({ scheme: 'untitled', fsPath: '' }), null);
+  assert.equal(mock.errorMessages.length, 2);
+  assert.equal(requests.length, requestCountBeforeMissing);
+
+  // 5. 409 foreground error extracts structured message cleanly
+  mode = 'foreground-409';
+  assert.equal(
+    await mock.commands.get('kucode.shareViaAndroid')({ scheme: 'file', fsPath: '/workspace/notes.md' }),
+    null
+  );
+  assert.match(mock.errorMessages.at(-1), /Keep KuCode in foreground to open Android share sheet\./);
+
+  // 6. Redacts KUCODE_ADMIN_TOKEN across JSON errors, plain-text HTTP errors, and state=failed responses
+  mode = 'leak-json-error';
+  await mock.commands.get('kucode.exportToDownloads')({ scheme: 'file', fsPath: '/workspace/notes.md' });
+  assert.equal(mock.errorMessages.at(-1).includes(expectedToken), false);
+  assert.match(mock.errorMessages.at(-1), /\[REDACTED\]/);
+
+  mode = 'leak-plain-error';
+  await mock.commands.get('kucode.shareViaAndroid')({ scheme: 'file', fsPath: '/workspace/notes.md' });
+  assert.equal(mock.errorMessages.at(-1).includes(expectedToken), false);
+  assert.match(mock.errorMessages.at(-1), /\[REDACTED\]/);
+
+  mode = 'failed-200';
+  await mock.commands.get('kucode.exportToDownloads')({ scheme: 'file', fsPath: '/workspace/notes.md' });
+  assert.equal(mock.errorMessages.at(-1).includes(expectedToken), false);
+  assert.match(mock.errorMessages.at(-1), /\[REDACTED\]/);
+
+  // 7. Never emit raw filenames or tokens to Flight Recorder (/event or /span)
+  assert.equal(requests.some((r) => r.url === '/event' || r.url === '/span'), false);
+});
+

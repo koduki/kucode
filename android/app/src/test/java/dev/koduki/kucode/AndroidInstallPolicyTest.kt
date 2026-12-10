@@ -1,12 +1,16 @@
 package dev.koduki.kucode
 
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 
 class AndroidInstallPolicyTest {
@@ -175,6 +179,224 @@ class AndroidInstallPolicyTest {
         assertEquals("あい", String(BootHostBridge.truncateUtf8Bytes(text, 6), Charsets.UTF_8))
     }
 
+    @Test
+    fun bridgeCoreCapabilitiesAndTransferUnavailableReturn503() {
+        val base = Files.createTempDirectory("bridge-transfer-unavail").toFile()
+        try {
+            val wsFile = File(base, "workspace/hello.txt").apply {
+                parentFile!!.mkdirs()
+                writeText("hello", Charsets.UTF_8)
+            }
+            assertTrue(wsFile.isFile)
+            val core = AndroidHostBridgeCore(FakeAndroidBridgePlatform(base))
+
+            val (capCode, capBody) = core.handle("GET", "/api/v1/android/capabilities", "") { false }
+            assertEquals(200, capCode)
+            val capJson = JSONObject(capBody)
+            assertFalse(capJson.getBoolean("exportSupported"))
+            assertFalse(capJson.getBoolean("shareSupported"))
+            assertEquals(WorkspaceFileTransferPolicy.EXPORT_RELATIVE_PATH, capJson.getString("exportRelativePath"))
+            assertEquals(WorkspaceFileTransferPolicy.MAX_EXPORT_BYTES, capJson.getLong("maxExportBytes"))
+            assertEquals(WorkspaceFileTransferPolicy.MAX_SHARE_BYTES, capJson.getLong("maxShareBytes"))
+
+            val (expCode, expBody) = core.handle(
+                "POST",
+                "/api/v1/android/export",
+                """{"path":"/workspace/hello.txt"}""",
+            ) { false }
+            assertEquals(503, expCode)
+            assertEquals("failed", JSONObject(expBody).getString("state"))
+
+            val (shareCode, shareBody) = core.handle(
+                "POST",
+                "/api/v1/android/share",
+                """{"path":"/workspace/hello.txt"}""",
+            ) { false }
+            assertEquals(503, shareCode)
+            assertEquals("failed", JSONObject(shareBody).getString("state"))
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun bridgeCoreExportShareValidationAnd409Cleanup() {
+        val base = Files.createTempDirectory("bridge-transfer-test").toFile()
+        try {
+            val filesDir = File(base, "files").apply { mkdirs() }
+            val cacheDir = File(base, "cache").apply { mkdirs() }
+            val payload = "export-share-payload".toByteArray(Charsets.UTF_8)
+            val wsFile = File(filesDir, "workspace/sub/doc.md").apply {
+                parentFile!!.mkdirs()
+                writeBytes(payload)
+            }
+            assertTrue(wsFile.isFile)
+
+            val transferPlatform = FakeFileTransferPlatform(cacheDir)
+            val core = AndroidHostBridgeCore(
+                platform = FakeAndroidBridgePlatform(filesDir),
+                fileTransferPlatform = transferPlatform,
+            )
+
+            // Capabilities reflect enabled transfer platform
+            val (capCode, capBody) = core.handle("GET", "/api/v1/android/capabilities", "") { false }
+            assertEquals(200, capCode)
+            val capJson = JSONObject(capBody)
+            assertTrue(capJson.getBoolean("exportSupported"))
+            assertTrue(capJson.getBoolean("shareSupported"))
+
+            // Export with OS-disambiguated display name & JSONObject.NULL optional fields
+            transferPlatform.disambiguatedName = "doc (1).md"
+            val (expCode, expBody) = core.handle(
+                "POST",
+                "/api/v1/android/export",
+                """{"path":"/workspace/sub/doc.md","displayName":null,"mimeType":null}""",
+            ) { false }
+            assertEquals(200, expCode)
+            val expJson = JSONObject(expBody)
+            assertEquals("exported", expJson.getString("state"))
+            assertEquals("Download/KuCode", expJson.getString("relativePath"))
+            assertEquals("doc (1).md", expJson.getString("displayName"))
+            assertEquals("text/markdown", expJson.getString("mimeType"))
+            assertEquals(payload.size.toLong(), expJson.getLong("bytes"))
+            assertEquals("Exported to Download/KuCode/doc (1).md", expJson.getString("message"))
+            assertArrayEquals(payload, transferPlatform.lastExportedBytes)
+
+            // Export rejects invalid JSON field types/blank strings -> 400
+            for (badExport in listOf(
+                "",
+                "{bad-json",
+                "{}",
+                """{"path":null}""",
+                """{"path":"   "}""",
+                """{"path":42}""",
+                """{"path":"/workspace/sub/doc.md","displayName":""}""",
+                """{"path":"/workspace/sub/doc.md","displayName":123}""",
+                """{"path":"/workspace/sub/doc.md","mimeType":""}""",
+                """{"path":"/workspace/sub/doc.md","mimeType":false}""",
+            )) {
+                val (code, body) = core.handle("POST", "/api/v1/android/export", badExport) { false }
+                assertEquals("Expected 400 for export body: $badExport", 400, code)
+                assertEquals("failed", JSONObject(body).getString("state"))
+            }
+
+            // Export IOException rolls back pending handle and returns 500 without leaking raw message
+            transferPlatform.failWrite = true
+            val (ioCode, ioBody) = core.handle(
+                "POST",
+                "/api/v1/android/export",
+                """{"path":"/workspace/sub/doc.md"}""",
+            ) { false }
+            assertEquals(500, ioCode)
+            assertEquals(1, transferPlatform.deletePendingCalls)
+            assertFalse(JSONObject(ioBody).getString("message").contains("secret-sink-error"))
+            transferPlatform.failWrite = false
+
+            // Share foreground success -> 200
+            val (shareOkCode, shareOkBody) = core.handle(
+                "POST",
+                "/api/v1/android/share",
+                """{"path":"/workspace/sub/doc.md"}""",
+            ) { false }
+            assertEquals(200, shareOkCode)
+            val shareOkJson = JSONObject(shareOkBody)
+            assertEquals("shared", shareOkJson.getString("state"))
+            assertEquals("doc.md", shareOkJson.getString("displayName"))
+            assertEquals("text/markdown", shareOkJson.getString("mimeType"))
+            assertTrue(transferPlatform.lastStagedFile!!.isFile)
+
+            // Share backgrounded (launched = false) -> 409 and immediate staged dir cleanup
+            transferPlatform.shareResultOverride = ShareLaunchResult(
+                launched = false,
+                contentUri = null,
+                errorMessage = "backgrounded",
+            )
+            val (shareBgCode, shareBgBody) = core.handle(
+                "POST",
+                "/api/v1/android/share",
+                """{"path":"/workspace/sub/doc.md"}""",
+            ) { false }
+            assertEquals(409, shareBgCode)
+            assertEquals(
+                "Keep KuCode in foreground to open Android share sheet.",
+                JSONObject(shareBgBody).getString("message"),
+            )
+            val cleanedFile = transferPlatform.lastStagedFile!!
+            assertFalse(cleanedFile.exists())
+            assertFalse(cleanedFile.parentFile!!.exists())
+
+            // Share blank contentUri even if launched=true -> 409 and cleanup
+            transferPlatform.shareResultOverride = ShareLaunchResult(
+                launched = true,
+                contentUri = " ",
+                errorMessage = null,
+            )
+            val (blankUriCode, _) = core.handle(
+                "POST",
+                "/api/v1/android/share",
+                """{"path":"/workspace/sub/doc.md"}""",
+            ) { false }
+            assertEquals(409, blankUriCode)
+            assertFalse(transferPlatform.lastStagedFile!!.parentFile!!.exists())
+
+            // Share rejects blank/non-string mimeType -> 400
+            for (badShare in listOf(
+                """{"path":"/workspace/sub/doc.md","mimeType":""}""",
+                """{"path":"/workspace/sub/doc.md","mimeType":99}""",
+            )) {
+                assertEquals(400, core.handle("POST", "/api/v1/android/share", badShare) { false }.first)
+            }
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun bridgeCoreShareExceptionCleansStagedFileReturns500WithoutLeakingPath() {
+        val base = Files.createTempDirectory("bridge-share-err-test").toFile()
+        try {
+            val filesDir = File(base, "files").apply { mkdirs() }
+            val cacheDir = File(base, "cache").apply { mkdirs() }
+            File(filesDir, "workspace/secret-canary.txt").apply {
+                parentFile!!.mkdirs()
+                writeText("canary-share-payload", Charsets.UTF_8)
+            }
+
+            val transferPlatform = FakeFileTransferPlatform(cacheDir)
+            transferPlatform.shareExceptionOverride = IllegalArgumentException(
+                "/data/user/0/dev.koduki.kucode/cache/file-share/uuid/secret-canary.txt is not configured",
+            )
+            val core = AndroidHostBridgeCore(
+                platform = FakeAndroidBridgePlatform(filesDir),
+                fileTransferPlatform = transferPlatform,
+            )
+
+            val (code, body) = core.handle(
+                "POST",
+                "/api/v1/android/share",
+                """{"path":"/workspace/secret-canary.txt"}""",
+            ) { false }
+
+            assertEquals(500, code)
+            val json = JSONObject(body)
+            assertEquals("failed", json.getString("state"))
+            val msg = json.getString("message")
+            assertTrue(msg.contains("IllegalArgumentException"))
+            assertFalse(msg.contains("/data/user/0"))
+            assertFalse(msg.contains("dev.koduki.kucode"))
+            assertFalse(msg.contains("file-share"))
+            assertFalse(msg.contains("secret-canary.txt"))
+            assertFalse(msg.contains("is not configured"))
+            assertFalse(body.contains("secret-canary.txt"))
+
+            val stagedFile = transferPlatform.lastStagedFile!!
+            assertFalse(stagedFile.exists())
+            assertFalse(stagedFile.parentFile!!.exists())
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
     private class FakeAndroidBridgePlatform(baseDir: File) : AndroidBridgePlatform {
         override val ownPackageName: String = "dev.koduki.kucode"
         override val filesDir: File = baseDir
@@ -186,6 +408,64 @@ class AndroidInstallPolicyTest {
         override fun openFilesApp(): Boolean {
             openFilesCalls++
             return openFilesResult
+        }
+    }
+
+    private class FakeFileTransferPlatform(
+        override val cacheDir: File,
+    ) : AndroidFileTransferPlatform {
+        var disambiguatedName: String? = null
+        var failWrite: Boolean = false
+        var deletePendingCalls: Int = 0
+        var lastExportedBytes: ByteArray = ByteArray(0)
+        var lastStagedFile: File? = null
+        var shareResultOverride: ShareLaunchResult? = null
+        var shareExceptionOverride: Throwable? = null
+
+        override fun createDownloadSink(): WorkspaceFileTransferPolicy.PendingDownloadSink {
+            return object : WorkspaceFileTransferPolicy.PendingDownloadSink {
+                override fun insertPending(
+                    displayName: String,
+                    mimeType: String,
+                    relativePath: String,
+                ): WorkspaceFileTransferPolicy.PendingDownloadHandle {
+                    val buf = ByteArrayOutputStream()
+                    return object : WorkspaceFileTransferPolicy.PendingDownloadHandle {
+                        override fun openOutputStream(): OutputStream {
+                            if (failWrite) throw IOException("secret-sink-error")
+                            return buf
+                        }
+
+                        override fun markCompleted(): WorkspaceFileTransferPolicy.CompletedExport {
+                            lastExportedBytes = buf.toByteArray()
+                            return WorkspaceFileTransferPolicy.CompletedExport(
+                                displayName = disambiguatedName ?: displayName,
+                                relativePath = relativePath,
+                                mimeType = mimeType,
+                                bytes = lastExportedBytes.size.toLong(),
+                                contentUri = "content://media/external/downloads/99",
+                            )
+                        }
+
+                        override fun deletePending() {
+                            deletePendingCalls++
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun shareStagedFile(
+            stagedFile: File,
+            displayName: String,
+            mimeType: String,
+        ): ShareLaunchResult {
+            lastStagedFile = stagedFile
+            shareExceptionOverride?.let { throw it }
+            return shareResultOverride ?: ShareLaunchResult(
+                launched = true,
+                contentUri = "content://dev.koduki.kucode.diagnostic-share/file-share/${stagedFile.parentFile?.name}/$displayName",
+            )
         }
     }
 }

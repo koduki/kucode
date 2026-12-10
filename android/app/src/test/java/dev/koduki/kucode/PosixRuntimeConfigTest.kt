@@ -111,7 +111,7 @@ class PosixRuntimeConfigTest {
 
     @Test
     fun buildMinimalVsCodeSettingsJson_setsOstHighContrastCursorZoomAndTerminalDom() {
-        assertEquals("0.12.1-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
+        assertEquals("0.13.0-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
         val json = JSONObject(PosixRuntimeConfig.buildMinimalVsCodeSettingsJson())
         assertEquals(false, json.getBoolean("editor.minimap.enabled"))
         assertEquals(false, json.getBoolean("breadcrumbs.enabled"))
@@ -261,6 +261,10 @@ class PosixRuntimeConfigTest {
         assertTrue(readme.contains("kucode doctor"))
         assertTrue(readme.contains("kucode logs list"))
         assertTrue(readme.contains("kucode logs show prev"))
+        assertTrue(readme.contains("kucode export"))
+        assertTrue(readme.contains("kucode share"))
+        assertTrue(readme.contains("Download/KuCode"))
+        assertFalse(readme.contains("/android/sdcard"))
         assertFalse(readme.contains("kucode-logs"))
 
         val agyFile = File("src/main/assets/helpers/kucode-install-agy")

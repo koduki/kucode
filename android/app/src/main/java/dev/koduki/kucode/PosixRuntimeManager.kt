@@ -76,7 +76,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
             .toString()
     }
 
-    data class HostActions(
+    internal data class HostActions(
         val onOpenBootPage: () -> Unit,
         val onRequestStoragePermission: () -> Unit,
         val onCopyToClipboard: (String) -> Boolean,
@@ -84,6 +84,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         val onOpenExternalUrl: ((String) -> Boolean)? = null,
         val onLaunchAndroidApp: (String) -> Boolean = { false },
         val onOpenBatterySettings: (() -> Unit)? = null,
+        val onShareFile: ((File, String, String) -> ShareLaunchResult)? = null,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -221,6 +222,14 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
                         false
                     }
                 },
+                shareFile = { stagedFile, displayName, mimeType ->
+                    hostActions?.onShareFile?.invoke(stagedFile, displayName, mimeType)
+                        ?: ShareLaunchResult(
+                            launched = false,
+                            contentUri = null,
+                            errorMessage = "Keep KuCode in foreground to open Android share sheet.",
+                        )
+                },
             )
         },
         sessionLogStore = telemetry.store,
@@ -240,6 +249,8 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
     )
 
     fun getAdminPort(): Int = diagnosticsServer.port
+
+    internal fun currentEditorPort(): Int = statusStore.currentState().port
 
     init {
         LogRedactor.registerSecret(diagnosticsServer.authToken)
@@ -279,7 +290,7 @@ class PosixRuntimeManager private constructor(private val appContext: Context) {
         statusStore.setListener(listener)
     }
 
-    fun setHostActions(actions: HostActions?) {
+    internal fun setHostActions(actions: HostActions?) {
         hostActions = actions
     }
 

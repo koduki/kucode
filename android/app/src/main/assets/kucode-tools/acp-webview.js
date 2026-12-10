@@ -576,7 +576,7 @@ class AcpSessionManager extends EventEmitter {
     this.reportHostEvent = opts.reportHostEvent || (() => {});
     this.reportHostSpan = opts.reportHostSpan || null;
     this.writeHostClipboard = opts.writeHostClipboard || null;
-    this.extensionVersion = (options && options.extensionVersion) || '0.12.1';
+    this.extensionVersion = (options && options.extensionVersion) || '0.13.0';
     this.promptIdleTimeoutMsOverride =
       typeof opts.promptIdleTimeoutMs === 'number' &&
       Number.isFinite(opts.promptIdleTimeoutMs) &&
@@ -3496,7 +3496,7 @@ class AcpChatViewProvider {
     this.reportHostEvent = opts.reportHostEvent || (() => {});
     this.reportHostSpan = opts.reportHostSpan || null;
     this.writeHostClipboard = opts.writeHostClipboard || null;
-    this.extensionVersion = (options && options.extensionVersion) || '0.12.1';
+    this.extensionVersion = (options && options.extensionVersion) || '0.13.0';
     this.extensionContext = opts.extensionContext || null;
     this.snapshotProvider = opts.snapshotProvider || null;
 
@@ -6135,7 +6135,7 @@ class AcpMissionControlPanel {
     const opts = options && typeof options === 'object' ? options : {};
     this.sessionManager = opts.sessionManager || null;
     this.extensionContext = opts.extensionContext || null;
-    this.extensionVersion = (options && options.extensionVersion) || '0.12.1';
+    this.extensionVersion = (options && options.extensionVersion) || '0.13.0';
     this.onFocusSidebarSession = typeof opts.onFocusSidebarSession === 'function' ? opts.onFocusSidebarSession : null;
     this.writeHostClipboard = opts.writeHostClipboard || null;
     this.panel = null;
