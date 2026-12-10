@@ -14,13 +14,18 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
-import java.nio.channels.Channels
-import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.ByteBuffer
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.nio.file.StandardCopyOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SecureDirectoryStream
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
+import java.util.UUID
 
 internal interface AndroidBridgePlatform {
     val ownPackageName: String
@@ -89,10 +94,11 @@ internal class AndroidHostBridgeCore(
                 }
                 method == "POST" && path == "/api/v1/android/install" -> {
                     val data = parseJsonObject(body)
-                    val source = AndroidInstallPolicy.resolveApk(data.getString("path"), platform.filesDir)
+                    val guestPath = data.getString("path")
+                    val source = AndroidInstallPolicy.resolveApk(guestPath, platform.filesDir)
                     val expected = data.optString("packageName").takeIf { it.isNotEmpty() }
                     if (expected != null) AndroidInstallPolicy.checkTarget(expected, platform.ownPackageName)
-                    val relPath = prepareWorkspaceApk(source)
+                    val relPath = prepareWorkspaceApk(guestPath, source)
                     val opened = runCatching {
                         (openFiles ?: { platform.openFilesApp() }).invoke()
                     }.getOrDefault(false)
@@ -272,66 +278,172 @@ internal class AndroidHostBridgeCore(
         return value
     }
 
-    private fun prepareWorkspaceApk(source: File): String {
-        val workspaceRoot = File(platform.filesDir, "workspace").canonicalFile
-        workspaceRoot.mkdirs()
-        val sourcePath = source.toPath()
-        if (sourcePath.startsWith(workspaceRoot.toPath())) {
-            Files.newByteChannel(sourcePath, setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { ch ->
-                require(ch.size() <= maxApkBytes) { "APK exceeds staging limit" }
+    private fun prepareWorkspaceApk(guestPath: String, source: File): String {
+        val location = AndroidInstallPolicy.parseApkRootAndSegments(guestPath, platform.filesDir)
+        if (location.isWorkspace) {
+            try {
+                WorkspaceFileTransferPolicy.openConfinedRegularFileChannel(location.rootPath, location.segments).use { ch ->
+                    require(ch.size() <= maxApkBytes) { "APK exceeds staging limit" }
+                }
+            } catch (_: IOException) {
+                throw IllegalArgumentException("APK path is outside the permitted directory or missing")
             }
-            return workspaceRoot.toPath().relativize(sourcePath).toString().replace(File.separatorChar, '/')
+            return location.segments.joinToString("/")
+        }
+
+        val workspaceDir = File(platform.filesDir, "workspace")
+        val workspaceDirPath = workspaceDir.toPath().toAbsolutePath().normalize()
+        if (Files.isSymbolicLink(workspaceDirPath)) {
+            throw IllegalArgumentException("Workspace root directory is unsafe")
+        }
+        if (!Files.exists(workspaceDirPath, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                val filesDirPath = platform.filesDir.toPath().toAbsolutePath().normalize()
+                if (Files.isSymbolicLink(filesDirPath)) {
+                    throw IllegalArgumentException("Workspace root directory is unsafe")
+                }
+                if (!Files.exists(filesDirPath, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.createDirectories(filesDirPath)
+                }
+                Files.createDirectory(workspaceDirPath)
+            } catch (_: FileAlreadyExistsException) {
+                // Concurrent creator won; openConfinedDirectory below verifies NOFOLLOW_LINKS.
+            } catch (_: IOException) {
+                throw IllegalArgumentException("Workspace root directory is unsafe")
+            }
         }
 
         val sanitized = source.name.replace(Regex("[^A-Za-z0-9._-]"), "_").trimStart('.')
         val safeName = if (sanitized.endsWith(".apk") && sanitized.length > 4) sanitized else "app.apk"
-        val apksDir = File(workspaceRoot, "android-apks")
-        require(!Files.isSymbolicLink(apksDir.toPath())) { "Destination directory is unsafe" }
-        if (Files.exists(apksDir.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-            !Files.isDirectory(apksDir.toPath(), LinkOption.NOFOLLOW_LINKS)
-        ) {
-            deleteTreeNoFollow(apksDir)
-        }
-        apksDir.mkdirs()
-        require(apksDir.canonicalFile.toPath().startsWith(workspaceRoot.toPath())) {
-            "Destination directory escapes workspace"
-        }
+        val fs = workspaceDirPath.fileSystem
+        val apksRel = fs.getPath("android-apks")
 
-        val dest = File(apksDir, safeName)
-        if (Files.isSymbolicLink(dest.toPath()) ||
-            Files.isDirectory(dest.toPath(), LinkOption.NOFOLLOW_LINKS)
-        ) {
-            deleteTreeNoFollow(dest)
-        }
-        val tmp = Files.createTempFile(apksDir.toPath(), ".staging-", ".apk.tmp")
         try {
-            Files.newByteChannel(sourcePath, setOf(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { ch ->
-                Channels.newInputStream(ch).use { input ->
-                    Files.newOutputStream(tmp).use { out ->
-                        val buffer = ByteArray(128 * 1024)
-                        var total = 0L
-                        while (true) {
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            total += n
-                            require(total <= maxApkBytes) { "APK exceeds staging limit" }
-                            out.write(buffer, 0, n)
+            var apksSdsRef: SecureDirectoryStream<Path>? = null
+            try {
+                WorkspaceFileTransferPolicy.openConfinedDirectory(
+                    workspaceDirPath,
+                    "Workspace root directory is unsafe",
+                ).use { workspaceSds ->
+                    val apksAttrs = try {
+                        workspaceSds
+                            .getFileAttributeView(apksRel, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                            ?.readAttributes()
+                    } catch (_: NoSuchFileException) {
+                        null
+                    }
+                    if (apksAttrs != null && apksAttrs.isSymbolicLink) {
+                        throw IllegalArgumentException("Destination directory is unsafe")
+                    }
+                    if (apksAttrs != null && !apksAttrs.isDirectory) {
+                        WorkspaceFileTransferPolicy.deleteEntryThroughSecureStream(workspaceSds, fs, "android-apks")
+                    }
+                    if (apksAttrs == null || !apksAttrs.isDirectory) {
+                        if (Files.isSymbolicLink(workspaceDirPath)) {
+                            throw IllegalArgumentException("Workspace root directory is unsafe")
+                        }
+                        val workspaceSdsAttrs = workspaceSds
+                            .getFileAttributeView(BasicFileAttributeView::class.java)
+                            ?.readAttributes()
+                            ?: throw IllegalArgumentException("Workspace root directory is unsafe")
+                        val workspaceReal = workspaceDirPath.toRealPath()
+                        val workspaceRealAttrs = Files.readAttributes(
+                            workspaceReal,
+                            BasicFileAttributes::class.java,
+                            LinkOption.NOFOLLOW_LINKS,
+                        )
+                        if (workspaceRealAttrs.isSymbolicLink ||
+                            !workspaceRealAttrs.isDirectory ||
+                            !WorkspaceFileTransferPolicy.fileKeysMatch(workspaceSdsAttrs, workspaceRealAttrs)
+                        ) {
+                            throw IllegalArgumentException("Workspace root directory is unsafe")
+                        }
+                        try {
+                            Files.createDirectory(workspaceReal.resolve("android-apks"))
+                        } catch (_: FileAlreadyExistsException) {
+                            // Concurrent creator won; open and verify below via workspaceSds NOFOLLOW_LINKS.
                         }
                     }
+
+                    val verifiedApksAttrs = try {
+                        workspaceSds
+                            .getFileAttributeView(apksRel, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                            ?.readAttributes()
+                    } catch (_: NoSuchFileException) {
+                        null
+                    }
+                    if (verifiedApksAttrs == null ||
+                        verifiedApksAttrs.isSymbolicLink ||
+                        !verifiedApksAttrs.isDirectory
+                    ) {
+                        throw IllegalArgumentException("Destination directory is unsafe")
+                    }
+
+                    apksSdsRef = WorkspaceFileTransferPolicy.openChildSecureDirectoryStream(
+                        parentSds = workspaceSds,
+                        childRel = apksRel,
+                        errorMessage = "Destination directory is unsafe",
+                    )
+                }
+            } catch (t: Throwable) {
+                if (t is IllegalArgumentException || t is IOException) {
+                    apksSdsRef?.let { runCatching { it.close() } }
+                }
+                throw t
+            }
+
+            apksSdsRef!!.use { apksSds ->
+                val safeNameRel = fs.getPath(safeName)
+                val destAttrs = try {
+                    apksSds
+                        .getFileAttributeView(safeNameRel, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                        ?.readAttributes()
+                } catch (_: NoSuchFileException) {
+                    null
+                }
+                if (destAttrs != null && (destAttrs.isSymbolicLink || destAttrs.isDirectory)) {
+                    WorkspaceFileTransferPolicy.deleteEntryThroughSecureStream(apksSds, fs, safeName)
+                }
+
+                val tmpName = ".staging-${UUID.randomUUID()}.apk.tmp"
+                val tmpRel = fs.getPath(tmpName)
+                try {
+                    WorkspaceFileTransferPolicy.openConfinedRegularFileChannel(
+                        location.rootPath,
+                        location.segments,
+                    ).use { ch ->
+                        require(ch.size() <= maxApkBytes) { "APK exceeds staging limit" }
+                        apksSds.newByteChannel(
+                            tmpRel,
+                            setOf(
+                                StandardOpenOption.CREATE_NEW,
+                                StandardOpenOption.WRITE,
+                                LinkOption.NOFOLLOW_LINKS,
+                            ),
+                        ).use { outChannel ->
+                            val buffer = ByteBuffer.allocate(128 * 1024)
+                            var total = 0L
+                            while (true) {
+                                buffer.clear()
+                                val n = ch.read(buffer)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                total += n
+                                require(total <= maxApkBytes) { "APK exceeds staging limit" }
+                                buffer.flip()
+                                while (buffer.hasRemaining()) {
+                                    outChannel.write(buffer)
+                                }
+                            }
+                        }
+                        apksSds.move(tmpRel, apksSds, safeNameRel)
+                    }
+                } finally {
+                    runCatching { apksSds.deleteFile(tmpRel) }
                 }
             }
-            try {
-                Files.move(
-                    tmp,
-                    dest.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp, dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
-        } finally {
-            Files.deleteIfExists(tmp)
+        } catch (_: IOException) {
+            throw IllegalArgumentException("APK staging failed due to storage I/O error")
         }
         return "android-apks/$safeName"
     }
@@ -547,7 +659,14 @@ internal class AndroidHostBridge private constructor(private val context: Contex
 }
 
 internal object AndroidInstallPolicy {
+    internal data class ApkGuestLocation(
+        val isWorkspace: Boolean,
+        val rootPath: Path,
+        val segments: List<String>,
+    )
+
     private val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
+
     fun checkTarget(
         packageName: String,
         ownPackage: String,
@@ -562,18 +681,43 @@ internal object AndroidInstallPolicy {
         require(allowDevSelf || packageName != ownPackage) { "Cannot replace the running host through this bridge" }
     }
 
-    fun resolveApk(guestPath: String, filesDir: File): File {
-        require(guestPath.length < 4096 && '\u0000' !in guestPath && guestPath.endsWith(".apk")) { "Expected an APK path" }
-        val root = when {
-            guestPath.startsWith("/workspace/") -> File(filesDir, "workspace")
-            guestPath.startsWith("/root/") -> File(filesDir, "home")
+    internal fun parseApkRootAndSegments(guestPath: String, filesDir: File): ApkGuestLocation {
+        require(
+            guestPath.length < 4096 &&
+                '\u0000' !in guestPath &&
+                '\\' !in guestPath &&
+                !guestPath.endsWith("/") &&
+                guestPath.endsWith(".apk"),
+        ) { "Expected an APK path" }
+        val (isWorkspace, rootDirName, relative) = when {
+            guestPath.startsWith("/workspace/") -> Triple(true, "workspace", guestPath.removePrefix("/workspace/"))
+            guestPath.startsWith("/root/") -> Triple(false, "home", guestPath.removePrefix("/root/"))
             else -> throw IllegalArgumentException("APK must be under /workspace or HOME")
-        }.canonicalFile
-        val relative = guestPath.substringAfter('/', "").substringAfter('/', "")
-        val input = File(root, relative)
-        require(!Files.isSymbolicLink(input.toPath())) { "APK path must be a regular file" }
-        val resolved = input.canonicalFile
-        require(resolved.toPath().startsWith(root.toPath()) && resolved.isFile) { "APK path is outside the permitted directory or missing" }
-        return resolved
+        }
+        require(relative.isNotEmpty()) { "Expected an APK path" }
+        val segments = relative.split('/')
+        require(segments.isNotEmpty() && segments.none { it.isEmpty() || it == "." || it == ".." }) {
+            "APK path contains invalid segments"
+        }
+        val rootPath = File(filesDir, rootDirName).toPath().toAbsolutePath().normalize()
+        return ApkGuestLocation(
+            isWorkspace = isWorkspace,
+            rootPath = rootPath,
+            segments = segments,
+        )
+    }
+
+    fun resolveApk(guestPath: String, filesDir: File): File {
+        val location = parseApkRootAndSegments(guestPath, filesDir)
+        return try {
+            val (resolved, _) = WorkspaceFileTransferPolicy.resolveConfinedRegularFilePath(
+                rootPath = location.rootPath,
+                segments = location.segments,
+                errorPrefix = "APK",
+            )
+            resolved.toFile()
+        } catch (_: IOException) {
+            throw IllegalArgumentException("APK path is outside the permitted directory or missing")
+        }
     }
 }

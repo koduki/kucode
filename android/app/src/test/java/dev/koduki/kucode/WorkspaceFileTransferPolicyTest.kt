@@ -481,4 +481,212 @@ class WorkspaceFileTransferPolicyTest {
             deleteTreeNoFollow(root)
         }
     }
+
+    @Test
+    fun executePendingExport_and_stageFileForShare_blockPostValidationAncestorSymlinkSwap() {
+        val root = Files.createTempDirectory("wftp-toctou").toFile()
+        try {
+            val filesDir = File(root, "files").apply { mkdirs() }
+            val cacheDir = File(root, "cache").apply { mkdirs() }
+            val workspace = File(filesDir, "workspace").apply { mkdirs() }
+            val outside = File(root, "outside").apply { mkdirs() }
+
+            val dir = File(workspace, "dir").apply { mkdirs() }
+            val insidePayload = File(dir, "payload.txt").apply { writeText("inside-workspace") }
+            val outsidePayload = File(outside, "payload.txt").apply { writeText("OUTSIDE-SECRET") }
+
+            val validated = WorkspaceFileTransferPolicy.resolveWorkspaceRegularFile(
+                "/workspace/dir/payload.txt",
+                filesDir,
+                WorkspaceFileTransferPolicy.MAX_EXPORT_BYTES,
+            )
+
+            // 1. Post-validation ancestor directory swap: dir -> symlink(/outside)
+            val dirOrig = File(workspace, "dir-orig")
+            assertTrue(dir.renameTo(dirOrig))
+            Files.createSymbolicLink(dir.toPath(), outside.toPath())
+
+            val ancestorExportSink = RecordingSink()
+            try {
+                WorkspaceFileTransferPolicy.executePendingExport(
+                    source = validated,
+                    displayName = "payload.txt",
+                    mimeType = "text/plain",
+                    maxBytes = WorkspaceFileTransferPolicy.MAX_EXPORT_BYTES,
+                    sink = ancestorExportSink,
+                )
+                fail("Expected IllegalArgumentException after ancestor symlink swap on export")
+            } catch (e: IllegalArgumentException) {
+                val msg = e.message.orEmpty()
+                assertFalse("Export error leaked filename: $msg", msg.contains("payload.txt"))
+                assertFalse("Export error leaked outside path: $msg", msg.contains(outside.absolutePath))
+            }
+            for (handle in ancestorExportSink.handles) {
+                assertFalse(
+                    "Export wrote OUTSIDE-SECRET",
+                    handle.written.toString(Charsets.UTF_8).contains("OUTSIDE-SECRET"),
+                )
+                assertEquals(1, handle.deletePendingCalls)
+                assertEquals(0, handle.markCompletedCalls)
+            }
+
+            try {
+                WorkspaceFileTransferPolicy.stageFileForShare(
+                    source = validated,
+                    cacheDir = cacheDir,
+                    safeDisplayName = "payload.txt",
+                )
+                fail("Expected IllegalArgumentException after ancestor symlink swap on share")
+            } catch (e: IllegalArgumentException) {
+                val msg = e.message.orEmpty()
+                assertFalse("Share error leaked filename: $msg", msg.contains("payload.txt"))
+                assertFalse("Share error leaked outside path: $msg", msg.contains(outside.absolutePath))
+            }
+            val shareRoot = File(cacheDir, WorkspaceFileTransferPolicy.FILE_SHARE_CACHE_SUBDIR)
+            assertTrue(
+                "file-share must contain zero staged dirs on rejected share",
+                shareRoot.listFiles()?.isEmpty() ?: true,
+            )
+
+            // 2. Restore /workspace/dir and swap leaf payload.txt -> symlink(/outside/payload.txt)
+            Files.delete(dir.toPath())
+            assertTrue(dirOrig.renameTo(dir))
+            Files.delete(insidePayload.toPath())
+            Files.createSymbolicLink(insidePayload.toPath(), outsidePayload.toPath())
+
+            val leafExportSink = RecordingSink()
+            try {
+                WorkspaceFileTransferPolicy.executePendingExport(
+                    source = validated,
+                    displayName = "payload.txt",
+                    mimeType = "text/plain",
+                    maxBytes = WorkspaceFileTransferPolicy.MAX_EXPORT_BYTES,
+                    sink = leafExportSink,
+                )
+                fail("Expected IllegalArgumentException after leaf symlink swap on export")
+            } catch (e: IllegalArgumentException) {
+                val msg = e.message.orEmpty()
+                assertFalse("Leaf export error leaked filename: $msg", msg.contains("payload.txt"))
+                assertFalse("Leaf export error leaked outside path: $msg", msg.contains(outside.absolutePath))
+            }
+            for (handle in leafExportSink.handles) {
+                assertFalse(
+                    "Leaf export wrote OUTSIDE-SECRET",
+                    handle.written.toString(Charsets.UTF_8).contains("OUTSIDE-SECRET"),
+                )
+                assertEquals(1, handle.deletePendingCalls)
+                assertEquals(0, handle.markCompletedCalls)
+            }
+
+            try {
+                WorkspaceFileTransferPolicy.stageFileForShare(
+                    source = validated,
+                    cacheDir = cacheDir,
+                    safeDisplayName = "payload.txt",
+                )
+                fail("Expected IllegalArgumentException after leaf symlink swap on share")
+            } catch (e: IllegalArgumentException) {
+                val msg = e.message.orEmpty()
+                assertFalse("Leaf share error leaked filename: $msg", msg.contains("payload.txt"))
+                assertFalse("Leaf share error leaked outside path: $msg", msg.contains(outside.absolutePath))
+            }
+            assertTrue(
+                "file-share must contain zero staged dirs on rejected leaf share",
+                shareRoot.listFiles()?.isEmpty() ?: true,
+            )
+        } finally {
+            deleteTreeNoFollow(root)
+        }
+    }
+
+    @Test
+    fun stageFileForShare_and_cleanupStagedShareFile_rejectSymlinkedShareRootAndCacheDirWithoutTouchingOutsideTarget() {
+        val root = Files.createTempDirectory("wftp-share-symlink").toFile()
+        try {
+            val filesDir = File(root, "files").apply { mkdirs() }
+            val workspace = File(filesDir, "workspace").apply { mkdirs() }
+            val cacheDir = File(root, "cache").apply { mkdirs() }
+            val outsideDir = File(root, "outside").apply { mkdirs() }
+            val outsideSubUuid = UUID.randomUUID().toString()
+            val outsideSubDir = File(outsideDir, outsideSubUuid).apply { mkdirs() }
+            val outsideTargetFile = File(outsideSubDir, "secret.txt").apply { writeText("outside-intact") }
+
+            File(workspace, "share-me.txt").writeText("share-payload")
+            val resolved = WorkspaceFileTransferPolicy.resolveWorkspaceRegularFile(
+                "/workspace/share-me.txt",
+                filesDir,
+                WorkspaceFileTransferPolicy.MAX_SHARE_BYTES,
+            )
+
+            // 1. cacheDir/file-share -> symlink(outsideDir)
+            val shareRoot = File(cacheDir, WorkspaceFileTransferPolicy.FILE_SHARE_CACHE_SUBDIR)
+            Files.createSymbolicLink(shareRoot.toPath(), outsideDir.toPath())
+
+            WorkspaceFileTransferPolicy.cleanupStagedShareFile(
+                File(shareRoot, "$outsideSubUuid/secret.txt"),
+                cacheDir,
+            )
+            WorkspaceFileTransferPolicy.cleanupStagedShareFile(outsideTargetFile, cacheDir)
+            assertTrue("Outside subdir must remain intact", outsideSubDir.isDirectory)
+            assertEquals("outside-intact", outsideTargetFile.readText())
+
+            try {
+                WorkspaceFileTransferPolicy.stageFileForShare(resolved, cacheDir, "share-me.txt")
+                fail("Expected IllegalArgumentException when file-share is a symlink")
+            } catch (e: IllegalArgumentException) {
+                val msg = e.message.orEmpty()
+                assertFalse("Error leaked outside path: $msg", msg.contains(outsideDir.absolutePath))
+            }
+            assertEquals("outside-intact", outsideTargetFile.readText())
+            assertEquals(1, outsideDir.listFiles()?.size)
+
+            // 2. cacheDir/file-share -> dangling symlink(outsideDir/missing)
+            Files.delete(shareRoot.toPath())
+            val danglingTarget = File(outsideDir, "missing-share-root")
+            Files.createSymbolicLink(shareRoot.toPath(), danglingTarget.toPath())
+
+            WorkspaceFileTransferPolicy.cleanupStagedShareFile(
+                File(shareRoot, "$outsideSubUuid/share-me.txt"),
+                cacheDir,
+            )
+            assertFalse("Dangling symlink target must not be created on cleanup", danglingTarget.exists())
+
+            try {
+                WorkspaceFileTransferPolicy.stageFileForShare(resolved, cacheDir, "share-me.txt")
+                fail("Expected IllegalArgumentException when file-share is a dangling symlink")
+            } catch (e: IllegalArgumentException) {
+                val msg = e.message.orEmpty()
+                assertFalse("Error leaked outside path: $msg", msg.contains(outsideDir.absolutePath))
+            }
+            assertFalse("Dangling symlink target must not be created on stage", danglingTarget.exists())
+
+            // 3. cacheDir itself -> symlink(outsideCacheRoot)
+            val outsideCacheRoot = File(root, "outside-cache").apply { mkdirs() }
+            val outsideFileShareSub = File(outsideCacheRoot, "${WorkspaceFileTransferPolicy.FILE_SHARE_CACHE_SUBDIR}/$outsideSubUuid").apply {
+                mkdirs()
+            }
+            val outsideCachedSecret = File(outsideFileShareSub, "secret.txt").apply { writeText("outside-cache-intact") }
+            val symCacheDir = File(root, "sym-cache")
+            Files.createSymbolicLink(symCacheDir.toPath(), outsideCacheRoot.toPath())
+
+            WorkspaceFileTransferPolicy.cleanupStagedShareFile(
+                File(symCacheDir, "${WorkspaceFileTransferPolicy.FILE_SHARE_CACHE_SUBDIR}/$outsideSubUuid/secret.txt"),
+                symCacheDir,
+            )
+            assertTrue("Outside cached dir must remain intact when cacheDir is symlink", outsideFileShareSub.isDirectory)
+            assertEquals("outside-cache-intact", outsideCachedSecret.readText())
+
+            try {
+                WorkspaceFileTransferPolicy.stageFileForShare(resolved, symCacheDir, "share-me.txt")
+                fail("Expected IllegalArgumentException when cacheDir itself is a symlink")
+            } catch (e: IllegalArgumentException) {
+                val msg = e.message.orEmpty()
+                assertFalse("Error leaked outside path: $msg", msg.contains(outsideCacheRoot.absolutePath))
+            }
+            assertEquals("outside-cache-intact", outsideCachedSecret.readText())
+        } finally {
+            deleteTreeNoFollow(root)
+        }
+    }
 }
+

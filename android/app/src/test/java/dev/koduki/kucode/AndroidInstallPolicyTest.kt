@@ -397,6 +397,213 @@ class AndroidInstallPolicyTest {
         }
     }
 
+    @Test
+    fun resolveApk_and_bridgeInstall_blockIntermediateAndRootSymlinks() {
+        val base = Files.createTempDirectory("apk-symlink-sweep").toFile()
+        try {
+            val filesDir = File(base, "files").apply { mkdirs() }
+            val workspace = File(filesDir, "workspace").apply { mkdirs() }
+            val home = File(filesDir, "home").apply { mkdirs() }
+            val outside = File(base, "outside").apply { mkdirs() }
+
+            val wsRealDir = File(workspace, "real").apply { mkdirs() }
+            val wsApk = File(wsRealDir, "app.apk").apply { writeText("ws-apk-bytes") }
+            val homeRealDir = File(home, "real").apply { mkdirs() }
+            val homeApk = File(homeRealDir, "demo.apk").apply { writeText("home-apk-bytes") }
+            val outsideApk = File(outside, "secret.apk").apply { writeText("OUTSIDE-APK") }
+
+            // Intermediate symlinked directories pointing BOTH inside and outside
+            Files.createSymbolicLink(File(workspace, "inner-link").toPath(), wsRealDir.toPath())
+            Files.createSymbolicLink(File(workspace, "escape-link").toPath(), outside.toPath())
+            Files.createSymbolicLink(File(home, "dir").toPath(), homeRealDir.toPath())
+            Files.createSymbolicLink(File(home, "escape-link").toPath(), outside.toPath())
+            Files.createSymbolicLink(File(home, "leaf-link.apk").toPath(), homeApk.toPath())
+
+            // Valid direct regular paths succeed
+            assertEquals(wsApk.canonicalFile, AndroidInstallPolicy.resolveApk("/workspace/real/app.apk", filesDir))
+            assertEquals(homeApk.canonicalFile, AndroidInstallPolicy.resolveApk("/root/real/demo.apk", filesDir))
+
+            // Intermediate (even internal) and escaping symlinks + traversal segments must be rejected
+            for (badPath in listOf(
+                "/workspace/inner-link/app.apk",
+                "/workspace/escape-link/secret.apk",
+                "/root/dir/demo.apk",
+                "/root/escape-link/secret.apk",
+                "/root/leaf-link.apk",
+                "/workspace/real/../real/app.apk",
+                "/workspace/./real/app.apk",
+                "/workspace//real/app.apk",
+                "/workspace/real\\app.apk",
+            )) {
+                val err = assertThrows("Expected resolveApk to reject $badPath", IllegalArgumentException::class.java) {
+                    AndroidInstallPolicy.resolveApk(badPath, filesDir)
+                }
+                val msg = err.message.orEmpty()
+                assertFalse("resolveApk error leaked outside path for $badPath: $msg", msg.contains(outside.absolutePath))
+                assertFalse("resolveApk error leaked filename for $badPath: $msg", msg.contains("secret.apk"))
+            }
+
+            // Symlinked workspace or home root itself must be rejected
+            val symFilesDir = File(base, "sym-files").apply { mkdirs() }
+            Files.createSymbolicLink(File(symFilesDir, "workspace").toPath(), workspace.toPath())
+            Files.createSymbolicLink(File(symFilesDir, "home").toPath(), home.toPath())
+            assertThrows(IllegalArgumentException::class.java) {
+                AndroidInstallPolicy.resolveApk("/workspace/real/app.apk", symFilesDir)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                AndroidInstallPolicy.resolveApk("/root/real/demo.apk", symFilesDir)
+            }
+
+            // Bridge install rejects intermediate symlinks and stages valid /root APK cleanly via confined channel
+            val core = AndroidHostBridgeCore(FakeAndroidBridgePlatform(filesDir))
+
+            val (symRootCode, symRootBody) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/dir/demo.apk"}""",
+            ) { false }
+            assertEquals("Expected 400 when /root/dir is a symlink: $symRootBody", 400, symRootCode)
+            assertEquals("failed", JSONObject(symRootBody).getString("state"))
+            assertFalse(File(workspace, "android-apks/demo.apk").exists())
+
+            val (symWsCode, symWsBody) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/workspace/inner-link/app.apk"}""",
+            ) { false }
+            assertEquals("Expected 400 when /workspace/inner-link is a symlink: $symWsBody", 400, symWsCode)
+            assertEquals("failed", JSONObject(symWsBody).getString("state"))
+
+            val (okHomeCode, okHomeBody) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/real/demo.apk"}""",
+            ) { false }
+            assertEquals("Expected 200 for confined /root APK staging: $okHomeBody", 200, okHomeCode)
+            val okHomeJson = JSONObject(okHomeBody)
+            assertEquals("manual_install_required", okHomeJson.getString("state"))
+            assertEquals("/workspace/android-apks/demo.apk", okHomeJson.getString("workspacePath"))
+            assertEquals("home-apk-bytes", File(workspace, "android-apks/demo.apk").readText())
+
+            val (okWsCode, okWsBody) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/workspace/real/app.apk"}""",
+            ) { false }
+            assertEquals("Expected 200 for confined /workspace APK: $okWsBody", 200, okWsCode)
+            assertEquals("/workspace/real/app.apk", JSONObject(okWsBody).getString("workspacePath"))
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
+    @Test
+    fun bridgeInstall_rejectsSymlinkedAndroidApksDirAndStagesConfinedly() {
+        val base = Files.createTempDirectory("apk-dest-symlink").toFile()
+        try {
+            val filesDir = File(base, "files").apply { mkdirs() }
+            val workspace = File(filesDir, "workspace").apply { mkdirs() }
+            val homeApk = File(filesDir, "home/builds/demo.apk").apply {
+                parentFile!!.mkdirs()
+                writeText("home-apk-v1")
+            }
+            val outsideDir = File(base, "outside-apks").apply { mkdirs() }
+            val outsideExisting = File(outsideDir, "existing.apk").apply { writeText("outside-keep") }
+            val outsideTargetApk = File(outsideDir, "demo.apk").apply { writeText("outside-victim") }
+
+            val core = AndroidHostBridgeCore(FakeAndroidBridgePlatform(filesDir), maxApkBytes = 64L)
+
+            // 1. /workspace/android-apks -> symlink(outsideDir) must reject cleanly without touching outsideDir
+            val apksDir = File(workspace, "android-apks")
+            Files.createSymbolicLink(apksDir.toPath(), outsideDir.toPath())
+
+            val (symDirCode, symDirBody) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/builds/demo.apk"}""",
+            ) { false }
+            assertEquals("Expected 400 when android-apks is symlink: $symDirBody", 400, symDirCode)
+            val symDirMsg = JSONObject(symDirBody).getString("message")
+            assertFalse("Error leaked outside path: $symDirMsg", symDirMsg.contains(outsideDir.absolutePath))
+            assertEquals("outside-keep", outsideExisting.readText())
+            assertEquals("outside-victim", outsideTargetApk.readText())
+            assertEquals(
+                "No staging files may be created in outsideDir",
+                listOf("demo.apk", "existing.apk"),
+                outsideDir.listFiles()?.map { it.name }?.sorted(),
+            )
+
+            // 2. /workspace/android-apks -> dangling symlink must reject cleanly without creating target
+            Files.delete(apksDir.toPath())
+            val danglingTarget = File(outsideDir, "dangling-apks")
+            Files.createSymbolicLink(apksDir.toPath(), danglingTarget.toPath())
+            val (danglingCode, _) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/builds/demo.apk"}""",
+            ) { false }
+            assertEquals(400, danglingCode)
+            assertFalse("Dangling target must not be created", danglingTarget.exists())
+
+            // 3. /workspace/android-apks as regular file is safely unlinked, directory created, and APK staged
+            Files.delete(apksDir.toPath())
+            apksDir.writeText("blocking-file")
+            val (replaceFileCode, replaceFileBody) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/builds/demo.apk"}""",
+            ) { false }
+            assertEquals("Expected 200 after replacing regular file android-apks: $replaceFileBody", 200, replaceFileCode)
+            assertTrue(apksDir.isDirectory && !Files.isSymbolicLink(apksDir.toPath()))
+            val stagedApk = File(apksDir, "demo.apk")
+            assertEquals("home-apk-v1", stagedApk.readText())
+            assertEquals(listOf("demo.apk"), apksDir.listFiles()?.map { it.name })
+
+            // 4. Existing symlink or directory at /workspace/android-apks/demo.apk is unlinked without touching target
+            Files.delete(stagedApk.toPath())
+            Files.createSymbolicLink(stagedApk.toPath(), outsideTargetApk.toPath())
+            homeApk.writeText("home-apk-v2")
+            val (replaceDestLinkCode, replaceDestLinkBody) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/builds/demo.apk"}""",
+            ) { false }
+            assertEquals("Expected 200 when replacing symlinked dest APK: $replaceDestLinkBody", 200, replaceDestLinkCode)
+            assertFalse(Files.isSymbolicLink(stagedApk.toPath()))
+            assertEquals("home-apk-v2", stagedApk.readText())
+            assertEquals("outside-victim", outsideTargetApk.readText())
+            assertEquals(listOf("demo.apk"), apksDir.listFiles()?.map { it.name })
+
+            // Directory with nested symlink at /workspace/android-apks/demo.apk also unlinked safely
+            Files.delete(stagedApk.toPath())
+            stagedApk.mkdirs()
+            Files.createSymbolicLink(File(stagedApk, "trap-link").toPath(), outsideDir.toPath())
+            homeApk.writeText("home-apk-v3")
+            val (replaceDestDirCode, _) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/builds/demo.apk"}""",
+            ) { false }
+            assertEquals(200, replaceDestDirCode)
+            assertTrue(stagedApk.isFile && !Files.isSymbolicLink(stagedApk.toPath()))
+            assertEquals("home-apk-v3", stagedApk.readText())
+            assertEquals("outside-keep", outsideExisting.readText())
+            assertEquals(listOf("demo.apk"), apksDir.listFiles()?.map { it.name })
+
+            // 5. Failed staging (> maxApkBytes) leaves zero .staging-*.apk.tmp leftovers
+            File(filesDir, "home/builds/huge.apk").writeText("z".repeat(128))
+            val (overCode, _) = core.handle(
+                "POST",
+                "/api/v1/android/install",
+                """{"path":"/root/builds/huge.apk"}""",
+            ) { false }
+            assertEquals(400, overCode)
+            assertEquals(listOf("demo.apk"), apksDir.listFiles()?.map { it.name })
+        } finally {
+            deleteTreeNoFollow(base)
+        }
+    }
+
     private class FakeAndroidBridgePlatform(baseDir: File) : AndroidBridgePlatform {
         override val ownPackageName: String = "dev.koduki.kucode"
         override val filesDir: File = baseDir
