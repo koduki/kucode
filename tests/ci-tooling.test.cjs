@@ -549,10 +549,16 @@ cat "${dumpFile}"
           .sort()
           .reverse()
           .map((d) => path.join(androidHome, 'build-tools', d))
-          .find((d) => fs.existsSync(path.join(d, 'dexdump')) && fs.existsSync(path.join(d, 'd8')))
+          .find((d) => fs.existsSync(path.join(d, 'd8')))
       : null;
+  const hasHostDexdump = Boolean(
+    (buildToolDir && mod.isHostCompatibleExecutable(path.join(buildToolDir, 'dexdump'))) ||
+      (process.env.PATH || '')
+        .split(path.delimiter)
+        .some((dir) => dir && mod.isHostCompatibleExecutable(path.join(dir, 'dexdump')))
+  );
 
-  if (androidJar && buildToolDir) {
+  if (androidJar && buildToolDir && hasHostDexdump) {
     const mini = path.join(tmp, 'mini');
     const pkgSrc = path.join(mini, 'src/dev/koduki/kucode');
     const clsOut = path.join(mini, 'classes');

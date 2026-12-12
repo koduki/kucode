@@ -1275,12 +1275,37 @@ cat "${fakeDexdumpOutFile}"
   assert.match(failAnnotCli.stdout + failAnnotCli.stderr, /listSessions|JavascriptInterface/);
 
   // 3. Real mini-APK test compiled via javac + d8 + dexdump when $ANDROID_HOME tools exist
+  const isHostCompatibleElf = (binPath) => {
+    try {
+      fs.accessSync(binPath, fs.constants.X_OK);
+      if (!fs.statSync(binPath).isFile()) return false;
+      const expected = { arm64: 183, x64: 62, arm: 40, ia32: 3, riscv64: 243 }[process.arch];
+      if (!expected || process.platform !== 'linux') return true;
+      const fd = fs.openSync(binPath, 'r');
+      try {
+        const hdr = Buffer.alloc(20);
+        const n = fs.readSync(fd, hdr, 0, 20, 0);
+        if (n >= 20 && hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46) {
+          return (hdr[5] !== 2 ? hdr.readUInt16LE(18) : hdr.readUInt16BE(18)) === expected;
+        }
+        return true;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+  };
   const androidHome = process.env.ANDROID_HOME;
   const androidJar = androidHome && [36, 35, 34].map((v) => path.join(androidHome, `platforms/android-${v}/android.jar`)).find((p) => fs.existsSync(p));
   const buildToolDir = androidHome && fs.existsSync(path.join(androidHome, 'build-tools'))
-    ? fs.readdirSync(path.join(androidHome, 'build-tools')).sort().reverse().map((d) => path.join(androidHome, 'build-tools', d)).find((d) => fs.existsSync(path.join(d, 'dexdump')) && fs.existsSync(path.join(d, 'd8')))
+    ? fs.readdirSync(path.join(androidHome, 'build-tools')).sort().reverse().map((d) => path.join(androidHome, 'build-tools', d)).find((d) => fs.existsSync(path.join(d, 'd8')))
     : null;
-  if (androidJar && buildToolDir) {
+  const hostDexdumpBin =
+    (buildToolDir && isHostCompatibleElf(path.join(buildToolDir, 'dexdump')) ? path.join(buildToolDir, 'dexdump') : null) ||
+    (process.env.PATH || '').split(path.delimiter).map((dir) => (dir ? path.join(dir, 'dexdump') : '')).find((p) => p && isHostCompatibleElf(p)) ||
+    null;
+  if (androidJar && buildToolDir && hostDexdumpBin) {
     const miniDir = path.join(tmp, 'mini-apk');
     const srcPkgDir = path.join(miniDir, 'src/dev/koduki/kucode');
     const classesDir = path.join(miniDir, 'classes');
@@ -1357,7 +1382,7 @@ public class BootHostBridge {
         '--apk', realMiniApk,
         '--manifest', miniManifest,
         '--boot-bridge', miniBootKt,
-        '--dexdump', path.join(buildToolDir, 'dexdump'),
+        '--dexdump', hostDexdumpBin,
       ],
       { cwd: REPO_ROOT }
     );
@@ -1406,7 +1431,7 @@ public class BootHostBridge {
         '--apk', realMiniFailApk,
         '--manifest', miniManifest,
         '--boot-bridge', miniBootKt,
-        '--dexdump', path.join(buildToolDir, 'dexdump'),
+        '--dexdump', hostDexdumpBin,
       ],
       { cwd: REPO_ROOT }
     );
