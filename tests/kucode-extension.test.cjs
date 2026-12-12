@@ -274,7 +274,7 @@ test('extension.js, acp-client.js, acp-webview.js pass node --check and manifest
 
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   assert.equal(pkg.name, 'kucode-tools');
-  assert.equal(pkg.version, '0.13.0');
+  assert.equal(pkg.version, '0.13.1');
   assert.equal(pkg.main, './extension.js');
   assert.ok(Array.isArray(pkg.contributes.commands) && pkg.contributes.commands.length >= 26);
 
@@ -411,7 +411,7 @@ test('activate registers all manifest commands, ACP webview provider, sidebar tr
 
   ext.activate(context);
 
-  assert.equal(ext.EXTENSION_VERSION, '0.13.0');
+  assert.equal(ext.EXTENSION_VERSION, '0.13.1');
   assert.equal(mock.commands.has('kucode.runDiagnostics'), false);
   assert.equal(mock.commands.has('kucode.openLogs'), false);
   for (const cmd of pkg.contributes.commands) {
@@ -872,7 +872,7 @@ test('createSnapshotContentProvider stores, serves, and clears snapshots and reg
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), 'before');
 
   const webviewProvider = mock.webviewViewProviders.get('kucode.acpChatView').provider;
-  assert.equal(webviewProvider.extensionVersion, '0.13.0');
+  assert.equal(webviewProvider.extensionVersion, '0.13.1');
 
   ext.deactivate();
   assert.equal(registered.provideTextDocumentContent('kucode-acp-snapshot:/workspace/a.txt'), '');
@@ -1236,10 +1236,10 @@ test('maybePromptBatteryOptimization prompts once per version until dismissed an
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), true);
   assert.equal(infoCalls.length, 1);
   assert.deepEqual(infoCalls[0].items, ['設定を開く', '今後表示しない']);
-  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.13.0');
+  assert.equal(store.get('kucode.batteryPromptLastVersion'), '0.13.1');
   assert.equal(batteryPostCount, 1);
 
-  // Already prompted for 0.13.0 -> skipped
+  // Already prompted for 0.13.1 -> skipped
   assert.equal(await ext.maybePromptBatteryOptimization(ctx), false);
   assert.equal(infoCalls.length, 1);
 
@@ -1398,10 +1398,10 @@ test('multi-agent hub wires shared sessionManager, Mission Control, cycling/jump
   const provider = createdProviders[0];
   const mcPanel = createdPanels[0];
 
-  assert.equal(mgr.options.extensionVersion, '0.13.0');
-  assert.equal(provider.options.extensionVersion, '0.13.0');
+  assert.equal(mgr.options.extensionVersion, '0.13.1');
+  assert.equal(provider.options.extensionVersion, '0.13.1');
   assert.equal(provider.options.sessionManager, mgr);
-  assert.equal(mcPanel.options.extensionVersion, '0.13.0');
+  assert.equal(mcPanel.options.extensionVersion, '0.13.1');
   assert.equal(mcPanel.options.sessionManager, mgr);
 
   // Sidebar openMissionControl hook triggers Mission Control

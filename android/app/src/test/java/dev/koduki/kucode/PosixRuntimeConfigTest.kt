@@ -111,7 +111,7 @@ class PosixRuntimeConfigTest {
 
     @Test
     fun buildMinimalVsCodeSettingsJson_setsOstHighContrastCursorZoomAndTerminalDom() {
-        assertEquals("0.13.0-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
+        assertEquals("0.13.1-debian12-openvscode-1.109.5", PosixRuntimeConfig.RUNTIME_VERSION)
         val json = JSONObject(PosixRuntimeConfig.buildMinimalVsCodeSettingsJson())
         assertEquals(false, json.getBoolean("editor.minimap.enabled"))
         assertEquals(false, json.getBoolean("breadcrumbs.enabled"))

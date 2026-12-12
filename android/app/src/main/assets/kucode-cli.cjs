@@ -706,7 +706,7 @@ function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
         agent: false,
         timeout: timeoutMs,
         headers: {
-          'User-Agent': 'KuCode-Doctor/0.13.0',
+          'User-Agent': 'KuCode-Doctor/0.13.1',
           Connection: 'close',
         },
       }, res => {
