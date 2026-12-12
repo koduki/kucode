@@ -505,6 +505,38 @@ function compareBuildToolVersionsDesc(a, b) {
   return b.localeCompare(a);
 }
 
+const EXPECTED_ELF_MACHINE_BY_ARCH = {
+  arm64: 183, // EM_AARCH64
+  x64: 62, // EM_X86_64
+  arm: 40, // EM_ARM
+  ia32: 3, // EM_386
+  riscv64: 243, // EM_RISCV
+};
+
+export function isHostCompatibleExecutable(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    if (!fs.statSync(filePath).isFile()) return false;
+    const expectedMachine = EXPECTED_ELF_MACHINE_BY_ARCH[process.arch];
+    if (!expectedMachine || process.platform !== "linux") return true;
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const header = Buffer.alloc(20);
+      const bytesRead = fs.readSync(fd, header, 0, header.length, 0);
+      if (bytesRead >= 20 && header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46) {
+        const littleEndian = header[5] !== 2;
+        const machine = littleEndian ? header.readUInt16LE(18) : header.readUInt16BE(18);
+        return machine === expectedMachine;
+      }
+      return true;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 function resolveDexdumpBinary(explicitBin) {
   if (explicitBin) {
     const resolved = path.resolve(explicitBin);
@@ -526,12 +558,7 @@ function resolveDexdumpBinary(explicitBin) {
         .sort(compareBuildToolVersionsDesc);
       for (const ver of dirs) {
         const candidate = path.join(btDir, ver, "dexdump");
-        try {
-          fs.accessSync(candidate, fs.constants.X_OK);
-          if (fs.statSync(candidate).isFile()) return candidate;
-        } catch {
-          // continue
-        }
+        if (isHostCompatibleExecutable(candidate)) return candidate;
       }
     } catch {
       // ignore
@@ -541,12 +568,7 @@ function resolveDexdumpBinary(explicitBin) {
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
     if (!dir) continue;
     const candidate = path.join(dir, "dexdump");
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return candidate;
-    } catch {
-      // continue
-    }
+    if (isHostCompatibleExecutable(candidate)) return candidate;
   }
 
   throw new Error("Android SDK `dexdump` binary not found; pass --dexdump or set ANDROID_HOME");

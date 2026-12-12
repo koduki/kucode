@@ -470,8 +470,18 @@ async function checkWatcher(watcher, workspace, timeoutMs = 6000) {
 
 async function checkPty(pty, timeoutMs = 6000) {
   const sentinel = `__kucode_pty_${crypto.randomBytes(8).toString('hex')}__`;
-  const terminal = pty.spawn('/bin/sh', [], {cols: 80, rows: 24});
+  const currentPath = String(process.env.PATH || '');
+  const pathParts = currentPath ? currentPath.split(':') : [];
+  for (const dir of ['/usr/bin', '/bin']) {
+    if (!pathParts.includes(dir)) pathParts.push(dir);
+  }
+  const terminal = pty.spawn('/bin/sh', [], {
+    cols: 80,
+    rows: 24,
+    env: {...process.env, PATH: pathParts.join(':')},
+  });
   let timer;
+  let retryTimer;
   let dataDisposable;
   let exitDisposable;
   let killed = false;
@@ -486,6 +496,11 @@ async function checkPty(pty, timeoutMs = 6000) {
   process.once('exit', cleanup);
   try {
     await new Promise((resolve, reject) => {
+      const probeCmd = `stty size; echo '${sentinel}'\n`;
+      const sendProbe = () => {
+        terminal.resize(100, 30);
+        terminal.write(probeCmd);
+      };
       const check = () => {
         const hasSize = /(?:^|[\r\n])\s*30\s+100\s*(?:[\r\n]|$)/.test(output);
         const hasSentinel = output.split(/\r?\n/).some(line => line.trim() === sentinel);
@@ -511,14 +526,22 @@ async function checkPty(pty, timeoutMs = 6000) {
         });
       }
       try {
-        terminal.resize(100, 30);
-        terminal.write(`stty size; echo '${sentinel}'\n`);
+        sendProbe();
+        if (timeoutMs >= 2000) {
+          retryTimer = setInterval(() => {
+            if (killed) return;
+            try {
+              sendProbe();
+            } catch (_) {}
+          }, 1000);
+        }
       } catch (err) {
         reject(err);
       }
     });
   } finally {
     clearTimeout(timer);
+    clearInterval(retryTimer);
     if (dataDisposable && typeof dataDisposable.dispose === 'function') {
       try { dataDisposable.dispose(); } catch (_) {}
     }
@@ -683,7 +706,7 @@ function verifyHttpsWithSystemCa(targetUrl, systemCaPem, timeoutMs = 8000) {
         agent: false,
         timeout: timeoutMs,
         headers: {
-          'User-Agent': 'KuCode-Doctor/0.13.0',
+          'User-Agent': 'KuCode-Doctor/0.13.1',
           Connection: 'close',
         },
       }, res => {

@@ -1571,7 +1571,7 @@ test('kucode export/share handles validation errors, server 400/409/500, timeout
   assert.deepEqual(telemetryHits, []);
 });
 
-test('doctor network-ca sends KuCode-Doctor/0.13.0 User-Agent header', async (t) => {
+test('doctor network-ca sends KuCode-Doctor/0.13.1 User-Agent header', async (t) => {
   const https = require('node:https');
   const util = require('node:util');
   const {execFile} = require('node:child_process');
@@ -1642,6 +1642,6 @@ test('doctor network-ca sends KuCode-Doctor/0.13.0 User-Agent header', async (t)
     networkUrls: [`https://127.0.0.1:${server.address().port}/ok`],
   });
   assert.equal(report.ok, true);
-  assert.deepEqual(seenUserAgents, ['KuCode-Doctor/0.13.0']);
+  assert.deepEqual(seenUserAgents, ['KuCode-Doctor/0.13.1']);
 });
 
